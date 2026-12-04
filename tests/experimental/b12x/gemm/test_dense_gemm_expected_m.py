@@ -818,7 +818,7 @@ def test_fp4_tile_k_override_reaches_compiler(
 def test_fp4_tile_k_override_rejects_invalid_depth() -> None:
     lhs, rhs = _packed_fp4_operands(1, 128, 512)
 
-    with pytest.raises(ValueError, match="must be 128, 256, or 512"):
+    with pytest.raises(ValueError, match="must be 128, 256, 512, or 1024"):
         dense_gemm(
             lhs,
             rhs,
@@ -924,7 +924,7 @@ def test_mxfp8_tile_k_override_reaches_compiler(
 def test_mxfp8_tile_k_override_rejects_invalid_depth() -> None:
     lhs, rhs = _unaligned_dense_operands(4, 4096, 4096, 1)
 
-    with pytest.raises(ValueError, match=r"MXFP8.*one of \(64, 128\)"):
+    with pytest.raises(ValueError, match=r"MXFP8"):
         dense_gemm(
             lhs,
             rhs,
@@ -1070,11 +1070,11 @@ def test_block_fp8_split_k_override_reaches_compiler(
     assert recorded["policy"].split_k_atomic_bf16
 
 
-@pytest.mark.parametrize("slices", (0, 3, 8))
+@pytest.mark.parametrize("slices", (0, 3, 6, 16))
 def test_mxfp8_split_k_override_rejects_invalid_slice_count(slices: int) -> None:
     lhs, rhs = _unaligned_dense_operands(4, 4096, 4096, 1)
 
-    with pytest.raises(ValueError, match="must be 1, 2, or 4"):
+    with pytest.raises(ValueError, match="must be 1, 2, 4, or 8"):
         dense_gemm(
             lhs,
             rhs,

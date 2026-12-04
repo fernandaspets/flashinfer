@@ -302,6 +302,17 @@ def run_quantized_dense_rope(
     scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
     packed_scales = workspace[sf_start : sf_start + scale_size]
     alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
+    from b12x._lib.utils.pdl import (
+        sm120_consumer_pdl_enabled,
+        sm120_decode_pdl_default,
+    )
+
+    ordinal = int(source.device.index or 0)
+    quant_pdl = q.num_tokens <= 64 and sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_BLOCKSCALED_QUANT_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
     grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
     with _cuda_stream_context(stream, source.device):
         state.programs["quantize"][grid](
@@ -320,6 +331,7 @@ def run_quantized_dense_rope(
             16,
             state.config.fuse_swiglu,
             _pad_activation_scale_rows(q, rope_runner.lowering),
+            quant_pdl,
         )
     sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
     sfb = (

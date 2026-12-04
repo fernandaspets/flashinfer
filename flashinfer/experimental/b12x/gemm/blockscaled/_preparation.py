@@ -21,7 +21,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
@@ -124,9 +124,20 @@ def _packed_pdl_key(
         capability,
     )
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MXFP8_TC_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_NVFP4_TC_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        sm120_dsmem_context_key(
+            ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=True
+        ),
     )
 
 
@@ -305,6 +316,19 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
+            from b12x._lib.utils.pdl import (
+                sm120_consumer_pdl_enabled,
+                sm120_decode_pdl_default,
+            )
+
+            quant_pdl = (
+                query.num_tokens <= 64
+                and sm120_consumer_pdl_enabled(
+                    ordinal,
+                    env_var="B12X_BLOCKSCALED_QUANT_PDL",
+                    default=sm120_decode_pdl_default(ordinal),
+                )
+            )
             programs["quantize"] = _quantize._quantize.warmup(
                 torch.bfloat16,
                 torch.uint8 if fp4 else torch.float8_e4m3fn,
@@ -326,6 +350,7 @@ def compile_packed(
                         dense_payload
                     ),
                 ),
+                PDL=quant_pdl,
                 grid=(
                     query.num_tokens,
                     triton.cdiv(query.padded_in_features // group, 16),
@@ -334,6 +359,7 @@ def compile_packed(
                 num_warps=4,
                 num_stages=1,
                 enable_fp_fusion=False,
+                launch_pdl=quant_pdl,
             )
         return programs
 
@@ -696,6 +722,7 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                 if nvfp4:
                     self.programs["gemm"](
                         src_2d,
@@ -703,12 +730,11 @@ class _PackedExecutionState:
                         scale_bytes,
                         global_scale,
                         out.view(m, q.out_features),
-                        workspace if config.split_k > 1 else None,
-                        self.tc_flags,
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
                 else:
-                    uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                     self.programs["gemm"](
                         src_2d,
                         values,
@@ -768,6 +794,19 @@ class _PackedExecutionState:
             packed_scales = workspace[sf_start : sf_start + scale_size]
             alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
             partials = workspace[partial_start:needed].view(torch.float32)
+            from b12x._lib.utils.pdl import (
+                sm120_consumer_pdl_enabled,
+                sm120_decode_pdl_default,
+            )
+
+            quant_pdl = (
+                q.num_tokens <= 64
+                and sm120_consumer_pdl_enabled(
+                    self.device,
+                    env_var="B12X_BLOCKSCALED_QUANT_PDL",
+                    default=sm120_decode_pdl_default(self.device),
+                )
+            )
             constants = (
                 q.in_features,
                 q.padded_in_features,
@@ -777,6 +816,7 @@ class _PackedExecutionState:
                 16,
                 config.fuse_swiglu,
                 _pad_activation_scale_rows(q, core.lowering),
+                quant_pdl,
             )
             grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
             self.programs["quantize"][grid](
@@ -848,10 +888,21 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if (
             config.mode != "a16"
             or config.a16_backend != "tc_gemv"
-            or query.recipe == "nvfp4"
             or config.split_k <= 1
         ):
             return False
+        if query.recipe == "nvfp4":
+            from ._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
+
+            return _nvfp4_tc_gemv_auto_dsmem(
+                ordinal,
+                query.out_features,
+                config.split_k,
+                config.tile_n or 16,
+                max_rows=query.num_tokens,
+                warps=config.mma_warps or 4,
+                padded_k=query.padded_in_features,
+            )
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(
@@ -977,7 +1028,6 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         gemm_uses_dsmem = bool(
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and query.recipe != "nvfp4"
             and config.split_k > 1
             and getattr(programs.get("gemm"), "use_dsmem", False)
         )

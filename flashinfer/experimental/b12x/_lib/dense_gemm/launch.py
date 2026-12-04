@@ -42,6 +42,7 @@ from b12x._lib.dense_gemm.config import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16,
     _reduce_split_k4_bf16,
+    _reduce_split_k8_bf16,
 )
 
 
@@ -334,7 +335,7 @@ def _dense_gemm_launch_functional_op(
         out.zero_()
     elif split_k_output:
         split_storage = torch.empty(
-            (split_k_slices, m, n),
+            (l * split_k_slices, m, n),
             dtype=torch.float32,
             device=a_tensor_gpu.device,
         )
@@ -381,11 +382,15 @@ def _dense_gemm_launch_functional_op(
     )
     if split_k_output and not split_k_atomic_bf16:
         if split_k_slices == 2:
-            _reduce_split_k2_bf16(c_tensor_gpu, out, m=m, n=n)
+            _reduce_split_k2_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
         elif split_k_slices == 4:
-            _reduce_split_k4_bf16(c_tensor_gpu, out, m=m, n=n)
+            _reduce_split_k4_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
+        elif split_k_slices == 8:
+            _reduce_split_k8_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
         else:
-            raise ValueError("FP32 split-K reduction requires two or four slices")
+            raise ValueError(
+                "FP32 split-K reduction requires two, four, or eight slices"
+            )
     return out
 
 

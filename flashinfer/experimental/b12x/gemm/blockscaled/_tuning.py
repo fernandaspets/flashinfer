@@ -387,12 +387,21 @@ def _a16_default_config(query, device):
                 split_k=1,
             )
     tile_m = 16 if iq2 else max(16, min(64, 1 << (m.bit_length() - 1)))
-    if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
+    wide_nvfp4_m64 = (
+        query.recipe == "nvfp4"
+        and 32 < m <= 64
+        and (n + 127) // 128 >= sms / 2
+    )
+    if wide_nvfp4_m64:
+        tile_m = 64
+    elif query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
         tile_m = 32
     rows = (m + tile_m - 1) // tile_m
     wide = rows * ((n + 127) // 128) >= sms / 2
     tile_n = (
-        128
+        64
+        if wide_nvfp4_m64
+        else 128
         if (
             query.recipe == "nvfp4"
             or (m > 16 and (iq2 or n % 128 or wide))
@@ -418,7 +427,7 @@ def _a16_default_config(query, device):
             ((grid * split + sms - 1) // sms) / split + reduction_penalty * (split - 1)
         ),
     )
-    if query.recipe == "nvfp4" and m <= 16 and split_k == 1:
+    if query.recipe == "nvfp4" and (m <= 16 or wide_nvfp4_m64) and split_k == 1:
         tile_k = 128
     return BlockscaledConfig(
         mode="a16",

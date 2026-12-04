@@ -107,7 +107,7 @@ def _configured_lowering(query, config, device):
 
 def _split_k_elements(p):
     return (
-        p.policy.split_k_slices * p.m * p.n
+        p.l * p.policy.split_k_slices * p.m * p.n
         if p.policy.split_k_slices > 1 and not p.policy.split_k_atomic_bf16
         else 0
     )

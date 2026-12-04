@@ -36,10 +36,13 @@ def _quantize(
     CHUNKS: tl.constexpr,
     SWIGLU: tl.constexpr = False,
     PAD_SCALE_ROWS: tl.constexpr = True,
+    PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1) * CHUNKS + tl.arange(0, CHUNKS)
     k = group[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     if SWIGLU:
         gate = tl.load(X + row * (2 * INPUT_K) + k, (row < M) & (k < INPUT_K), 0).to(
             tl.float32
@@ -94,9 +97,15 @@ def _quantize(
     else:
         ratio = tl.where(amax > 0, amax / 448.0, 1.0)
         exponent = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-        scale = tl.exp2(exponent)
+        exp_i32 = exponent.to(tl.int32)
+        inv_exp = tl.minimum(exp_i32, 126)
+        inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(
+            tl.float32, bitcast=True
+        )
+        scaled = x * inv_scale[:, None]
+        scaled = tl.where((exp_i32 == 127)[:, None], scaled * 0.5, scaled)
         sf_byte = (exponent + 127).to(tl.uint8)
-        values = (x / scale[:, None]).to(tl.float8e4nv)
+        values = scaled.to(tl.float8e4nv)
         tl.store(Q + row * K + k, values, (row < M) & (k < K))
         if (row == 0) & (tl.program_id(1) == 0):
             tl.store(ALPHA, 1.0)
@@ -110,6 +119,8 @@ def _quantize(
             & (pad[:, None] < ((M + 127) // 128) * 128)
             & (group[None, :] < K // GROUP),
         )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 _COMPILED: dict[tuple, object] = {}

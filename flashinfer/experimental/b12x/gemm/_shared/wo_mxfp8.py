@@ -20,6 +20,7 @@ from b12x._lib.scratch import (
     scratch_tensor,
 )
 from b12x._lib.utils.device import cuda_stream_to_int, get_num_sm
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.gemm.wo_projection._tuning import WoProjectionConfig
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
@@ -110,6 +111,7 @@ class _WOProjectionScratchViews:
     tmp: torch.Tensor
     tmp_q: MXFP8Rows
     output: torch.Tensor
+    wo_a_split_k_workspace: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,6 +122,7 @@ class WOProjectionBinding:
     tmp: torch.Tensor
     tmp_q: MXFP8Rows
     output: torch.Tensor
+    wo_a_split_k_workspace: torch.Tensor | None = None
     return_3d: bool = False
     # DeepGEMM-style regime hint forwarded to the wo_b up-projection (N=hidden,
     # the n>1536 path). None keeps the M-independent default tile.
@@ -147,6 +150,7 @@ class WOProjectionInvRopeBinding:
     tmp: torch.Tensor
     tmp_q: MXFP8Rows
     output: torch.Tensor
+    wo_a_split_k_workspace: torch.Tensor | None = None
     heads_per_group: int
     nope_dim: int = 448
     rope_dim: int = 64
@@ -222,6 +226,7 @@ class _WOProjectionState:
             tmp=views.tmp,
             tmp_q=views.tmp_q,
             output=views.output,
+            wo_a_split_k_workspace=views.wo_a_split_k_workspace,
             source_tgd=source_tgd,
             weights=weights,
             return_3d=return_3d,
@@ -257,6 +262,7 @@ class _WOProjectionState:
             tmp=views.tmp,
             tmp_q=views.tmp_q,
             output=views.output,
+            wo_a_split_k_workspace=views.wo_a_split_k_workspace,
             o=o,
             positions=positions,
             cos_sin_cache=cos_sin_cache,
@@ -394,11 +400,21 @@ class _WOProjectionState:
                 "WO output must have shape [tokens, hidden] or [tokens, hidden, 1]"
             )
         output = out.as_strided((tokens, hidden, 1), (hidden, 1, tokens * hidden))
+        wo_a_split_k_workspace = None
+        if int(self.config.wo_a_split_k) > 1:
+            split_k_offset = ((int(self.layout.output_offset_bytes) + 255) // 256) * 256
+            wo_a_split_k_workspace, _ = _materialize_arena_view(
+                scratch_storage,
+                offset_bytes=split_k_offset,
+                shape=(groups * int(self.config.wo_a_split_k), tokens, rank),
+                dtype=torch.float32,
+            )
         return _WOProjectionScratchViews(
             x_q=x_q,
             tmp=tmp,
             tmp_q=tmp_q,
             output=output,
+            wo_a_split_k_workspace=wo_a_split_k_workspace,
         )
 
     def _check_live_capacity(
@@ -511,6 +527,7 @@ def _quantize_grouped_tgd_to_tdg_kernel(
     scale_mma_s4,
     scale_mma_s5,
     CHUNKS_PER_PROGRAM: tl.constexpr,
+    PDL: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0)
     group = tl.program_id(1)
@@ -518,6 +535,8 @@ def _quantize_grouped_tgd_to_tdg_kernel(
     chunk = chunk_block * CHUNKS_PER_PROGRAM + tl.arange(0, CHUNKS_PER_PROGRAM)
     d = chunk[:, None] * 32 + tl.arange(0, 32)[None, :]
 
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     src = tl.load(
         source
         + token * source_stride_t
@@ -525,17 +544,25 @@ def _quantize_grouped_tgd_to_tdg_kernel(
         + d * source_stride_d,
     ).to(tl.float32)
     max_abs = tl.max(tl.abs(src), axis=1)
-    quant_scale = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
-    scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(quant_scale)), -127.0), 127.0)
-    scale = tl.exp2(scale_exp)
-    scale_u8 = (scale_exp + 127.0).to(tl.uint8)
+    max_bits = max_abs.to(tl.uint32, bitcast=True)
+    biased_exp = (max_bits >> 23) & 0xFF
+    mantissa = max_bits & 0x7FFFFF
+    scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
+    scale_exp = tl.where(biased_exp == 255, 127, scale_exp)
+    scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+    scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
+    inv_exp = tl.minimum(scale_exp, 126)
+    inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+    scaled = src * inv_scale[:, None]
+    scaled = tl.where((scale_exp == 127)[:, None], scaled * 0.5, scaled)
+    scale_u8 = (scale_exp + 127).to(tl.uint8)
 
     tl.store(
         values
         + token * values_stride_t
         + d * values_stride_d
         + group * values_stride_g,
-        (src / scale[:, None]).to(tl.float8e4nv),
+        scaled.to(tl.float8e4nv),
     )
 
     sf_cols = group_width // 32
@@ -559,6 +586,8 @@ def _quantize_grouped_tgd_to_tdg_kernel(
         + group * scale_mma_s5,
         scale_u8,
     )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -597,12 +626,16 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
     CLEAR_OUTPUT: tl.constexpr,
     CLEAR_HIDDEN: tl.constexpr,
     CLEAR_BLOCK_SIZE: tl.constexpr,
+    PDL: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0)
     group = tl.program_id(1)
     chunk_block = tl.program_id(2)
     chunk = chunk_block * CHUNKS_PER_PROGRAM + tl.arange(0, CHUNKS_PER_PROGRAM)
     d = chunk[:, None] * 32 + tl.arange(0, 32)[None, :]
+
+    if PDL:
+        tl.extra.cuda.gdc_wait()
 
     if CLEAR_OUTPUT:
         chunk_blocks = group_width // 32 // CHUNKS_PER_PROGRAM
@@ -626,12 +659,19 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
 
     is_rope = head_d >= NOPE_DIM
     rope_local = head_d - NOPE_DIM
-    partner_d = NOPE_DIM + (rope_local ^ 1)
-    partner = tl.load(
-        o + token * o_stride_t + head * o_stride_h + partner_d * o_stride_d,
-        mask=is_rope,
-        other=0.0,
-    ).to(tl.float32)
+    if (HEAD_DIM % 2 == 0) and (NOPE_DIM % 2 == 0):
+        # Partner is simply the adjacent XOR-1 element already loaded in src
+        # (same head & chunk whenever HEAD_DIM and NOPE_DIM are even).
+        src_pairs = tl.reshape(src, (CHUNKS_PER_PROGRAM, 16, 2))
+        src_even, src_odd = tl.split(src_pairs)
+        partner = tl.reshape(tl.join(src_odd, src_even), (CHUNKS_PER_PROGRAM, 32))
+    else:
+        partner_d = NOPE_DIM + (rope_local ^ 1)
+        partner = tl.load(
+            o + token * o_stride_t + head * o_stride_h + partner_d * o_stride_d,
+            mask=is_rope,
+            other=0.0,
+        ).to(tl.float32)
 
     pos = tl.load(positions + token)
     cs_idx = tl.maximum(rope_local >> 1, 0)
@@ -661,8 +701,15 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
     else:
         quant_scale = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
         scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(quant_scale)), -127.0), 127.0)
-        scale = tl.exp2(scale_exp)
-        scaled_src = src / scale[:, None]
+        scale_exp_i32 = scale_exp.to(tl.int32)
+        inv_exp = tl.minimum(scale_exp_i32, 126)
+        inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(
+            tl.float32, bitcast=True
+        )
+        scaled_src = src * inv_scale[:, None]
+        scaled_src = tl.where(
+            (scale_exp_i32 == 127)[:, None], scaled_src * 0.5, scaled_src
+        )
     scale_u8 = (scale_exp + 127.0).to(tl.uint8)
 
     tl.store(
@@ -694,6 +741,8 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
         + group * scale_mma_s5,
         scale_u8,
     )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -715,6 +764,7 @@ def _quantize_group_major_trg_to_tk_kernel(
     scale_mma_s4,
     scale_mma_s5,
     CHUNKS_PER_PROGRAM: tl.constexpr,
+    PDL: tl.constexpr = False,
 ) -> None:
     token = tl.program_id(0)
     chunk_block = tl.program_id(1)
@@ -723,17 +773,25 @@ def _quantize_group_major_trg_to_tk_kernel(
     g = cols // rank
     r = cols - g * rank
 
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     src = tl.load(
         source + token * source_stride_t + r * source_stride_r + g * source_stride_g,
     ).to(tl.float32)
     max_abs = tl.max(tl.abs(src), axis=1)
     safe = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
     scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(safe)), -127.0), 127.0)
-    scale = tl.exp2(scale_exp)
+    scale_exp_i32 = scale_exp.to(tl.int32)
+    inv_exp = tl.minimum(scale_exp_i32, 126)
+    inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+    scaled_src = src * inv_scale[:, None]
+    scaled_src = tl.where(
+        (scale_exp_i32 == 127)[:, None], scaled_src * 0.5, scaled_src
+    )
     scale_u8 = (scale_exp + 127.0).to(tl.uint8)
 
     width = rank * groups
-    tl.store(values + token * width + cols, (src / scale[:, None]).to(tl.float8e4nv))
+    tl.store(values + token * width + cols, scaled_src.to(tl.float8e4nv))
 
     sf_cols = width // 32
     tl.store(scale_rows + token * sf_cols + chunk, scale_u8)
@@ -753,6 +811,86 @@ def _quantize_group_major_trg_to_tk_kernel(
         + scale_mma_s5 * 0,
         scale_u8,
     )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _reduce_split_k_to_mxfp8_tk_kernel(
+    partials,
+    values,
+    scale_rows,
+    scale_mma,
+    tokens,
+    rank: tl.constexpr,
+    groups: tl.constexpr,
+    scale_mma_s0,
+    scale_mma_s1,
+    scale_mma_s2,
+    scale_mma_s3,
+    scale_mma_s4,
+    scale_mma_s5,
+    SPLIT_K: tl.constexpr,
+    CHUNKS_PER_PROGRAM: tl.constexpr,
+    PDL: tl.constexpr = False,
+) -> None:
+    token = tl.program_id(0)
+    chunk_block = tl.program_id(1)
+    chunk = chunk_block * CHUNKS_PER_PROGRAM + tl.arange(0, CHUNKS_PER_PROGRAM)
+    cols = chunk[:, None] * 32 + tl.arange(0, 32)[None, :]
+    g = cols // rank
+    r = cols - g * rank
+
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+    slice_stride = tokens * rank
+    base = partials + (g * SPLIT_K * tokens + token) * rank + r
+    acc = tl.load(base, eviction_policy="evict_first") + tl.load(
+        base + slice_stride, eviction_policy="evict_first"
+    )
+    if SPLIT_K == 4:
+        acc = (
+            acc
+            + tl.load(base + 2 * slice_stride, eviction_policy="evict_first")
+            + tl.load(base + 3 * slice_stride, eviction_policy="evict_first")
+        )
+    src = acc.to(tl.bfloat16).to(tl.float32)
+
+    max_abs = tl.max(tl.abs(src), axis=1)
+    safe = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
+    scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(safe)), -127.0), 127.0)
+    scale_exp_i32 = scale_exp.to(tl.int32)
+    inv_exp = tl.minimum(scale_exp_i32, 126)
+    inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+    scaled_src = src * inv_scale[:, None]
+    scaled_src = tl.where(
+        (scale_exp_i32 == 127)[:, None], scaled_src * 0.5, scaled_src
+    )
+    scale_u8 = (scale_exp + 127.0).to(tl.uint8)
+
+    width = rank * groups
+    tl.store(values + token * width + cols, scaled_src.to(tl.float8e4nv))
+
+    sf_cols = width // 32
+    tl.store(scale_rows + token * sf_cols + chunk, scale_u8)
+
+    row32 = token % 32
+    row4 = (token // 32) % 4
+    tile_m = token // 128
+    k4 = chunk % 4
+    tile_k = chunk // 4
+    tl.store(
+        scale_mma
+        + row32 * scale_mma_s0
+        + row4 * scale_mma_s1
+        + tile_m * scale_mma_s2
+        + k4 * scale_mma_s3
+        + tile_k * scale_mma_s4
+        + scale_mma_s5 * 0,
+        scale_u8,
+    )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 # Prefill retains the same quantization math with live row counts and strides.
@@ -800,6 +938,9 @@ class _WOQuantizers:
     a_chunks: int
     b_chunks: int
     fast_b16_scale: bool
+    reduce_split_k2: object | None = None
+    reduce_split_k4: object | None = None
+    use_pdl: bool = False
 
     def quantize_a(self, source_tgd: torch.Tensor, out: MXFP8Rows) -> None:
         chunks = self.a_chunks
@@ -830,6 +971,7 @@ class _WOQuantizers:
             out.scale_mma.stride(4),
             out.scale_mma.stride(5),
             chunks,
+            self.use_pdl,
         )
 
     def quantize_a_inv_rope(
@@ -882,6 +1024,46 @@ class _WOQuantizers:
             False,
             0,
             1,
+            self.use_pdl,
+        )
+
+    def supports_split_k_reduce(self, split_k: int) -> bool:
+        if split_k == 2:
+            return self.reduce_split_k2 is not None
+        if split_k == 4:
+            return self.reduce_split_k4 is not None
+        return False
+
+    def reduce_split_k_quantize_b(
+        self,
+        partials: torch.Tensor,
+        out: MXFP8Rows,
+        *,
+        groups: int,
+        rank: int,
+        split_k: int,
+    ) -> None:
+        tokens = int(out.values.shape[0])
+        width = rank * groups
+        chunks = self.b_chunks
+        launcher = self.reduce_split_k2 if split_k == 2 else self.reduce_split_k4
+        launcher[(tokens, width // 32 // chunks, 1)](
+            partials,
+            out.values,
+            out.scale_rows.view(torch.uint8),
+            out.scale_mma.view(torch.uint8),
+            tokens,
+            rank,
+            groups,
+            out.scale_mma.stride(0),
+            out.scale_mma.stride(1),
+            out.scale_mma.stride(2),
+            out.scale_mma.stride(3),
+            out.scale_mma.stride(4),
+            out.scale_mma.stride(5),
+            split_k,
+            chunks,
+            self.use_pdl,
         )
 
     def quantize_b(self, source_trg: torch.Tensor, out: MXFP8Rows) -> None:
@@ -906,6 +1088,7 @@ class _WOQuantizers:
             out.scale_mma.stride(4),
             out.scale_mma.stride(5),
             chunks,
+            self.use_pdl,
         )
 
 
@@ -915,6 +1098,11 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
     query = dict(query_payload)
     operation = str(query["operation"])
     dynamic_tokens = query["dynamic_tokens"]
+    use_pdl = sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_WO_QUANT_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
     key = (
         dynamic_tokens,
         operation,
@@ -931,6 +1119,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
         str(query["cos_sin_dtype"]),
         int(dict(query["codegen"])["quant_chunks_per_program"]),
         int(ordinal),
+        bool(use_pdl),
     )
     with _WO_QUANTIZER_CACHE_LOCK:
         cached = _WO_QUANTIZER_CACHE.get(key)
@@ -995,8 +1184,10 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             0 if groups == 1 else tokens * group_width,
             *scale_strides,
             CHUNKS_PER_PROGRAM=chunks,
+            PDL=use_pdl,
             num_warps=8 if chunks >= 32 else 4,
             grid=(tokens, groups, group_width // 32 // chunks),
+            launch_pdl=use_pdl,
         )
         group_major_width = int(query["rank"]) * groups
         b_chunks = _wo_quant_chunks_per_program(group_major_width, maximum=maximum)
@@ -1022,8 +1213,10 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             1 if groups == 1 else tokens * int(query["rank"]),
             *group_major_strides,
             CHUNKS_PER_PROGRAM=b_chunks,
+            PDL=use_pdl,
             num_warps=8 if b_chunks >= 32 else 4,
             grid=(tokens, group_major_width // 32 // b_chunks, 1),
+            launch_pdl=use_pdl,
         )
         inv_rope = None
         if operation == "inv_rope":
@@ -1059,17 +1252,70 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 CLEAR_OUTPUT=False,
                 CLEAR_HIDDEN=0,
                 CLEAR_BLOCK_SIZE=1,
+                PDL=use_pdl,
                 num_warps=(
                     2
                     if tokens == 16 and not dynamic_tokens
                     else (8 if chunks >= 32 else 4)
                 ),
                 grid=(tokens, groups, group_width // 32 // chunks),
+                launch_pdl=use_pdl,
+            )
+        reduce_split_k2 = None
+        reduce_split_k4 = None
+        if (
+            not dynamic_tokens
+            and tokens >= 17
+            and int(query["rank"]) % 32 == 0
+            and group_major_width % (32 * b_chunks) == 0
+        ):
+            reduce_split_k2 = _reduce_split_k_to_mxfp8_tk_kernel.warmup(
+                torch.float32,
+                torch.float8_e4m3fn,
+                torch.uint8,
+                torch.uint8,
+                tokens,
+                int(query["rank"]),
+                groups,
+                *group_major_strides,
+                SPLIT_K=2,
+                CHUNKS_PER_PROGRAM=b_chunks,
+                PDL=use_pdl,
+                num_warps=8 if b_chunks >= 32 else 4,
+                grid=(tokens, group_major_width // 32 // b_chunks, 1),
+                launch_pdl=use_pdl,
+            )
+            reduce_split_k4 = _reduce_split_k_to_mxfp8_tk_kernel.warmup(
+                torch.float32,
+                torch.float8_e4m3fn,
+                torch.uint8,
+                torch.uint8,
+                tokens,
+                int(query["rank"]),
+                groups,
+                *group_major_strides,
+                SPLIT_K=4,
+                CHUNKS_PER_PROGRAM=b_chunks,
+                PDL=use_pdl,
+                num_warps=8 if b_chunks >= 32 else 4,
+                grid=(tokens, group_major_width // 32 // b_chunks, 1),
+                launch_pdl=use_pdl,
             )
     launchers = _WOQuantizers(
-        key, grouped, inv_rope, group_major, chunks, b_chunks, fast_b16_scale
+        key,
+        grouped,
+        inv_rope,
+        group_major,
+        chunks,
+        b_chunks,
+        fast_b16_scale,
+        reduce_split_k2=reduce_split_k2,
+        reduce_split_k4=reduce_split_k4,
+        use_pdl=use_pdl,
     )
-    attach_programs(launchers, grouped, group_major, inv_rope)
+    attach_programs(
+        launchers, grouped, group_major, inv_rope, reduce_split_k2, reduce_split_k4
+    )
     with _WO_QUANTIZER_CACHE_LOCK:
         return _WO_QUANTIZER_CACHE.setdefault(key, launchers)
 
@@ -1791,7 +2037,17 @@ def quantize_wo_a_input_mxfp8(
         out.scale_mma.stride(4),
         out.scale_mma.stride(5),
         CHUNKS_PER_PROGRAM=chunks_per_program,
+        PDL=sm120_consumer_pdl_enabled(
+            source_tgd.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(source_tgd.device),
+        ),
         num_warps=8 if chunks_per_program >= 32 else 4,
+        launch_pdl=sm120_consumer_pdl_enabled(
+            source_tgd.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(source_tgd.device),
+        ),
     )
     return out
 
@@ -1901,7 +2157,17 @@ def _run_wo_a_quant_kernel(
         CLEAR_OUTPUT=clear_output is not None,
         CLEAR_HIDDEN=clear_hidden,
         CLEAR_BLOCK_SIZE=clear_block_size,
+        PDL=sm120_consumer_pdl_enabled(
+            o.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(o.device),
+        ),
         num_warps=2 if tokens == 16 else (8 if chunks_per_program >= 32 else 4),
+        launch_pdl=sm120_consumer_pdl_enabled(
+            o.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(o.device),
+        ),
     )
 
 
@@ -2174,7 +2440,17 @@ def _run_wo_b_quant_kernel(
         out_scale_mma.stride(4),
         out_scale_mma.stride(5),
         CHUNKS_PER_PROGRAM=chunks_per_program,
+        PDL=sm120_consumer_pdl_enabled(
+            source_trg.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(source_trg.device),
+        ),
         num_warps=8 if chunks_per_program >= 32 else 4,
+        launch_pdl=sm120_consumer_pdl_enabled(
+            source_trg.device,
+            env_var="B12X_WO_QUANT_PDL",
+            default=sm120_decode_pdl_default(source_trg.device),
+        ),
     )
 
 
@@ -2635,6 +2911,7 @@ def _build_wo_projection_binding_from_views(
     tmp: torch.Tensor,
     tmp_q: MXFP8Rows,
     output: torch.Tensor,
+    wo_a_split_k_workspace: torch.Tensor | None = None,
     source_tgd: torch.Tensor,
     weights: WOProjectionMXFP8Weights,
     return_3d: bool = False,
@@ -2656,6 +2933,7 @@ def _build_wo_projection_binding_from_views(
         tmp=tmp,
         tmp_q=tmp_q,
         output=output,
+        wo_a_split_k_workspace=wo_a_split_k_workspace,
         return_3d=bool(return_3d),
         expected_m=expected_m,
     )
@@ -2717,6 +2995,7 @@ def _build_wo_projection_inv_rope_binding_from_views(
     tmp: torch.Tensor,
     tmp_q: MXFP8Rows,
     output: torch.Tensor,
+    wo_a_split_k_workspace: torch.Tensor | None = None,
     o: torch.Tensor,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -2753,6 +3032,7 @@ def _build_wo_projection_inv_rope_binding_from_views(
         tmp=tmp,
         tmp_q=tmp_q,
         output=output,
+        wo_a_split_k_workspace=wo_a_split_k_workspace,
         heads_per_group=int(heads_per_group),
         nope_dim=int(nope_dim),
         rope_dim=int(rope_dim),
@@ -2778,13 +3058,24 @@ def _materialize_wo_projection_scratch(
         rank=caps.rank,
         hidden=caps.hidden,
     )
+    nbytes = int(layout.output_offset_bytes)
+    if int(config.wo_a_split_k) > 1:
+        split_k_offset = ((nbytes + 255) // 256) * 256
+        split_k_bytes = (
+            int(caps.groups)
+            * int(config.wo_a_split_k)
+            * int(caps.max_tokens)
+            * int(caps.rank)
+            * 4
+        )
+        nbytes = split_k_offset + split_k_bytes
     return _WOProjectionState(
         caps=caps,
         layout=layout,
         _scratch_specs=(
             scratch_buffer_spec(
                 "wo_projection.scratch",
-                nbytes=layout.output_offset_bytes,
+                nbytes=nbytes,
                 device=caps.device,
             ),
         ),
@@ -2811,6 +3102,15 @@ def _wo_a_mma_tiler(
             and groups == 4
         ):
             return (32, 64)
+        # Batched WO-A spans `groups` independent GEMMs, so tile N selection must
+        # account for the total batched CTA grid (`groups * ceil(M/64) * ceil(rank/128)`):
+        # e.g. G=8 M=128 has 128 CTAs with (64,128) (halving A reloads vs (64,64)),
+        # whereas G=2 M=256 only has 64 CTAs with (64,128) and needs (64,64).
+        if 64 <= expected_m < 2048 and groups > 1:
+            ctas_64x128 = (
+                groups * ((expected_m + 63) // 64) * ((rank + 127) // 128)
+            )
+            return (64, 128) if ctas_64x128 >= 128 else (64, 64)
     return None
 
 

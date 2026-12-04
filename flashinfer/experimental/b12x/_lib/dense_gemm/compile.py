@@ -152,7 +152,9 @@ class _DenseGemmLaunch:
         # This experimental atom choice changes generated code. Capture the
         # import-time setting on the launch so both in-process resolution and
         # the persistent object cache distinguish it.
-        self._atom_shape_24 = _B12X_DENSE_ATOM_24
+        self._atom_shape_24 = _B12X_DENSE_ATOM_24 or (
+            weight_only == "nvfp4" and mma_tiler_mn[0] >= 64
+        )
         self._sfb_k_reuse = sfb_k_reuse
         self._b_tile_major = b_tile_major
         self._quantize_c = quantize_c
@@ -1889,7 +1891,7 @@ def _get_compiled_dense_gemm(
         *_make_runtime_pointers(None),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense", 7, compile_key),
+        compile_spec=KernelCompileSpec.from_key("gemm.dense", 11, compile_key),
     )
 
     def tensor_api(

@@ -70,6 +70,7 @@ from b12x._lib.dense_gemm.policy import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16_kernel,
     _reduce_split_k4_bf16_kernel,
+    _reduce_split_k8_bf16_kernel,
 )
 
 
@@ -595,28 +596,27 @@ def _lower_dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
                 "autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        allowed_slices = (1, 2, 4, 8) if mxfp8_autotune else (1, 2, 4)
+        if _split_k_slices_override not in allowed_slices:
+            expected = "1, 2, 4, or 8" if mxfp8_autotune else "1, 2, or 4"
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                f"FP8 _split_k_slices_override must be {expected}, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            non_split_ctas = (
-                ((m + mma_tiler_mn[0] - 1) // mma_tiler_mn[0])
-                * ((n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1])
-                * l
-            )
-            row_limit = (
-                (mma_tiler_mn[0] if non_split_ctas < sm_count else 16)
-                if mxfp8_autotune
-                else 8
-            )
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
-                raise ValueError(
-                    f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
-                    f"L=1, and an unswapped plan; got M={m}, L={l}, "
-                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
-                )
+            if mxfp8_autotune:
+                if swap_ab:
+                    raise ValueError(
+                        "split-K MXFP8 autotuning requires an unswapped plan; "
+                        f"got M={m}, L={l}, tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
+            else:
+                if m > 8 or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+                    raise ValueError(
+                        "split-K FP8 autotuning requires M<=8 within one M tile, "
+                        f"L=1, and an unswapped plan; got M={m}, L={l}, "
+                        f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
                     "split-K FP8 autotuning requires the staged K-tile count "
@@ -624,7 +624,7 @@ def _lower_dense_gemm(
                     f"slices={_split_k_slices_override}"
                 )
             if (
-                _split_k_slices_override > 2
+                _split_k_slices_override == 4
                 and allow_bf16_atomic_reduction
                 and not _B12X_DENSE_SPLITK_TURBO
             ):
@@ -637,7 +637,7 @@ def _lower_dense_gemm(
             use_m1_non_tma=policy.use_m1_non_tma,
             split_k_slices=_split_k_slices_override,
             split_k_atomic_bf16=(
-                _split_k_slices_override > 1
+                _split_k_slices_override in (2, 4)
                 and _B12X_DENSE_SPLITK_TURBO
                 and allow_bf16_atomic_reduction
             ),
@@ -691,7 +691,7 @@ def _lower_dense_gemm(
     if split_k_atomic_bf16:
         kernel_c_l = l
     elif split_k_output:
-        kernel_c_l = split_k_slices
+        kernel_c_l = l * split_k_slices
     else:
         kernel_c_l = l
     alpha_is_one = alpha is None
@@ -821,11 +821,13 @@ def _compile_dense_lowering(payload, device_ordinal):
                 if p.policy.split_k_slices == 2
                 else _reduce_split_k4_bf16_kernel
                 if p.policy.split_k_slices == 4
+                else _reduce_split_k8_bf16_kernel
+                if p.policy.split_k_slices == 8
                 else None
             )
             if reducer is None:
                 raise ValueError(
-                    "non-atomic dense reduction requires two or four slices"
+                    "non-atomic dense reduction requires two, four, or eight slices"
                 )
             programs["reduce"] = reducer.warmup(
                 torch.float32,
@@ -833,7 +835,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 p.m * p.n,
                 BLOCK=1024,
                 PDL=p.programmatic_serialization,
-                grid=(triton.cdiv(p.m * p.n, 1024),),
+                grid=(triton.cdiv(p.m * p.n, 1024), p.l),
                 launch_pdl=p.programmatic_serialization,
             )
         return programs
@@ -876,6 +878,7 @@ class _DenseExecutionState:
         w_gscale=None,
         row_scale=None,
         split_k_workspace=None,
+        skip_split_k_reduction=False,
     ):
         p = self.lowering
         a, sfa = lhs
@@ -979,7 +982,12 @@ class _DenseExecutionState:
             out.zero_()
         elif split:
             temporary = _dense_split_storage(
-                split_k_workspace, p.policy.split_k_slices, m, p.n, self.device
+                split_k_workspace,
+                p.policy.split_k_slices,
+                m,
+                p.n,
+                self.device,
+                l=p.l,
             )
         self.gemm(
             a_tensor_gpu=a,
@@ -990,8 +998,8 @@ class _DenseExecutionState:
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
         )
-        if temporary is not None:
-            self.reduction[(triton.cdiv(m * p.n, 1024), 1, 1)](
+        if temporary is not None and not skip_split_k_reduction:
+            self.reduction[(triton.cdiv(m * p.n, 1024), p.l, 1)](
                 temporary, out, m * p.n, 1024, p.programmatic_serialization
             )
         return out

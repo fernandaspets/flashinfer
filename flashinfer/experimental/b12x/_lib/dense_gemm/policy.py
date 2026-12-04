@@ -46,6 +46,7 @@ def _select_default_mma_tiler_mn(
     *,
     is_mxfp8: bool,
     is_mxfp6: bool = False,
+    block_fp8: bool = False,
     expected_m: Optional[int] = None,
     k: Optional[int] = None,
 ) -> Tuple[int, int]:
@@ -94,7 +95,9 @@ def _select_default_mma_tiler_mn(
                 and _use_low_sm_dense_tactics(sm_count)
             ):
                 return (64, 128)
-            if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+            if not block_fp8 and _use_high_sm_mxfp8_bk64_prefill(
+                expected_m, n, k, sm_count
+            ):
                 return (128, 128)
             if (
                 expected_m >= 2048
@@ -118,6 +121,29 @@ def _select_default_mma_tiler_mn(
                 return (16, 64)
             if expected_m <= 8 or (expected_m <= 16 and (n, k) == (16384, 1024)):
                 return (16, 128)
+            if (
+                not block_fp8
+                and k is not None
+                and not _use_low_sm_dense_tactics(sm_count)
+            ):
+                # At M=128 on wide-N high-SM shapes (wo_b_full, wo_b_tp4, q_b_tp4,
+                # engram, shared_down), 64x128 halves B weight reloads vs 32x128
+                # while still saturating the SM grid (0-ULP); index_q (4096x1280)
+                # doubles N-tile wave fill with 64x64 (-0.95us/call, 0-ULP).
+                if expected_m == 128 and n == 4096 and k <= 1536:
+                    return (64, 64)
+                if expected_m == 128 and n >= 4096:
+                    return (64, 128)
+                # Narrow-wide deep-K shapes (e.g. qkv_a 1792x5120) gain 2x N-tile
+                # wave parallelism with 64x64 across M=48..384 (0-ULP).
+                if (
+                    n <= 2048
+                    and k >= 4096
+                    and 48 <= expected_m <= 384
+                ):
+                    return (64, 64)
+                if expected_m == 256 and n == 5120 and k >= 16384:
+                    return (128, 64)
             if expected_m <= 128:
                 return (32, 128)
             return (64, 128)
@@ -128,6 +154,29 @@ def _select_default_mma_tiler_mn(
             return (16, 64)
         if m <= 8:
             return (16, 128)
+        # M-independent high-SM BK64 tile for ultra-wide short-K prefill
+        # projections (e.g. row-sharded q_b_full 32768x1280, always M>=128):
+        # 256 N-tiles already saturate 170-188 SMs so (128,128) BK64 wins from
+        # M=128 (-2us) through M=512 (-25us) and M=1024 (-43us), 0-ULP.
+        if (
+            not block_fp8
+            and n >= 32768
+            and k is not None
+            and k <= 1536
+            and not _use_low_sm_dense_tactics(sm_count)
+        ):
+            return (128, 128)
+        # M-independent high-SM tile for narrow-wide deep-K projections (e.g.
+        # qkv_a 1792x5120): 64x64 doubles CTA waves vs 64x128 across M=39..256
+        # (M>=2048 passes expected_m=M and uses 128x64).
+        if (
+            not block_fp8
+            and n <= 2048
+            and k is not None
+            and k >= 4096
+            and not _use_low_sm_dense_tactics(sm_count)
+        ):
+            return (64, 64)
         # Wide-N MXFP8: the 128x128 pin spans only ceil(N/128) column tiles, so
         # at small/medium M it launches ~32-64 CTAs and runs flat (~80us, B-BW
         # starved). It is in fact the WORST tile at every M (geomean ~121us over
@@ -159,6 +208,19 @@ def _select_default_mma_tiler_mn(
         # contract.
         if expected_m == 1 or (expected_m is None and m == 1):
             return (16, 64)
+        if not block_fp8 and _use_high_sm_mxfp8_bk64_prefill(
+            expected_m, n, k, sm_count
+        ):
+            return (128, 128)
+        if (
+            not block_fp8
+            and expected_m == 512
+            and n == 1536
+            and k is not None
+            and k >= 4096
+            and not _use_low_sm_dense_tactics(sm_count)
+        ):
+            return (128, 64)
         if (
             expected_m is not None
             and expected_m >= 2048
@@ -167,8 +229,33 @@ def _select_default_mma_tiler_mn(
             and k >= 2048
         ):
             return (128, 64)
+        # Narrow deep-K shapes (e.g. TP4 shared_gu 1152x5120, 1536x5120) on high-SM
+        # GPUs: with multi-M-tile L2 weight reuse preserved (b_evict_first=False),
+        # (64,64) doubles SM wave fill vs (64,128) at M=256 (-6.0us/call, 0-ULP) and
+        # beats (32,64) across M=61..128 (-0.9..-1.7us/call, 0-ULP); tiny M=16..32
+        # keeps 4-warp (32,64).
+        if (
+            not block_fp8
+            and expected_m is not None
+            and 33 <= expected_m <= 256
+            and n <= 1536
+            and k is not None
+            and k >= 4096
+            and not _use_low_sm_dense_tactics(sm_count)
+        ):
+            return (64, 64)
         if expected_m is not None and expected_m > 128:
             return (64, 128)
+        if (
+            not block_fp8
+            and expected_m is not None
+            and 16 <= expected_m <= 32
+            and n <= 1152
+            and k is not None
+            and k >= 4096
+            and not _use_low_sm_dense_tactics(sm_count)
+        ):
+            return (32, 64)
         return (64, 64)
 
     plan_m = expected_m if expected_m is not None else m
@@ -258,10 +345,21 @@ def _use_high_sm_mxfp8_bk64_prefill(
 ) -> bool:
     if (
         expected_m is None
-        or expected_m < 2048
         or k is None
         or _use_low_sm_dense_tactics(sm_count)
     ):
+        return False
+    # Medium-M high-SM (170-188 SM) MXFP8 BK64 specializations (0-ULP vs BK128):
+    # - very wide short-K (q_b_full N>=32768, K<=1536): M>=128 already spans >=256 N-tiles.
+    # - wo_b_full (N=5120, K=8192): M>=512 halves B reloads cleanly.
+    # - shared_gu (N=1536, K>=4096): M=1024 halves B reloads cleanly.
+    if expected_m >= 128 and n >= 32768 and k <= 1536:
+        return True
+    if expected_m >= 512 and n == 5120 and k == 8192:
+        return True
+    if expected_m == 1024 and n == 1536 and k >= 4096:
+        return True
+    if expected_m < 2048:
         return False
     return (
         (n >= 4096 and k <= 1536)
@@ -283,6 +381,14 @@ def _select_mxfp8_tile_k(
         return 64
     plan_m = expected_m if expected_m is not None else m
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+        return 64
+    if (
+        expected_m is None
+        and m > 8
+        and n >= 32768
+        and k <= 1536
+        and not _use_low_sm_dense_tactics(sm_count)
+    ):
         return 64
     if (
         expected_m is not None
@@ -377,6 +483,7 @@ def _select_default_dense_gemm_plan(
         sm_count,
         is_mxfp8=is_mxfp8,
         is_mxfp6=is_mxfp6,
+        block_fp8=block_fp8,
         expected_m=expected_m,
         k=k,
     )

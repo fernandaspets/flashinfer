@@ -1139,3 +1139,127 @@ def bfloat2_to_float2_scaled(
     f1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
 
     return Float32(f0), Float32(f1)
+
+
+@dsl_user_op
+def e4m3_scale_byte_to_bf16x2_sm120(
+    scale: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Convert one E4M3 scale byte to a duplicated bf16x2 factor on SM120a."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(scale).ir_value(loc=loc, ip=ip)],
+            """
+        {
+            .reg .b16 sf;
+            .reg .b32 sf_pair;
+            shl.b32 sf_pair, $1, 8;
+            or.b32 sf_pair, $1, sf_pair;
+            cvt.u16.u32 sf, sf_pair;
+            cvt.rn.bf16x2.e4m3x2 $0, sf;
+        }
+        """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+
+@dsl_user_op
+def nvfp4_pair_scaled_bf16x2_sm120(
+    packed: Uint32, factors: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Decode one packed NVFP4 byte and multiply by preconverted bf16x2 scale."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(packed).ir_value(loc=loc, ip=ip),
+                Uint32(factors).ir_value(loc=loc, ip=ip),
+            ],
+            """
+        {
+            .reg .b8 q;
+            .reg .b32 values;
+            cvt.u8.u32 q, $1;
+            cvt.rn.bf16x2.e2m1x2 values, q;
+            mul.bf16x2 $0, values, $2;
+        }
+        """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+
+@dsl_user_op
+def ue8m0_scale_byte_to_bf16x2_sm120(
+    scale: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Convert one UE8M0 scale byte to a duplicated bf16x2 factor on SM120a."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(scale).ir_value(loc=loc, ip=ip)],
+            """
+        {
+            .reg .b16 sf;
+            .reg .b32 sf_pair;
+            shl.b32 sf_pair, $1, 8;
+            or.b32 sf_pair, $1, sf_pair;
+            cvt.u16.u32 sf, sf_pair;
+            cvt.rn.bf16x2.ue8m0x2 $0, sf;
+        }
+        """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+
+@dsl_user_op
+def mxfp8_pair_scaled_bf16x2_sm120(
+    packed: Uint32, factors: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Decode two packed E4M3 bytes and multiply by preconverted bf16x2 scale."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(packed).ir_value(loc=loc, ip=ip),
+                Uint32(factors).ir_value(loc=loc, ip=ip),
+            ],
+            """
+        {
+            .reg .b16 q;
+            .reg .b32 values;
+            cvt.u16.u32 q, $1;
+            cvt.rn.bf16x2.e4m3x2 values, q;
+            mul.bf16x2 $0, values, $2;
+        }
+        """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+

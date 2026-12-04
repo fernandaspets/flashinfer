@@ -70,6 +70,7 @@ from b12x._lib.dense_gemm.policy import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16,
     _reduce_split_k4_bf16,
+    _reduce_split_k8_bf16,
 )
 
 
@@ -247,20 +248,21 @@ def _expand_packed_mxfp6_ab(t: torch.Tensor, num_codes: int) -> torch.Tensor:
     return e_lxk.permute(1, 2, 0)  # (X, num_codes, L), K stride 1
 
 
-def _dense_split_storage(workspace, slices, m, n, device):
+def _dense_split_storage(workspace, slices, m, n, device, l: int = 1):
+    total_slices = l * slices
     if workspace is None:
-        return torch.empty((slices, m, n), dtype=torch.float32, device=device)
+        return torch.empty((total_slices, m, n), dtype=torch.float32, device=device)
     if (
         workspace.dtype != torch.float32
         or workspace.device != device
         or not workspace.is_contiguous()
         or workspace.data_ptr() % 16
-        or workspace.numel() < slices * m * n
+        or workspace.numel() < total_slices * m * n
     ):
         raise ValueError(
             "split-K workspace must be aligned contiguous FP32 storage with sufficient capacity"
         )
-    return workspace.view(-1)[: slices * m * n].view(slices, m, n)
+    return workspace.view(-1)[: total_slices * m * n].view(total_slices, m, n)
 
 
 def dense_gemm(
@@ -750,19 +752,27 @@ def dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
                 "autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        allowed_slices = (1, 2, 4, 8) if mxfp8_autotune else (1, 2, 4)
+        if _split_k_slices_override not in allowed_slices:
+            expected = "1, 2, 4, or 8" if mxfp8_autotune else "1, 2, or 4"
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                f"FP8 _split_k_slices_override must be {expected}, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            row_limit = 16 if mxfp8_autotune else 8
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
-                raise ValueError(
-                    f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
-                    f"L=1, and an unswapped plan; got M={m}, L={l}, "
-                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
-                )
+            if mxfp8_autotune:
+                if swap_ab:
+                    raise ValueError(
+                        "split-K MXFP8 autotuning requires an unswapped plan; "
+                        f"got M={m}, L={l}, tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
+            else:
+                if m > 8 or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+                    raise ValueError(
+                        "split-K FP8 autotuning requires M<=8 within one M tile, "
+                        f"L=1, and an unswapped plan; got M={m}, L={l}, "
+                        f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
                     "split-K FP8 autotuning requires the staged K-tile count "
@@ -770,7 +780,7 @@ def dense_gemm(
                     f"slices={_split_k_slices_override}"
                 )
             if (
-                _split_k_slices_override > 2
+                _split_k_slices_override == 4
                 and allow_bf16_atomic_reduction
                 and not _B12X_DENSE_SPLITK_TURBO
             ):
@@ -784,7 +794,7 @@ def dense_gemm(
             use_m1_non_tma=policy.use_m1_non_tma,
             split_k_slices=_split_k_slices_override,
             split_k_atomic_bf16=(
-                _split_k_slices_override > 1
+                _split_k_slices_override in (2, 4)
                 and _B12X_DENSE_SPLITK_TURBO
                 and allow_bf16_atomic_reduction
             ),
@@ -836,7 +846,7 @@ def dense_gemm(
     if split_k_atomic_bf16:
         kernel_c_l = l
     elif split_k_output:
-        kernel_c_l = split_k_slices
+        kernel_c_l = l * split_k_slices
     else:
         kernel_c_l = l
     alpha_is_one = alpha is None
@@ -1159,8 +1169,10 @@ def dense_gemm(
     split_scratch = None
     if split_k_output:
         if out is None:
-            out = torch.empty(
-                (m, n, l),
+            out = _empty_dense_gemm_output(
+                m,
+                n,
+                l,
                 dtype=cutlass_to_torch_dtype(c_cutlass_dtype),
                 device=a_torch.device,
             )
@@ -1168,7 +1180,7 @@ def dense_gemm(
             out.zero_()
         else:
             split_storage = _dense_split_storage(
-                _split_k_workspace, split_k_slices, m, n, a_torch.device
+                _split_k_workspace, split_k_slices, m, n, a_torch.device, l=l
             )
             split_scratch = split_storage.permute(1, 2, 0)
     elif out is None:
@@ -1271,11 +1283,15 @@ def dense_gemm(
         assert split_scratch is not None
         assert out is not None
         if split_k_slices == 2:
-            _reduce_split_k2_bf16(split_scratch, out, m=m, n=n)
+            _reduce_split_k2_bf16(split_scratch, out, m=m, n=n, l=l)
         elif split_k_slices == 4:
-            _reduce_split_k4_bf16(split_scratch, out, m=m, n=n)
+            _reduce_split_k4_bf16(split_scratch, out, m=m, n=n, l=l)
+        elif split_k_slices == 8:
+            _reduce_split_k8_bf16(split_scratch, out, m=m, n=n, l=l)
         else:
-            raise ValueError("FP32 split-K reduction requires two or four slices")
+            raise ValueError(
+                "FP32 split-K reduction requires two, four, or eight slices"
+            )
         result = out
     if _B12X_TIMING:
         t_launch = time.perf_counter()

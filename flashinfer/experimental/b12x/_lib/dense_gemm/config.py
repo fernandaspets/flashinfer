@@ -457,6 +457,62 @@ def _dense_gemm_policy_for(
     )
 
 
+def _select_sm120_mxfp8_multi_m_split_k(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    sm_count: int,
+    allow_bf16_atomic_reduction: bool = True,
+    workspace_nbytes: Optional[int] = None,
+) -> int:
+    """Select an SM120 split-K slice count for SM-starved multi-M MXFP8 GEMMs.
+
+    Targets high-SM SM120 GPUs (e.g. 170-188 SMs on RTX 5090 / RTX PRO 6000)
+    where narrow-output projections (e.g. qkv_a 1792x5120, shared.gate_up
+    1152x5120) at M=17..256 launch far fewer CTAs than available SMs.
+    """
+    if (
+        sm_count < 128
+        or m < 17
+        or m > 256
+        or tile_k != 128
+        or k < 4096
+        or n > 2560
+    ):
+        return 1
+    work_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n)
+    if work_tiles * 2 > sm_count:
+        return 1
+    for slices in (4, 2):
+        if work_tiles * slices > sm_count:
+            continue
+        if k % (tile_k * slices) != 0 or k // (tile_k * slices) < 4:
+            continue
+        if (
+            slices == 4
+            and allow_bf16_atomic_reduction
+            and not _B12X_DENSE_SPLITK_TURBO
+        ):
+            continue
+        uses_atomic = (
+            slices in (2, 4)
+            and _B12X_DENSE_SPLITK_TURBO
+            and allow_bf16_atomic_reduction
+        )
+        if (
+            workspace_nbytes is not None
+            and not uses_atomic
+            and slices * m * n * 4 > workspace_nbytes
+        ):
+            continue
+        return slices
+    return 1
+
+
 def _select_block_fp8_decode_slices(
     m: int,
     n: int,
