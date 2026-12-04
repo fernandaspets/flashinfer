@@ -1139,3 +1139,23 @@ def bfloat2_to_float2_scaled(
     f1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
 
     return Float32(f0), Float32(f1)
+
+
+@dsl_user_op
+def pack_f32x2_to_bfloat2_ieee(x0: Float32, x1: Float32, *, loc=None, ip=None) -> Uint32:
+    """Pack 2 float32 values into one bf16x2 register preserving IEEE +/-inf and NaN."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(x0).ir_value(loc=loc, ip=ip),
+                Float32(x1).ir_value(loc=loc, ip=ip),
+            ],
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
