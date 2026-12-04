@@ -238,6 +238,11 @@ class _RecordedDmaKernels:
             ("wait_flag", self._current_stream().name, flag_ptr, counter_ptr)
         )
 
+    def dma_wait_prev_flag(self, flag_ptr: int, counter_ptr: int) -> None:
+        self._ops.append(
+            ("wait_prev_flag", self._current_stream().name, flag_ptr, counter_ptr)
+        )
+
     def dma_quant_mx(self, src: int, payload: int, scales: int, elems: int) -> None:
         self._ops.append(
             ("quant_mx", self._current_stream().name, src, payload, scales, elems)
@@ -286,6 +291,16 @@ def _run_u32_wait(flag_ptr: int, counter_ptr: int) -> None:
     counter.value = (counter.value + 1) & 0xFFFFFFFF
     assert flag.value == counter.value, (
         f"flag mismatch at 0x{flag_ptr:x}: observed={flag.value}, expected={counter.value}"
+    )
+
+
+def _run_u32_wait_prev(flag_ptr: int, counter_ptr: int) -> None:
+    counter = ctypes.c_uint32.from_address(counter_ptr)
+    flag = ctypes.c_uint32.from_address(flag_ptr)
+    expected = counter.value
+    counter.value = (expected + 1) & 0xFFFFFFFF
+    assert flag.value == expected, (
+        f"prev-flag mismatch at 0x{flag_ptr:x}: observed={flag.value}, expected={expected}"
     )
 
 
@@ -404,11 +419,12 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
             scratch_lo = scratch_base[r]
             scratch_hi = scratch_lo + ag_steps * shard_capacity
 
-            # 1. Input-ready fanout to copy, flag, and local streams.
-            assert log[0] == ("record_event", "main", "input_ready")
-            assert ("wait_event", "copy", "input_ready") in log[:5]
-            assert ("wait_event", "flag", "input_ready") in log[:5]
-            assert ("wait_event", "local", "input_ready") in log[:5]
+            # 1. Deferred done-wait runs at entry before input-ready fanout to copy, flag, and local streams.
+            assert log[0][0] == "wait_prev_flag" and log[0][1] == "main"
+            assert log[1] == ("record_event", "main", "input_ready")
+            assert ("wait_event", "copy", "input_ready") in log[:6]
+            assert ("wait_event", "flag", "input_ready") in log[:6]
+            assert ("wait_event", "local", "input_ready") in log[:6]
 
             # 2. Main stream never issues any dma_copy; local self-copy runs on local.
             assert not any(ev[0] == "copy" and ev[1] == "main" for ev in log)
@@ -445,14 +461,11 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
                     assert log[idx + 1] == ("wait_event", "local", ev[2])
                     assert log[idx + 2][0] == "copy" and log[idx + 2][1] == "local"
 
-            # 5. Main joins copy, flag, and local streams strictly before trailing done handshake.
-            done_flag_idx = len(log) - 2
+            # 5. Main joins copy, flag, and local streams strictly before trailing done publish
+            #    (no trailing wait_flag; the matching wait runs at entry of the next call).
+            done_flag_idx = len(log) - 1
             assert (
                 log[done_flag_idx][0] == "set_flag" and log[done_flag_idx][1] == "main"
-            )
-            assert (
-                log[done_flag_idx + 1][0] == "wait_flag"
-                and log[done_flag_idx + 1][1] == "main"
             )
             drain_events = set(log[done_flag_idx - 3 : done_flag_idx])
             assert drain_events == {
@@ -460,6 +473,11 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
                 ("wait_stream", "main", "flag"),
                 ("wait_stream", "main", "local"),
             }
+
+        # Entry deferred done-wait (call 1 passes on zero-init; call k>=2 waits on call k-1's set_flag).
+        for r in range(world_size):
+            _, _, fptr, cptr = per_rank_log[r][0]
+            _run_u32_wait_prev(fptr, cptr)
 
         # Execute simulated ring hops and decoupled local copies in valid cross-rank order.
         for r in range(world_size):
@@ -508,13 +526,10 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
             for _, _, dst, src, nbytes in local_copies[1:]:
                 ctypes.memmove(dst, src, nbytes)
 
-        # Trailing neighbor done handshake.
-        for r in range(world_size):
-            _, _, fptr, cptr = per_rank_log[r][-2]
-            _run_u32_publish(fptr, cptr)
+        # Trailing neighbor done publish (consumed by next call's entry wait_prev_flag).
         for r in range(world_size):
             _, _, fptr, cptr = per_rank_log[r][-1]
-            _run_u32_wait(fptr, cptr)
+            _run_u32_publish(fptr, cptr)
 
         expected = torch.stack(inputs, dim=0)
         for r in range(world_size):
