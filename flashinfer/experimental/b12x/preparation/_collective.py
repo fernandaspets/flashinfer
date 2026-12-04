@@ -74,6 +74,40 @@ class _Cancelled(Exception):
     pass
 
 
+def _bucket_eligible(obligation):
+    """Return the structural legal assignments that define bucket compatibility.
+
+    Size-varying efficiency pruning and equivalence deduplication change the
+    enumerated candidate list across payload sizes without changing which
+    configurations are structurally legal. Keying buckets on legal assignments
+    preserves safety separation when predicates or scratch limits differ while
+    allowing nearby payload sizes to share full anchors.
+    """
+    if obligation.coverage.get("scratch_ineligible_count", 0):
+        return tuple(
+            sorted((assignment for assignment, _ in obligation.candidates), key=digest)
+        )
+    space = obligation.configuration.space
+    contract = obligation.request.plan.contract
+    if not space.efficiency_predicates and contract.equivalence_key is None:
+        return tuple(
+            sorted((assignment for assignment, _ in obligation.candidates), key=digest)
+        )
+    query = obligation.configuration.query
+    device = obligation.configuration.device
+    legal = []
+    for raw in space._product(0, {}):
+        if not all(predicate(raw) for predicate in space.predicates):
+            continue
+        assignment = FrozenMapping(raw)
+        try:
+            contract._lower(query, device, assignment)
+        except ValueError:
+            continue
+        legal.append(assignment)
+    return tuple(sorted(legal, key=digest))
+
+
 def tuning_bucket(obligation):
     request = obligation.request
     contract = request.plan.contract
@@ -97,9 +131,7 @@ def tuning_bucket(obligation):
         return None
     if not isinstance(bucket, CollectiveBucket):
         raise TypeError("collective_bucket must return a CollectiveBucket or None")
-    eligible = tuple(
-        sorted((assignment for assignment, _ in obligation.candidates), key=digest)
-    )
+    eligible = _bucket_eligible(obligation)
     return replace(
         bucket,
         identity=FrozenMapping(
@@ -368,17 +400,51 @@ def select(job, obligation, selections):
             )
         if grid is not None and grid.role == "refined":
             before = len(obligation.candidates)
-            obligation.candidates = [
-                (assignment, config)
+            by_assignment = {
+                assignment: (assignment, config)
                 for assignment, config in obligation.candidates
-                if assignment in grid_choices
-            ]
-            if not obligation.candidates:
+            }
+            ordered_choices = tuple(sorted(grid_choices, key=digest))
+
+            def _select_refined(*, apply_efficiency: bool):
+                selected = []
+                seen_equiv = set()
+                for choice in ordered_choices:
+                    pair = by_assignment.get(choice)
+                    if pair is None:
+                        if apply_efficiency and not obligation.configuration.space._passes_efficiency(
+                            choice
+                        ):
+                            continue
+                        config = contract._lower(
+                            obligation.configuration.query,
+                            obligation.configuration.device,
+                            choice,
+                        )
+                        pair = (choice, config)
+                    if contract.equivalence_key is not None:
+                        ekey = contract.equivalence_key(
+                            obligation.configuration.query,
+                            obligation.configuration.device,
+                            pair[1],
+                        )
+                        ekey_id = digest(ekey) if isinstance(ekey, Mapping) else ekey
+                        if ekey_id in seen_equiv:
+                            continue
+                        seen_equiv.add(ekey_id)
+                    selected.append(pair)
+                return selected
+
+            refined = _select_refined(apply_efficiency=True)
+            if not refined:
+                refined = _select_refined(apply_efficiency=False)
+            if not refined:
                 raise ValueError(
                     "collective bucket choices have no eligible configurations"
                 )
-            obligation.coverage["bucket_pruned_count"] = before - len(
-                obligation.candidates
+            obligation.candidates = refined
+            obligation.coverage["bucket_pruned_count"] = max(
+                0, before - len(obligation.candidates)
             )
         try:
             if grid is not None and grid.role == "reused":
@@ -508,17 +574,31 @@ def _prepare_trial(
 def _reuse_calibration(job, obligation, choice):
     live = []
     try:
-        index, (assignment, config) = next(
-            (index, candidate)
-            for index, candidate in enumerate(obligation.candidates)
-            if candidate[0] == choice
+        match = next(
+            (
+                (index, candidate)
+                for index, candidate in enumerate(obligation.candidates)
+                if candidate[0] == choice
+            ),
+            None,
         )
+        if match is None:
+            contract = obligation.request.plan.contract
+            index = 0
+            assignment = choice
+            config = contract._lower(
+                obligation.configuration.query,
+                obligation.configuration.device,
+                assignment,
+            )
+        else:
+            index, (assignment, config) = match
         yield from _prepare_trial(
             job, obligation, index, assignment, config, live, capture=False
         )
         obligation.coverage.update(
             measured_count=0,
-            bucket_pruned_count=len(obligation.candidates) - 1,
+            bucket_pruned_count=max(0, len(obligation.candidates) - 1),
             bucket_choices=(choice.to_dict(),),
         )
         obligation.cache_pending = True

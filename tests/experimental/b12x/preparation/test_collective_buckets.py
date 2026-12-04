@@ -1088,3 +1088,170 @@ def test_each_producer_agrees_on_validation_and_cancellation_before_invoking_aga
                 job.close()
             assert compiler._call_cute_compile is original_compile
             assert knobs.compilation.listener is original_listener
+
+
+def _dsv41_tp4_allreduce_request(rows, *, preferred, validated, has_addend=True):
+    from b12x.comm.pcie._collective_tuning import (
+        CollectiveConfig,
+        CollectiveQuery,
+        TUNING,
+    )
+    from b12x.preparation import MemoryRequirements, Plan
+
+    hidden = 5120
+    size_packs = (rows * hidden) // 8
+    pull_blocks = min(32, max(1, -(-size_packs // 512)))
+    simple_blocks = min(36, max(1, -(-size_packs // 128)))
+    native_oneshot = dict(
+        world_size=4,
+        rank=0,
+        topology="pcie_ipc",
+        surface="OneshotAllReduce.all_reduce",
+        setup=dict(shape=(rows, hidden), payload_ready_max_blocks=64),
+    )
+    alternatives = {}
+    for name, default_blocks, default_threads in (
+        ("pull", pull_blocks, 512),
+        ("remote_push_full", 16, 256),
+        ("remote_push_ll", 36, 128),
+        ("remote_push_rsag", 16, 256),
+        ("remote_push_simple", simple_blocks, 128),
+    ):
+        call = dict(
+            transport=name,
+            dtype="bfloat16",
+            stage_input=True,
+            size_packs=size_packs,
+            threads=default_threads,
+            blocks=default_blocks,
+        )
+        if has_addend:
+            call["has_addend"] = True
+        alternatives[name] = dict(native_oneshot, call=call)
+    ts_call = dict(
+        dtype="bfloat16",
+        shape=(rows, hidden),
+        threads=128,
+        block_limit=64,
+        row_elems=8,
+        transport="push",
+    )
+    if has_addend:
+        ts_call["has_addend"] = True
+    native_ts = dict(
+        world_size=4,
+        rank=0,
+        topology="pcie_ipc",
+        surface="PCIeTwoShotBF16.all_reduce",
+        setup={},
+    )
+    alternatives["twoshot"] = dict(native_ts, call=ts_call)
+    alternatives["twoshot_pairwise"] = dict(
+        native_ts,
+        call=dict(ts_call, block_limit=8, payload_schedule="pairwise"),
+    )
+    query = CollectiveQuery(
+        operation="all_reduce",
+        world_size=4,
+        rank=0,
+        alternatives=FrozenMapping(alternatives),
+        default=CollectiveConfig(implementation="remote_push_rsag", threads=256, blocks=16),
+    )
+
+    def benchmark(state, rows=rows):
+        return PreparedCall(
+            run=lambda: None,
+            output=5 if state == preferred else 9,
+            produce=lambda: None,
+            validate=lambda: validated.append((rows, state)),
+        )
+
+    plan = Plan(
+        contract=TUNING,
+        query=query,
+        _compile_jobs=lambda config, device: (),
+        _memory_requirements=lambda config, device: MemoryRequirements(),
+        _materialize=lambda selection, device: selection.config,
+        _benchmark_call=benchmark,
+    )
+    name = f"dsv41-r{rows}-add{int(has_addend)}"
+    return plan.request(
+        name=name,
+        collective=CollectiveRequirement(name, (0, 1, 2, 3)),
+        prepare_call=lambda state: PreparedCall(run=lambda: None),
+    )
+
+
+def test_tp4_allreduce_dsv41_shapes_collapse_into_shared_bucket_family(
+    tmp_path, host_races
+):
+    from b12x.comm.pcie._collective_tuning import CollectiveConfig
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    preferred = CollectiveConfig(
+        implementation="remote_push_rsag", threads=256, blocks=64
+    )
+    # Crosses exact-ceil block counts, _efficient_plain_grid thresholds (R=52, 103, 205, 410),
+    # and twoshot _equivalence_key thresholds while sharing one bucket family.
+    rows_list = (1, 2, 3, 5, 10, 15, 25, 45, 55, 100, 115, 198, 224, 256, 448)
+    validated = []
+    items = [
+        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=validated)
+        for rows in rows_list
+    ]
+    with session(tmp_path, prime=False) as engine:
+        engine.device = DetectedDevice(
+            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+        )
+        result = engine.prepare(items, coordinator=coordinate)
+    # Six bands across R=1..448 -> 7 full anchors (smallest + 1 per band); all others refined.
+    measured = {rows: result.coverage[f"dsv41-r{rows}-add1"]["measured_count"] for rows in rows_list}
+    full = [rows for rows, count in measured.items() if count > 16]
+    refined_or_reused = [rows for rows, count in measured.items() if count <= 16]
+    assert len(full) <= 7
+    assert len(refined_or_reused) >= len(rows_list) - 7
+    for rows in rows_list:
+        assert result.selections[f"dsv41-r{rows}-add1"].config == preferred
+    # Warm reload restores every shape without re-measuring.
+    items_warm = [
+        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=[])
+        for rows in rows_list
+    ]
+    with session(tmp_path, prime=False) as engine:
+        engine.device = DetectedDevice(
+            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+        )
+        warm = engine.prepare(items_warm, coordinator=coordinate)
+    assert warm.benchmarked_candidates == 0
+    for rows in rows_list:
+        assert warm.selections[f"dsv41-r{rows}-add1"].source == "cached"
+        assert warm.selections[f"dsv41-r{rows}-add1"].config == preferred
+
+
+def test_refined_and_reused_handle_equivalence_deduplicated_parent_winner(
+    tmp_path, host_races
+):
+    from b12x.comm.pcie._collective_tuning import CollectiveConfig
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    # (twoshot, 128, 64) is legal at every size but equivalence-deduplicated to
+    # smaller blocks on R=1..28; refined (R=5, in band 7 with anchor R=6) and
+    # reused (R=26 vs R=27, same upper_bytes) must lower it cleanly.
+    preferred = CollectiveConfig(implementation="twoshot", threads=128, blocks=64)
+    rows_list = (1, 5, 6, 26, 27, 256)
+    validated = []
+    items = [
+        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=validated)
+        for rows in rows_list
+    ]
+    with session(tmp_path, prime=False) as engine:
+        engine.device = DetectedDevice(
+            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+        )
+        result = engine.prepare(items, coordinator=coordinate)
+    # R=26 and R=27 share upper_bytes=278528: R=26 reuses R=27's winner with 0 measurements.
+    assert result.coverage["dsv41-r26-add1"]["measured_count"] == 0
+    assert result.selections["dsv41-r26-add1"].config == result.selections["dsv41-r27-add1"].config
+    assert 0 < result.coverage["dsv41-r5-add1"]["measured_count"] <= 16
+    assert result.selections["dsv41-r256-add1"].config == preferred
+

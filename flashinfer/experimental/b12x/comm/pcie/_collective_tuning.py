@@ -155,7 +155,6 @@ def _configs(query, device=None):
                         active_blocks=active,
                     )
             continue
-        yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
         if (
             query.world_size in (2, 3, 4, 6, 8, 10)
             and query.operation == "all_reduce"
@@ -183,17 +182,18 @@ def _configs(query, device=None):
             base_grids = (1, 2, 4, 8, 16, 32, _MAX_BLOCKS)
             if max_blocks > _MAX_BLOCKS:
                 base_grids = (*base_grids, max_blocks)
-            units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+            # Keep the plain all-reduce grid ladder size-independent so nearby
+            # payload sizes share a collective tuning bucket instead of splitting
+            # into singleton buckets on exact ceil(units / threads) counts.
+            if query.default.implementation == name:
+                yield query.default
             for count_threads in (32, 64, 128, 256, 512):
-                grids = (
-                    *base_grids,
-                    min(max_blocks, max(1, -(-units // count_threads))),
-                )
-                for count_blocks in dict.fromkeys(grids):
+                for count_blocks in base_grids:
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name == "dcp_word":
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             from math import prod
 
             element_bytes = 1 if call["dtype"] == "torch.float8_e4m3fn" else 2
@@ -216,27 +216,15 @@ def _configs(query, device=None):
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name == "twoshot":
-            from math import prod
-
-            packs = prod(call["shape"]) // 8
-            shard = -(-packs // query.world_size)
+            if query.default.implementation == name:
+                yield query.default
             for count_threads in (32, 64, 128, 256, 512):
-                for count in dict.fromkeys(
-                    (
-                        1,
-                        2,
-                        4,
-                        8,
-                        16,
-                        32,
-                        64,
-                        min(64, max(1, -(-shard // count_threads))),
-                    )
-                ):
+                for count in (1, 2, 4, 8, 16, 32, 64):
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count
                     )
         elif name == "dcp":
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             setup = payload["setup"]
             thread_values = (
                 (threads,)
@@ -253,6 +241,8 @@ def _configs(query, device=None):
                     yield CollectiveConfig(
                         implementation=name, threads=threads, blocks=count
                     )
+        else:
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
 
 
 def _efficient_plain_grid(query, value):
