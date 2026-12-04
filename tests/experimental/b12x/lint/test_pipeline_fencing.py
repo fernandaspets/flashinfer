@@ -12,7 +12,9 @@ wrappers in ``b12x._lib.pipeline``.  This stdlib-only AST check forbids:
     ``flashinfer/experimental/b12x/_lib/pipeline.py``, and
   - referencing ``PipelineTmaAsync`` or ``PipelineAsync`` on any module alias
     imported from ``cutlass`` / ``cutlass.pipeline`` (including static
-    ``PipelineAsync.consumer_release(...)`` calls).
+    ``PipelineAsync.consumer_release(...)`` calls), and
+  - releasing hand-rolled empty mbarriers in ``UnifiedDecodeKernel`` without
+    an unconditional ``async.shared`` CTA fence before ``barrier(barrier_id=3)``.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 EXP = REPO / "flashinfer/experimental/b12x"
 WRAPPER_REL = Path("flashinfer/experimental/b12x/_lib/pipeline.py")
+MLA_DECODE_REL = Path("flashinfer/experimental/b12x/attention/_shared/mla/kernel.py")
 
 FORBIDDEN_PIPELINE_CLASSES = frozenset({"PipelineTmaAsync", "PipelineAsync"})
 
@@ -198,3 +201,311 @@ def test_scanner_catches_bare_and_allows_fenced_patterns() -> None:
         assert not scan_source_for_bare_cutlass_pipelines(sample), (
             f"Unexpected violation for:\n{sample}"
         )
+
+
+def _is_async_shared_cta_fence_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    callee = _dotted_name(node.func)
+    if callee == "cute.arch.fence_view_async_shared":
+        return True
+    if callee != "cute.arch.fence_proxy":
+        return False
+    proxy = (
+        node.args[0]
+        if node.args
+        else next((kw.value for kw in node.keywords if kw.arg == "proxy"), None)
+    )
+    space = (
+        node.args[1]
+        if len(node.args) >= 2
+        else next((kw.value for kw in node.keywords if kw.arg == "space"), None)
+    )
+    return (
+        isinstance(proxy, ast.Constant)
+        and proxy.value == "async.shared"
+        and isinstance(space, ast.Constant)
+        and space.value == "cta"
+    )
+
+
+def _is_math_barrier3_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _dotted_name(node.func) != "cute.arch.barrier":
+        return False
+    barrier_id = (
+        node.args[0]
+        if node.args
+        else next((kw.value for kw in node.keywords if kw.arg == "barrier_id"), None)
+    )
+    return (
+        isinstance(barrier_id, ast.Constant)
+        and type(barrier_id.value) is int
+        and barrier_id.value == 3
+    )
+
+
+def _is_empty_mbarrier_arrive_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _dotted_name(node.func) != "cute.arch.mbarrier_arrive":
+        return False
+    if not node.args:
+        return False
+    arg0 = node.args[0]
+    return isinstance(arg0, ast.BinOp) and any(
+        isinstance(sub, ast.Name) and sub.id == "n_buf" for sub in ast.walk(arg0)
+    )
+
+
+def _direct_empty_mbarrier_arrives_in_stmts(stmts: list[ast.stmt]) -> list[ast.Call]:
+    return [
+        stmt.value
+        for stmt in stmts
+        if isinstance(stmt, ast.Expr) and _is_empty_mbarrier_arrive_call(stmt.value)
+    ]
+
+
+def _has_call_or_control_flow(stmt: ast.stmt) -> bool:
+    return any(
+        isinstance(
+            sub, (ast.Call, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.Try)
+        )
+        for sub in ast.walk(stmt)
+    )
+
+
+def scan_unified_decode_empty_mbarrier_fencing(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify every hand-rolled empty-mbarrier release in UnifiedDecodeKernel.
+
+    Each empty-slot ``cute.arch.mbarrier_arrive(mbar_base + n_buf + ...)``
+    release must be preceded in its enclosing convergent block by an
+    unconditional ``cute.arch.fence_view_async_shared()`` (or
+    ``cute.arch.fence_proxy("async.shared", space="cta")``) strictly before
+    the unconditional ``cute.arch.barrier(barrier_id=3, ...)`` that synchronizes
+    all math warps ahead of thread 0's arrival.
+    """
+    tree = ast.parse(source, filename=filename)
+    cls_node = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "UnifiedDecodeKernel"
+        ),
+        None,
+    )
+    if cls_node is None:
+        return 0, [f"{filename}: UnifiedDecodeKernel class not found"]
+
+    release_count = 0
+    violations: list[str] = []
+
+    def _validate_release(
+        stmts: list[ast.stmt], release_idx: int, arrives: list[ast.Call]
+    ) -> None:
+        nonlocal release_count
+        release_count += len(arrives)
+        line = arrives[0].lineno
+
+        barrier_idx: int | None = None
+        for i in range(release_idx - 1, -1, -1):
+            candidate = stmts[i]
+            if isinstance(candidate, ast.Expr) and _is_math_barrier3_call(
+                candidate.value
+            ):
+                barrier_idx = i
+                break
+        if barrier_idx is None:
+            violations.append(
+                f"{filename}:{line}: empty-mbarrier release lacks preceding "
+                "unconditional cute.arch.barrier(barrier_id=3, ...) in enclosing block"
+            )
+            return
+
+        if any(
+            _has_call_or_control_flow(s) for s in stmts[barrier_idx + 1 : release_idx]
+        ):
+            violations.append(
+                f"{filename}:{line}: unexpected call or control flow between "
+                "barrier(barrier_id=3) and empty-mbarrier release"
+            )
+            return
+
+        fence_idx: int | None = None
+        for i in range(barrier_idx - 1, -1, -1):
+            candidate = stmts[i]
+            if isinstance(candidate, ast.Expr) and _is_async_shared_cta_fence_call(
+                candidate.value
+            ):
+                fence_idx = i
+                break
+        if fence_idx is None:
+            violations.append(
+                f"{filename}:{line}: empty-mbarrier release lacks unconditional "
+                "async.shared CTA fence before barrier(barrier_id=3)"
+            )
+            return
+
+        if any(
+            _has_call_or_control_flow(s) for s in stmts[fence_idx + 1 : barrier_idx]
+        ):
+            violations.append(
+                f"{filename}:{line}: unexpected call or control flow between "
+                "async.shared CTA fence and barrier(barrier_id=3)"
+            )
+
+    def _walk_stmts(stmts: list[ast.stmt]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.Expr) and _is_empty_mbarrier_arrive_call(
+                stmt.value
+            ):
+                _validate_release(stmts, idx, [stmt.value])
+                continue
+
+            if isinstance(stmt, ast.If):
+                branch_arrives = _direct_empty_mbarrier_arrives_in_stmts(
+                    stmt.body
+                ) + _direct_empty_mbarrier_arrives_in_stmts(stmt.orelse)
+                has_tid_guard = any(
+                    isinstance(sub, ast.Name) and sub.id == "tid"
+                    for sub in ast.walk(stmt.test)
+                )
+                has_inner_barrier = any(
+                    isinstance(s, ast.Expr) and _is_math_barrier3_call(s.value)
+                    for s in (*stmt.body, *stmt.orelse)
+                )
+                if branch_arrives and (has_tid_guard or not has_inner_barrier):
+                    for branch in (stmt.body, stmt.orelse):
+                        for b_idx, b_stmt in enumerate(branch):
+                            if isinstance(
+                                b_stmt, ast.Expr
+                            ) and _is_empty_mbarrier_arrive_call(b_stmt.value):
+                                if any(
+                                    _has_call_or_control_flow(prev)
+                                    for prev in branch[:b_idx]
+                                ):
+                                    violations.append(
+                                        f"{filename}:{b_stmt.value.lineno}: unexpected "
+                                        "call or control flow inside release guard "
+                                        "before empty-mbarrier arrive"
+                                    )
+                    _validate_release(stmts, idx, branch_arrives)
+                    continue
+
+            for attr in ("body", "orelse", "finalbody"):
+                child_stmts = getattr(stmt, attr, None)
+                if isinstance(child_stmts, list):
+                    _walk_stmts(child_stmts)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk_stmts(handler.body)
+
+    _walk_stmts(cls_node.body)
+    return release_count, violations
+
+
+def test_unified_decode_kernel_fences_empty_mbarrier_releases() -> None:
+    kernel_path = REPO / MLA_DECODE_REL
+    release_count, violations = scan_unified_decode_empty_mbarrier_fencing(
+        kernel_path.read_text(encoding="utf-8"), filename=str(MLA_DECODE_REL)
+    )
+    assert release_count >= 2, (
+        f"Expected at least 2 empty-mbarrier release sites in UnifiedDecodeKernel, "
+        f"found {release_count}"
+    )
+    assert not violations, (
+        "Unfenced or misordered empty-mbarrier release(s) in UnifiedDecodeKernel:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_unified_decode_empty_mbarrier_scanner_catches_regressions() -> None:
+    def _wrap(body: str) -> str:
+        indented = "\n".join(f"            {line}" for line in body.splitlines())
+        return (
+            "class UnifiedDecodeKernel:\n"
+            "    def _kernel_body(self):\n"
+            "        for lc in range(active_chunks):\n"
+            f"{indented}\n"
+        )
+
+    good_samples = [
+        _wrap(
+            "cute.arch.fence_view_async_shared()\n"
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        _wrap(
+            'cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)"
+        ),
+    ]
+    for sample in good_samples:
+        count, violations = scan_unified_decode_empty_mbarrier_fencing(sample)
+        assert count == 1 and not violations, (
+            f"Unexpected violation for valid sample:\n{sample}\n{violations}"
+        )
+
+    bad_samples = [
+        # Missing fence entirely.
+        _wrap(
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        # Fence placed after barrier(3): math warps 1..N-1 are not ordered before tid 0's arrive.
+        _wrap(
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "cute.arch.fence_view_async_shared()\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        # Single-thread fence inside `if tid == Int32(0):`.
+        _wrap(
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.fence_view_async_shared()\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        # Wrong proxy / scope.
+        _wrap(
+            'cute.arch.fence_proxy("async.global")\n'
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        # SMEM read / call inserted between fence and barrier(3).
+        _wrap(
+            "cute.arch.fence_view_async_shared()\n"
+            "x = ld_shared(ptr)\n"
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+        # Unfenced call inside `if tid == Int32(0):` right before arrive.
+        _wrap(
+            "cute.arch.fence_view_async_shared()\n"
+            "cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)\n"
+            "if tid == Int32(0):\n"
+            "    x = ld_shared(ptr)\n"
+            "    cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)"
+        ),
+    ]
+    for sample in bad_samples:
+        count, violations = scan_unified_decode_empty_mbarrier_fencing(sample)
+        assert count == 1 and violations, (
+            f"Expected violation for broken sample:\n{sample}"
+        )
+
+    # Full-barrier speculative-first-chunk supply (`mbar_base`, no `n_buf`) is ignored.
+    full_barrier_only = _wrap(
+        "if tid == Int32(self.math_threads):\n    cute.arch.mbarrier_arrive(mbar_base)"
+    )
+    count, violations = scan_unified_decode_empty_mbarrier_fencing(full_barrier_only)
+    assert count == 0 and not violations

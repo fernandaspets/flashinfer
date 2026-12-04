@@ -1914,6 +1914,7 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
+                    cute.arch.fence_view_async_shared()
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)
@@ -2384,6 +2385,7 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
+                    cute.arch.fence_view_async_shared()
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
@@ -2987,7 +2989,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v57: coherent Q loads when consumer PDL is enabled (no ld.global.nc).
         # v58: synchronize CTA/math warps after epilogue stores before launch_dependents.
         # v59: L2::evict_first cache hint on cp.async.bulk KV payload gathers.
-        59,
+        # v60: fence async.shared proxy before empty-mbarrier consumer release.
+        60,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
