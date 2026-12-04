@@ -115,9 +115,12 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
         for plan in (implicit, explicit)
     ]
     assert defaults[0] == defaults[1]
-    assert defaults[0].v41_compute_mode == "fp8"
-    assert defaults[0].v41_heads_per_block == (
-        8 if mode == "decode" and heads % 16 else 16
+    assert defaults[0].v41_compute_mode == "bf16"
+    assert defaults[0].v41_heads_per_block == 16
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    sm121_default = implicit.contract.configure(implicit.query, device=sm121).default
+    assert sm121_default.v41_compute_mode == (
+        "bf16" if mode != "decode" and heads >= 32 else "fp8"
     )
     configs = [
         config for _, config in TUNING.eligible_plan(implicit.query, DEVICE).candidates
@@ -136,7 +139,10 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
 def test_bf16_rejects_direct_or_cached_fp8_configuration(mode):
     auto = declaration(mode=mode)
     constrained = declaration(mode=mode, arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
+    fp8 = replace(
+        auto.contract.configure(auto.query, device=DEVICE).default,
+        v41_compute_mode="fp8",
+    )
     assignment = FrozenMapping(asdict(fp8))
     contract = constrained.contract
     configuration = contract.configure(constrained.query, device=DEVICE)
@@ -158,7 +164,10 @@ def test_compile_payload_rejects_fp8_before_lowering(monkeypatch):
 
     auto = declaration()
     constrained = declaration(arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
+    fp8 = replace(
+        auto.contract.configure(auto.query, device=DEVICE).default,
+        v41_compute_mode="fp8",
+    )
     monkeypatch.setattr(
         _preparation,
         "_lower_launch",
