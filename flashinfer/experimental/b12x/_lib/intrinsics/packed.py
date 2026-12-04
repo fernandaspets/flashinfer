@@ -1139,3 +1139,182 @@ def bfloat2_to_float2_scaled(
     f1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
 
     return Float32(f0), Float32(f1)
+
+
+@dsl_user_op
+def e4m3x4_to_bf16x2_quad_sm120(
+    word: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Convert four packed E4M3 scale bytes into four duplicated bf16x2 factors (2x fewer CVTs)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 lo16, hi16;
+            .reg .b32 bf01, bf23;
+            mov.b32 {lo16, hi16}, $4;
+            cvt.rn.bf16x2.e4m3x2 bf01, lo16;
+            cvt.rn.bf16x2.e4m3x2 bf23, hi16;
+            prmt.b32 $0, bf01, 0, 0x1010;
+            prmt.b32 $1, bf01, 0, 0x3232;
+            prmt.b32 $2, bf23, 0, 0x1010;
+            prmt.b32 $3, bf23, 0, 0x3232;
+        }
+        """,
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+
+@dsl_user_op
+def ue8m0x4_to_bf16x2_quad_sm120(
+    word: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Convert four packed UE8M0 scale bytes into four duplicated bf16x2 factors (2x fewer CVTs)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 lo16, hi16;
+            .reg .b32 bf01, bf23;
+            mov.b32 {lo16, hi16}, $4;
+            cvt.rn.bf16x2.ue8m0x2 bf01, lo16;
+            cvt.rn.bf16x2.ue8m0x2 bf23, hi16;
+            prmt.b32 $0, bf01, 0, 0x1010;
+            prmt.b32 $1, bf01, 0, 0x3232;
+            prmt.b32 $2, bf23, 0, 0x1010;
+            prmt.b32 $3, bf23, 0, 0x3232;
+        }
+        """,
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+
+@dsl_user_op
+def nvfp4_dual_pair_word_scales_to_bf16x2_sm120(
+    packed0: Uint32,
+    packed8: Uint32,
+    scale0_word: Uint32,
+    scale8_word: Uint32,
+    byte_sel: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """Decode two NVFP4 pairs sharing one packed e4m3x2 scale CVT (bit-exact with nvfp4_pair_to_bf16x2_sm120)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(packed0).ir_value(loc=loc, ip=ip),
+            Uint32(packed8).ir_value(loc=loc, ip=ip),
+            Uint32(scale0_word).ir_value(loc=loc, ip=ip),
+            Uint32(scale8_word).ir_value(loc=loc, ip=ip),
+            Uint32(byte_sel).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b8 q0, q8;
+            .reg .b16 sf;
+            .reg .b32 sf_pair, sc_bf2, f0, f8, v0, v8;
+            prmt.b32 sf_pair, $4, $5, $6;
+            cvt.u16.u32 sf, sf_pair;
+            cvt.rn.bf16x2.e4m3x2 sc_bf2, sf;
+            prmt.b32 f0, sc_bf2, 0, 0x1010;
+            prmt.b32 f8, sc_bf2, 0, 0x3232;
+            cvt.u8.u32 q0, $2;
+            cvt.u8.u32 q8, $3;
+            cvt.rn.bf16x2.e2m1x2 v0, q0;
+            cvt.rn.bf16x2.e2m1x2 v8, q8;
+            mul.bf16x2 $0, v0, f0;
+            mul.bf16x2 $1, v8, f8;
+        }
+        """,
+        "=r,=r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+
+@dsl_user_op
+def mxfp8_dual_pair_word_scales_to_bf16x2_sm120(
+    packed0: Uint32,
+    packed8: Uint32,
+    scale0_word: Uint32,
+    scale8_word: Uint32,
+    byte_sel: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """Decode two MXFP8 pairs sharing one packed ue8m0x2 scale CVT (bit-exact with mxfp8_pair_to_bf16x2_sm120)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(packed0).ir_value(loc=loc, ip=ip),
+            Uint32(packed8).ir_value(loc=loc, ip=ip),
+            Uint32(scale0_word).ir_value(loc=loc, ip=ip),
+            Uint32(scale8_word).ir_value(loc=loc, ip=ip),
+            Uint32(byte_sel).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b16 q0, q8, sf;
+            .reg .b32 sf_pair, sc_bf2, f0, f8, v0, v8;
+            prmt.b32 sf_pair, $4, $5, $6;
+            cvt.u16.u32 sf, sf_pair;
+            cvt.rn.bf16x2.ue8m0x2 sc_bf2, sf;
+            prmt.b32 f0, sc_bf2, 0, 0x1010;
+            prmt.b32 f8, sc_bf2, 0, 0x3232;
+            cvt.u16.u32 q0, $2;
+            cvt.u16.u32 q8, $3;
+            cvt.rn.bf16x2.e4m3x2 v0, q0;
+            cvt.rn.bf16x2.e4m3x2 v8, q8;
+            mul.bf16x2 $0, v0, f0;
+            mul.bf16x2 $1, v8, f8;
+        }
+        """,
+        "=r,=r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+

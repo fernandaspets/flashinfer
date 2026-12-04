@@ -256,7 +256,9 @@ def make_smem_layout_mg(
 
     off = _align_up(off, 16)
     mbar_off = off
-    mbar_bytes = _align_up(bufs * 8, 16)
+    # Reserve both full[0..bufs-1] and empty[0..bufs-1] mbarriers so IO and math
+    # warps decouple without a full-CTA bar.sync per tile.
+    mbar_bytes = _align_up(bufs * 2 * 8, 16)
     off = mbar_off + mbar_bytes
 
     reduce_off = off

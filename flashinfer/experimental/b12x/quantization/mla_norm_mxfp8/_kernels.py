@@ -53,10 +53,13 @@ def mla_norm_mxfp8_kernel(
             - 127
             + ((bits & 0x7FFFFF) != 0).to(tl.int32)
         )
-        scale = ((exponent + 127).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
-        quant = tl.minimum(
-            tl.maximum(tl.div_rn(grouped, scale[:, None]), -448.0), 448.0
-        ).to(tl.float8e4nv)
+        inv_exp = tl.minimum(exponent, 126)
+        inv_scale = ((127 - inv_exp).to(tl.uint32) << 23).to(
+            tl.float32, bitcast=True
+        )
+        scaled = grouped * inv_scale[:, None]
+        scaled = tl.where((exponent == 127)[:, None], scaled * 0.5, scaled)
+        quant = tl.minimum(tl.maximum(scaled, -448.0), 448.0).to(tl.float8e4nv)
         tl.store(Q8 + row * Q_FEATURES + c, tl.reshape(quant, (2048,)), c < Q_FEATURES)
         group = tl.arange(0, 64)
         byte = (exponent + 127).to(tl.uint8)
@@ -81,30 +84,22 @@ def mla_norm_mxfp8_kernel(
                 kc < NOPE_DIM,
             )
             pair = tl.arange(0, HALF_ROPE)
-            xa = tl.load(
-                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + NOPE_DIM + 2 * pair
+            rc = tl.arange(0, KV_ROPE_DIM)
+            rx = tl.load(
+                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + NOPE_DIM + rc
             ).to(tl.float32)
-            xb = tl.load(
-                X
-                + row * (Q_FEATURES + KV_FEATURES)
-                + Q_FEATURES
-                + NOPE_DIM
-                + 2 * pair
-                + 1
-            ).to(tl.float32)
-            wa = tl.load(KW + NOPE_DIM + 2 * pair).to(tl.float32)
-            wb = tl.load(KW + NOPE_DIM + 2 * pair + 1).to(tl.float32)
+            rw = tl.load(KW + NOPE_DIM + rc).to(tl.float32)
+            xa, xb = tl.split(tl.reshape(rx, (HALF_ROPE, 2)))
+            wa, wb = tl.split(tl.reshape(rw, (HALF_ROPE, 2)))
             a = (xa * kinv * wa).to(KV.dtype.element_ty).to(tl.float32)
             b = (xb * kinv * wb).to(KV.dtype.element_ty).to(tl.float32)
             cos = tl.load(COS + row * COS_STRIDE + pair).to(tl.float32)
             sin = tl.load(SIN + row * SIN_STRIDE + pair).to(tl.float32)
+            r0 = (a * cos - b * sin).to(KV.dtype.element_ty)
+            r1 = (a * sin + b * cos).to(KV.dtype.element_ty)
             tl.store(
-                KV + row * KV_FEATURES + NOPE_DIM + 2 * pair,
-                (a * cos - b * sin).to(KV.dtype.element_ty),
-            )
-            tl.store(
-                KV + row * KV_FEATURES + NOPE_DIM + 2 * pair + 1,
-                (a * sin + b * cos).to(KV.dtype.element_ty),
+                KV + row * KV_FEATURES + NOPE_DIM + rc,
+                tl.reshape(tl.join(r0, r1), (KV_ROPE_DIM,)),
             )
         else:
             ky = kx * kinv * kw

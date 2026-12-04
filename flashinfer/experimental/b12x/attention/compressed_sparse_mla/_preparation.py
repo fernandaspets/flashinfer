@@ -16,7 +16,7 @@ from b12x._lib.compile_plan import (
 from b12x._lib.compiler import observe_launchers
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
@@ -562,8 +562,16 @@ class _CompressedSparseMlaPrograms:
 def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_DECODE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_MERGE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 
