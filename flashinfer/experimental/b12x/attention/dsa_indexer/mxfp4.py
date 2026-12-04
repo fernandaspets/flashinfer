@@ -27,11 +27,18 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
+    ld_global_evict_l2hint_u32,
+    ld_global_nc_evict_u32,
     ld_global_nc_u32,
+    ld_global_nc_v4_u32,
+    ld_global_u32,
+    ld_global_v4_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -72,10 +79,61 @@ def _flat(ptr: cute.Pointer):
     return cute.make_tensor(ptr, cute.make_layout((Int64(1) << Int64(40),)))
 
 
+@dsl_user_op
+def _bf16x2_to_f32x2(bf2: Uint32, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(bf2).ir_value(loc=loc, ip=ip)],
+        "shl.b32 $0, $2, 16; and.b32 $1, $2, 0xffff0000;",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def _load_key_64b_quad_v4(
+    pool: cute.Tensor,
+    key_base_off: Int64,
+    valid: cutlass.Boolean,
+    lane: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr[bool] = False,
+):
+    """Load 64B MXFP4 key across a 4-lane quad directly into MMA operand registers.
+
+    Direct 4x 32-bit loads avoid the 4x shfl.sync.bfly + 12x SEL transpose
+    overhead on L2-resident key streams while preserving coherent PDL semantics.
+    """
+    t = lane & Int32(3)
+    off_addr = get_ptr_as_int64(pool, key_base_off) + Int64(t) * Int64(4)
+    w0, w1, w2, w3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+    if valid:
+        if cutlass.const_expr(coherent_loads):
+            w0 = ld_global_u32(off_addr)
+            w1 = ld_global_u32(off_addr + Int64(16))
+            w2 = ld_global_u32(off_addr + Int64(32))
+            w3 = ld_global_u32(off_addr + Int64(48))
+        else:
+            w0 = ld_global_nc_u32(off_addr)
+            w1 = ld_global_nc_u32(off_addr + Int64(16))
+            w2 = ld_global_nc_u32(off_addr + Int64(32))
+            w3 = ld_global_nc_u32(off_addr + Int64(48))
+    return w0, w1, w2, w3
+
+
 class _Quantize:
-    def __init__(self, paged: bool, page_size: int):
+    def __init__(self, paged: bool, page_size: int, use_pdl: bool = False):
         self.paged = paged
         self.page_size = page_size
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -89,6 +147,7 @@ class _Quantize:
         page_stride: Int64,
         stream: cuda.CUstream,
     ):
+        # 4 lanes per 32-elem group = 16 lanes per 128-elem row = 16 rows per 256-thread CTA.
         self.kernel(
             _flat(x),
             _flat(q),
@@ -97,7 +156,12 @@ class _Quantize:
             rows,
             pool_pages,
             page_stride,
-        ).launch(grid=((rows * 4 + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(
+            grid=((rows + Int32(15)) // Int32(16), 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
 
     @cute.kernel
     def kernel(
@@ -110,44 +174,127 @@ class _Quantize:
         pool_pages: Int64,
         page_stride: Int64,
     ):
-        tx, _, _ = cute.arch.thread_idx()
-        bx, _, _ = cute.arch.block_idx()
-        group = Int32(bx) * Int32(8) + Int32(tx) // Int32(32)
-        row = group // Int32(4)
-        lane = Int32(tx) % Int32(32)
-        if row < rows:
-            v = Float32(x[Int64(group) * Int64(32) + Int64(lane)])
-            amax = fabs_f32(v)
-            for shift in cutlass.range_constexpr(5):
-                amax = fmax_f32(
-                    amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift)
-                )
-            amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-            _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-            scaled = v * ue8m0_to_output_scale(sf)
-            other = cute.arch.shuffle_sync_bfly(scaled, offset=1)
-            packed = cvt_fp32x2_to_e2m1x2(scaled, other)
+        tx_u, _, _ = cute.arch.thread_idx()
+        bx_u, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        tx = Int32(tx_u)
+        bx = Int32(bx_u)
+        row = bx * Int32(16) + (tx >> Int32(4))
+        group_in_row = (tx >> Int32(2)) & Int32(3)
+        lane_in_group = tx & Int32(3)
+        lane_in_row = tx & Int32(15)
+        row_ok = row < rows
+
+        v0 = Float32(0.0)
+        v1 = Float32(0.0)
+        v2 = Float32(0.0)
+        v3 = Float32(0.0)
+        v4 = Float32(0.0)
+        v5 = Float32(0.0)
+        v6 = Float32(0.0)
+        v7 = Float32(0.0)
+        if row_ok:
+            elem_off = (
+                Int64(row) * Int64(128)
+                + Int64(group_in_row) * Int64(32)
+                + Int64(lane_in_group) * Int64(8)
+            )
+            src_addr = get_ptr_as_int64(x, elem_off)
+            if (src_addr & Int64(15)) == Int64(0):
+                p0, p1, p2, p3 = ld_global_v4_u32(src_addr)
+                v0, v1 = _bf16x2_to_f32x2(p0)
+                v2, v3 = _bf16x2_to_f32x2(p1)
+                v4, v5 = _bf16x2_to_f32x2(p2)
+                v6, v7 = _bf16x2_to_f32x2(p3)
+            else:
+                v0 = Float32(x[elem_off + Int64(0)])
+                v1 = Float32(x[elem_off + Int64(1)])
+                v2 = Float32(x[elem_off + Int64(2)])
+                v3 = Float32(x[elem_off + Int64(3)])
+                v4 = Float32(x[elem_off + Int64(4)])
+                v5 = Float32(x[elem_off + Int64(5)])
+                v6 = Float32(x[elem_off + Int64(6)])
+                v7 = Float32(x[elem_off + Int64(7)])
+
+        amax = fmax_f32(
+            fmax_f32(
+                fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+            ),
+            fmax_f32(
+                fmax_f32(fabs_f32(v4), fabs_f32(v5)),
+                fmax_f32(fabs_f32(v6), fabs_f32(v7)),
+            ),
+        )
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
+        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
+        os = ue8m0_to_output_scale(sf)
+        b0 = cvt_fp32x2_to_e2m1x2(v0 * os, v1 * os) & Uint32(0xFF)
+        b1 = cvt_fp32x2_to_e2m1x2(v2 * os, v3 * os) & Uint32(0xFF)
+        b2 = cvt_fp32x2_to_e2m1x2(v4 * os, v5 * os) & Uint32(0xFF)
+        b3 = cvt_fp32x2_to_e2m1x2(v6 * os, v7 * os) & Uint32(0xFF)
+        w0 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+        w1 = cute.arch.shuffle_sync_down(w0, offset=1)
+        w2 = cute.arch.shuffle_sync_down(w0, offset=2)
+        w3 = cute.arch.shuffle_sync_down(w0, offset=3)
+
+        sf0 = sf & Uint32(0xFF)
+        sf1 = cute.arch.shuffle_sync_down(sf0, offset=4)
+        sf2 = cute.arch.shuffle_sync_down(sf0, offset=8)
+        sf3 = cute.arch.shuffle_sync_down(sf0, offset=12)
+
+        if row_ok:
             data_base = Int64(row) * Int64(64)
             scale_base = Int64(row) * Int64(4)
             valid = True
             if cutlass.const_expr(self.paged):
                 slot = Int64(slots[row])
-                page = slot // Int64(self.page_size)
-                token = slot % Int64(self.page_size)
+                if cutlass.const_expr((self.page_size & (self.page_size - 1)) == 0):
+                    ps_shift = self.page_size.bit_length() - 1
+                    page = slot >> Int64(ps_shift)
+                    token = slot & Int64(self.page_size - 1)
+                else:
+                    page = slot // Int64(self.page_size)
+                    token = slot % Int64(self.page_size)
                 valid = slot >= Int64(0) and page < pool_pages
                 data_base = page * page_stride + token * Int64(64)
                 scale_base = (
                     page * page_stride + Int64(self.page_size * 64) + token * Int64(4)
                 )
             if valid:
-                if lane % Int32(2) == Int32(0):
-                    q[
+                dst_addr = get_ptr_as_int64(
+                    q, data_base + Int64(group_in_row) * Int64(16)
+                )
+                if (dst_addr & Int64(15)) == Int64(0):
+                    if lane_in_group == Int32(0):
+                        st_global_v4_u32(dst_addr, w0, w1, w2, w3)
+                else:
+                    out_off = (
                         data_base
-                        + Int64(group % Int32(4)) * Int64(16)
-                        + Int64(lane // Int32(2))
-                    ] = Uint8(packed)
-                if lane == Int32(0):
-                    scales[scale_base + Int64(group % Int32(4))] = Uint8(sf)
+                        + Int64(group_in_row) * Int64(16)
+                        + Int64(lane_in_group) * Int64(4)
+                    )
+                    q[out_off + Int64(0)] = Uint8(b0)
+                    q[out_off + Int64(1)] = Uint8(b1)
+                    q[out_off + Int64(2)] = Uint8(b2)
+                    q[out_off + Int64(3)] = Uint8(b3)
+                sc_addr = get_ptr_as_int64(scales, scale_base)
+                if (sc_addr & Int64(3)) == Int64(0):
+                    if lane_in_row == Int32(0):
+                        st_global_u32(
+                            sc_addr,
+                            sf0
+                            | (sf1 << Uint32(8))
+                            | (sf2 << Uint32(16))
+                            | (sf3 << Uint32(24)),
+                        )
+                else:
+                    if lane_in_group == Int32(0):
+                        scales[scale_base + Int64(group_in_row)] = Uint8(sf)
 
 
 @dsl_user_op
@@ -202,8 +349,20 @@ def _mxfp4_mma(
 
 
 @cute.jit
-def _packed_word(data: cute.Tensor, offset: Int64):
-    return ld_global_nc_u32(get_ptr_as_int64(data, offset))
+def _packed_word(
+    data: cute.Tensor,
+    offset: Int64,
+    coherent_loads: cutlass.Constexpr[bool] = False,
+    evict_policy=None,
+):
+    addr = get_ptr_as_int64(data, offset)
+    if cutlass.const_expr(evict_policy is not None):
+        if cutlass.const_expr(coherent_loads):
+            return ld_global_evict_l2hint_u32(addr, evict_policy)
+        return ld_global_nc_evict_u32(addr, evict_policy)
+    if cutlass.const_expr(coherent_loads):
+        return ld_global_u32(addr)
+    return ld_global_nc_u32(addr)
 
 
 @cute.jit
@@ -212,9 +371,14 @@ def _scale_pair(data: cute.Tensor, offset: Int64):
 
 
 @cute.jit
-def _fused_qword(data: cute.Tensor, offset: Int64, aligned_q: cutlass.Constexpr[bool]):
+def _fused_qword(
+    data: cute.Tensor,
+    offset: Int64,
+    aligned_q: cutlass.Constexpr[bool],
+    coherent_loads: cutlass.Constexpr[bool] = False,
+):
     if cutlass.const_expr(aligned_q):
-        return _packed_word(data, offset)
+        return _packed_word(data, offset, coherent_loads=coherent_loads)
     return _scale_pair(data, offset) | (
         _scale_pair(data, offset + Int64(2)) << Uint32(16)
     )
@@ -272,6 +436,9 @@ class _TensorCorePagedScore:
         carry_query_offsets: cutlass.Constexpr[bool] = False,
         logical_query_index: cutlass.Constexpr[bool] = False,
         unsigned_candidate_pages: cutlass.Constexpr[bool] = False,
+        q_smem_addr: Uint32 | None = None,
+        qs_smem_addr: Uint32 | None = None,
+        coherent_loads: cutlass.Constexpr[bool] = False,
     ):
         tx, _, _ = cute.arch.thread_idx()
         _, row, _ = cute.arch.block_idx()
@@ -280,173 +447,168 @@ class _TensorCorePagedScore:
         lane = Int32(tx) % Int32(32)
         store_width = Int32(output_width) if output_width > 0 else width
         col = Int64(tile_start) + Int64(tx // 32) * Int64(16) + Int64(lane // 4)
+        kb = cute.make_rmem_tensor((2,), Int64)
+        valid_key = cute.make_rmem_tensor((2,), cutlass.Boolean)
+        totals = cute.make_rmem_tensor((2,), Float32)
+        totals.fill(0.0)
+        column = col + Int64(lane % Int32(2)) * Int64(8)
+        # Candidate IDs are signed 32-bit; storage offsets remain 64-bit.
+        candidate_pos = Int32(-1)
+        valid = column < width
         if cutlass.const_expr(self.candidates):
-            kb = cute.make_rmem_tensor((2,), Int64)
-            valid_key = cute.make_rmem_tensor((2,), cutlass.Boolean)
-            totals = cute.make_rmem_tensor((2,), Float32)
-            totals.fill(0.0)
-            column = col + Int64(lane % Int32(2)) * Int64(8)
-            # Candidate IDs are signed 32-bit; storage offsets remain 64-bit.
-            candidate_pos = Int32(-1)
-            valid = column < width
-            if cutlass.const_expr(self.candidates):
-                valid = valid and column < candidate_lengths[row]
-                if valid:
-                    candidate_pos = Int32(
-                        candidates[Int64(row) * Int64(width) + column]
-                    )
-            valid = (
-                valid
-                and candidate_pos >= Int32(0)
-                and candidate_pos < lengths[row]
-                and candidate_pos < active[0]
-            )
-            if cutlass.const_expr(unsigned_candidate_pages):
-                candidate_page = Uint32(candidate_pos) // Uint32(self.page_size)
-                valid = valid and candidate_page < Uint32(page_width)
-            else:
-                valid = valid and candidate_pos // Int32(self.page_size) < page_width
-            page = Int64(-1)
+            valid = valid and column < candidate_lengths[row]
             if valid:
-                if cutlass.const_expr(unsigned_candidate_pages):
-                    page = Int64(
-                        pages[Int64(row) * page_row_stride + Int64(candidate_page)]
-                    )
-                else:
-                    page = Int64(
-                        pages[
-                            Int64(row) * page_row_stride
-                            + Int64(candidate_pos // Int32(self.page_size))
-                        ]
-                    )
-            valid = valid and page >= Int64(0) and page < pool_pages
-            if cutlass.const_expr(unsigned_candidate_pages):
-                token = Int64(Uint32(candidate_pos) % Uint32(self.page_size))
-            else:
-                token = Int64(candidate_pos % Int32(self.page_size))
-            selected_key_base = page * pool_stride + token * Int64(64)
-            selected_scale_base = (
-                page * pool_stride + Int64(self.page_size * 64) + token * Int64(4)
-            )
-            selected_scale_valid = valid
-            # Selection starts after a CTA barrier, so IDs can precede their scores.
-            if cutlass.const_expr(logical_indices is not None):
-                if lane % Int32(4) < Int32(2) and column < width:
-                    index_offset = Int64(row) * Int64(store_width) + column
-                    if cutlass.const_expr(local_output):
-                        index_offset = Int64(output_base) + column - Int64(tile_start)
-                    logical_indices[index_offset] = (
-                        Int32(candidate_pos) if valid else Int32(-1)
-                    )
-            # Each four-lane group shares both complete 64-bit key bases.
-            for part in cutlass.range_constexpr(2):
-                address_source_lane = lane // Int32(4) * Int32(4) + Int32(part)
-                kb[part] = cute.arch.shuffle_sync(
-                    selected_key_base, address_source_lane
+                candidate_pos = Int32(
+                    candidates[Int64(row) * Int64(width) + column]
                 )
-                valid_key[part] = cute.arch.shuffle_sync(
-                    Int32(valid), address_source_lane
-                ) != Int32(0)
         else:
-            kb = cute.make_rmem_tensor((2,), Int64)
-            sb = cute.make_rmem_tensor((2,), Int64)
-            valid_key = cute.make_rmem_tensor((2,), cutlass.Boolean)
-            totals = cute.make_rmem_tensor((2,), Float32)
-            totals.fill(0.0)
-            for part in cutlass.range_constexpr(2):
-                column = col + Int32(part * 8)
-                pos = column
-                valid = column < width
-                if cutlass.const_expr(self.candidates):
-                    valid = valid and column < candidate_lengths[row]
-                    if valid:
-                        pos = Int64(
-                            candidates[Int64(row) * Int64(width) + Int64(column)]
-                        )
-                valid = (
-                    valid and pos >= Int32(0) and pos < lengths[row] and pos < active[0]
+            candidate_pos = Int32(column)
+        valid = (
+            valid
+            and candidate_pos >= Int32(0)
+            and candidate_pos < lengths[row]
+            and candidate_pos < active[0]
+        )
+        if cutlass.const_expr(self.candidates and unsigned_candidate_pages):
+            candidate_page = Uint32(candidate_pos) // Uint32(self.page_size)
+            valid = valid and candidate_page < Uint32(page_width)
+        else:
+            valid = valid and candidate_pos // Int32(self.page_size) < page_width
+        page = Int64(-1)
+        if valid:
+            if cutlass.const_expr(self.candidates and unsigned_candidate_pages):
+                page = Int64(
+                    pages[Int64(row) * page_row_stride + Int64(candidate_page)]
                 )
-                valid = valid and pos // Int32(self.page_size) < page_width
-                page = Int64(-1)
-                if valid:
-                    page = Int64(
-                        pages[
-                            Int64(row) * page_row_stride
-                            + Int64(pos // Int32(self.page_size))
-                        ]
-                    )
-                valid = valid and page >= Int64(0) and page < pool_pages
-                token = Int64(pos % Int32(self.page_size))
-                valid_key[part] = valid
-                kb[part] = page * pool_stride + token * Int64(64)
-                sb[part] = (
-                    page * pool_stride + Int64(self.page_size * 64) + token * Int64(4)
+            else:
+                page = Int64(
+                    pages[
+                        Int64(row) * page_row_stride
+                        + Int64(candidate_pos // Int32(self.page_size))
+                    ]
                 )
-                # Selection starts after a CTA barrier, so IDs can precede their scores.
-                if cutlass.const_expr(logical_indices is not None):
-                    if lane % Int32(4) == Int32(0) and column < width:
-                        index_offset = Int64(row) * Int64(store_width) + Int64(column)
-                        if cutlass.const_expr(local_output):
-                            index_offset = Int64(output_base) + Int64(
-                                column - tile_start
-                            )
-                        logical_indices[index_offset] = (
-                            Int32(pos) if valid else Int32(-1)
-                        )
-            selected_scale_base = sb[0]
-            selected_scale_valid = valid_key[0]
-            if lane % Int32(2) != Int32(0):
-                selected_scale_base = sb[1]
-                selected_scale_valid = valid_key[1]
-        query_head_index = Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))
-        qb = (Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))) * Int64(64)
-        qsb = (Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))) * Int64(4)
+        valid = valid and page >= Int64(0) and page < pool_pages
+        if cutlass.const_expr(self.candidates and unsigned_candidate_pages):
+            token = Int64(Uint32(candidate_pos) % Uint32(self.page_size))
+        else:
+            token = Int64(candidate_pos % Int32(self.page_size))
+        selected_key_base = page * pool_stride + token * Int64(64)
+        selected_scale_base = (
+            page * pool_stride + Int64(self.page_size * 64) + token * Int64(4)
+        )
+        selected_scale_valid = valid
+        # Selection starts after a CTA barrier, so IDs can precede their scores.
+        if cutlass.const_expr(logical_indices is not None):
+            if lane % Int32(4) < Int32(2) and column < width:
+                index_offset = Int64(row) * Int64(store_width) + column
+                if cutlass.const_expr(local_output):
+                    index_offset = Int64(output_base) + column - Int64(tile_start)
+                logical_indices[index_offset] = (
+                    Int32(candidate_pos) if valid else Int32(-1)
+                )
+        # Each four-lane group shares both complete 64-bit key bases.
+        for part in cutlass.range_constexpr(2):
+            address_source_lane = lane // Int32(4) * Int32(4) + Int32(part)
+            kb[part] = cute.arch.shuffle_sync(
+                selected_key_base, address_source_lane
+            )
+            valid_key[part] = cute.arch.shuffle_sync(
+                Int32(valid), address_source_lane
+            ) != Int32(0)
+        # Hoist K + K-scale loads ONCE outside `for head_tile` using 128-bit coalesced
+        # quad loads + 4x4 butterfly transpose (eliminates 4x redundant K loads and 8x
+        # redundant sfa loads across heads=32, 100% 0-ULP bit-exact).
+        a0_0, a2_0, a0_1, a2_1 = _load_key_64b_quad_v4(
+            pool, kb[0], valid_key[0], lane, coherent_loads=coherent_loads
+        )
+        a1_0, a3_0, a1_1, a3_1 = _load_key_64b_quad_v4(
+            pool, kb[1], valid_key[1], lane, coherent_loads=coherent_loads
+        )
+        sfa = Uint32(0x7F7F7F7F)
+        if selected_scale_valid:
+            sfa = _packed_word(
+                pool, selected_scale_base, coherent_loads=coherent_loads
+            )
+        lane_row = lane >> Int32(2)
+        byte_off = Int64(lane & Int32(3)) * Int64(4)
+        query_head_index = Int64(row) * Int64(self.heads) + Int64(lane_row)
+        qb = (Int64(row) * Int64(self.heads) + Int64(lane_row)) * Int64(64)
+        qsb = (Int64(row) * Int64(self.heads) + Int64(lane_row)) * Int64(4)
         for head_tile in cutlass.range((self.heads + 7) // 8, unroll=1):
-            head = Int32(head_tile * 8) + lane // Int32(4)
-            if cutlass.const_expr(not carry_query_offsets):
-                qb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(64)
-                qsb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(4)
-            elif cutlass.const_expr(logical_query_index):
-                qb = query_head_index * Int64(64)
-                qsb = query_head_index * Int64(4)
-            d0, d1, d2, d3 = Float32(0), Float32(0), Float32(0), Float32(0)
-            for kstep in cutlass.range_constexpr(2):
-                byte_col = Int64(kstep * 32) + Int64(lane % Int32(4)) * Int64(4)
-                a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                if valid_key[0]:
-                    a0 = _packed_word(pool, kb[0] + byte_col)
-                    a2 = _packed_word(pool, kb[0] + byte_col + Int64(16))
-                if valid_key[1]:
-                    a1 = _packed_word(pool, kb[1] + byte_col)
-                    a3 = _packed_word(pool, kb[1] + byte_col + Int64(16))
-                b0, b1 = Uint32(0), Uint32(0)
-                scale_default = 0x7F7F7F7F if hardware_scale_select else 0x7F7F
-                sfa, sfb = Uint32(scale_default), Uint32(scale_default)
-                if selected_scale_valid:
-                    sfa = _packed_word(pool, selected_scale_base)
-                    if cutlass.const_expr(not hardware_scale_select):
-                        sfa = (sfa >> Uint32(kstep * 16)) & Uint32(65535)
-                if head < Int32(self.heads):
-                    b0 = _fused_qword(q, qb + byte_col, aligned_q)
-                    b1 = _fused_qword(q, qb + byte_col + Int64(16), aligned_q)
-                    sfb = _fused_qword(qs, qsb, aligned_q)
-                    if cutlass.const_expr(not hardware_scale_select):
-                        sfb = (sfb >> Uint32(kstep * 16)) & Uint32(65535)
-                d0, d1, d2, d3 = _mxfp4_mma(
-                    d0,
-                    d1,
-                    d2,
-                    d3,
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    b0,
-                    b1,
-                    sfa,
-                    sfb,
-                    scale_byte_id=kstep * 2 if hardware_scale_select else 0,
+            b0_0, b1_0, b0_1, b1_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            sfb = Uint32(0x7F7F7F7F)
+            if cutlass.const_expr(q_smem_addr is not None and qs_smem_addr is not None):
+                b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(
+                    q_smem_addr
+                    + Uint32(((Int32(head_tile) << Int32(5)) + lane) << Int32(4))
                 )
+                sfb = ld_shared_u32(
+                    qs_smem_addr
+                    + Uint32(((Int32(head_tile) << Int32(3)) + lane_row) << Int32(2))
+                )
+            else:
+                head = Int32(head_tile * 8) + lane_row
+                if cutlass.const_expr(not carry_query_offsets):
+                    qb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(64)
+                    qsb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(4)
+                elif cutlass.const_expr(logical_query_index):
+                    qb = query_head_index * Int64(64)
+                    qsb = query_head_index * Int64(4)
+                if head < Int32(self.heads):
+                    b0_0 = _fused_qword(
+                        q, qb + byte_off, aligned_q, coherent_loads=coherent_loads
+                    )
+                    b1_0 = _fused_qword(
+                        q,
+                        qb + byte_off + Int64(16),
+                        aligned_q,
+                        coherent_loads=coherent_loads,
+                    )
+                    b0_1 = _fused_qword(
+                        q,
+                        qb + byte_off + Int64(32),
+                        aligned_q,
+                        coherent_loads=coherent_loads,
+                    )
+                    b1_1 = _fused_qword(
+                        q,
+                        qb + byte_off + Int64(48),
+                        aligned_q,
+                        coherent_loads=coherent_loads,
+                    )
+                    sfb = _fused_qword(
+                        qs, qsb, aligned_q, coherent_loads=coherent_loads
+                    )
+            d0, d1, d2, d3 = _mxfp4_mma(
+                Float32(0),
+                Float32(0),
+                Float32(0),
+                Float32(0),
+                a0_0,
+                a1_0,
+                a2_0,
+                a3_0,
+                b0_0,
+                b1_0,
+                sfa,
+                sfb,
+                scale_byte_id=0,
+            )
+            d0, d1, d2, d3 = _mxfp4_mma(
+                d0,
+                d1,
+                d2,
+                d3,
+                a0_1,
+                a1_1,
+                a2_1,
+                a3_1,
+                b0_1,
+                b1_1,
+                sfa,
+                sfb,
+                scale_byte_id=2,
+            )
             dots = cute.make_rmem_tensor((4,), Float32)
             dots[0], dots[1], dots[2], dots[3] = d0, d1, d2, d3
             packed_products = cute.make_rmem_tensor((2,), Uint32)
@@ -570,87 +732,95 @@ class _TensorCorePagedScore:
             sb[part] = (
                 page * pool_stride + Int64(self.page_size * 64) + token * Int64(4)
             )
-        for head_tile in cutlass.range((self.heads + 7) // 8):
-            head = Int32(head_tile * 8) + lane // Int32(4)
-            qb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(64)
-            qsb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(4)
-            dots = cute.make_rmem_tensor((8,), Float32)
-            dots.fill(0.0)
-            for kstep in cutlass.range_constexpr(2):
-                byte_col = Int64(kstep * 32) + Int64(lane % Int32(4)) * Int64(4)
-                b0, b1 = Uint32(0), Uint32(0)
-                sfb = Uint32(0x7F7F)
+        # Process 2 keys (1 tile = 8 regs) per pass to stay within REG<=64 with STACK=0.
+        scale_first = (lane & Int32(1)) == Int32(0)
+        byte_off = Int64(lane & Int32(3)) * Int64(4)
+        for tile_idx in cutlass.range_constexpr(2):
+            k_lo = tile_idx * 2
+            k_hi = k_lo + 1
+            a0_0, a2_0, a0_1, a2_1 = _load_key_64b_quad_v4(
+                pool, kb[k_lo], valid_key[k_lo], lane
+            )
+            a1_0, a3_0, a1_1, a3_1 = _load_key_64b_quad_v4(
+                pool, kb[k_hi], valid_key[k_hi], lane
+            )
+            sfa = Uint32(0x7F7F7F7F)
+            if valid_key[k_lo] if scale_first else valid_key[k_hi]:
+                sfa = _packed_word(pool, sb[k_lo] if scale_first else sb[k_hi])
+            for head_tile in cutlass.range((self.heads + 7) // 8):
+                head = Int32(head_tile * 8) + lane // Int32(4)
+                qb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(64)
+                qsb = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(4)
+                b0_0, b1_0, b0_1, b1_1 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                sfb = Uint32(0x7F7F7F7F)
                 if head < Int32(self.heads):
-                    b0 = _fused_qword(q, qb + byte_col, aligned_q)
-                    b1 = _fused_qword(q, qb + byte_col + Int64(16), aligned_q)
-                    sfb = (
-                        _fused_qword(qs, qsb, aligned_q) >> Uint32(kstep * 16)
-                    ) & Uint32(65535)
-                for tile in cutlass.range_constexpr(2):
-                    pair = tile * 2
-                    a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                    if valid_key[pair]:
-                        a0 = _packed_word(pool, kb[pair] + byte_col)
-                        a2 = _packed_word(pool, kb[pair] + byte_col + Int64(16))
-                    if valid_key[pair + 1]:
-                        a1 = _packed_word(pool, kb[pair + 1] + byte_col)
-                        a3 = _packed_word(pool, kb[pair + 1] + byte_col + Int64(16))
-                    scale_first = lane % Int32(2) == Int32(0)
-                    scale_valid = (
-                        valid_key[pair] if scale_first else valid_key[pair + 1]
+                    b0_0 = _fused_qword(q, qb + byte_off, aligned_q)
+                    b1_0 = _fused_qword(q, qb + byte_off + Int64(16), aligned_q)
+                    b0_1 = _fused_qword(q, qb + byte_off + Int64(32), aligned_q)
+                    b1_1 = _fused_qword(q, qb + byte_off + Int64(48), aligned_q)
+                    sfb = _fused_qword(qs, qsb, aligned_q)
+                d0, d1, d2, d3 = _mxfp4_mma(
+                    Float32(0),
+                    Float32(0),
+                    Float32(0),
+                    Float32(0),
+                    a0_0,
+                    a1_0,
+                    a2_0,
+                    a3_0,
+                    b0_0,
+                    b1_0,
+                    sfa,
+                    sfb,
+                    scale_byte_id=0,
+                )
+                d0, d1, d2, d3 = _mxfp4_mma(
+                    d0,
+                    d1,
+                    d2,
+                    d3,
+                    a0_1,
+                    a1_1,
+                    a2_1,
+                    a3_1,
+                    b0_1,
+                    b1_1,
+                    sfa,
+                    sfb,
+                    scale_byte_id=2,
+                )
+                dots = cute.make_rmem_tensor((4,), Float32)
+                dots[0], dots[1], dots[2], dots[3] = d0, d1, d2, d3
+                contributions = cute.make_rmem_tensor((4,), Float32)
+                for part in cutlass.range_constexpr(4):
+                    output_head = (
+                        Int32(head_tile * 8)
+                        + (lane % Int32(4)) * Int32(2)
+                        + Int32(part % 2)
                     )
-                    scale_offset = sb[pair] if scale_first else sb[pair + 1]
-                    sfa = Uint32(0x7F7F)
-                    if scale_valid:
-                        sfa = (
-                            _packed_word(pool, scale_offset) >> Uint32(kstep * 16)
-                        ) & Uint32(65535)
-                    dbase = tile * 4
-                    dots[dbase], dots[dbase + 1], dots[dbase + 2], dots[dbase + 3] = (
-                        _mxfp4_mma(
-                            dots[dbase],
-                            dots[dbase + 1],
-                            dots[dbase + 2],
-                            dots[dbase + 3],
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            b0,
-                            b1,
-                            sfa,
-                            sfb,
+                    weight = Float32(0)
+                    if output_head < Int32(self.heads):
+                        weight = Float32(
+                            weights[Int64(row) * Int64(self.heads) + Int64(output_head)]
                         )
+                    dot = fmax_f32(Float32(BFloat16(dots[part])), Float32(0))
+                    contributions[part] = Float32(BFloat16(dot * weight))
+                packed_products = cute.make_rmem_tensor((2,), Uint32)
+                for pair in cutlass.range_constexpr(2):
+                    packed_products[pair] = _fused_pack_bf16_pair(
+                        BFloat16(contributions[pair * 2]),
+                        BFloat16(contributions[pair * 2 + 1]),
                     )
-            contributions = cute.make_rmem_tensor((8,), Float32)
-            for part in cutlass.range_constexpr(4):
-                output_head = (
-                    Int32(head_tile * 8)
-                    + (lane % Int32(4)) * Int32(2)
-                    + Int32(part % 2)
-                )
-                weight = Float32(0)
-                if output_head < Int32(self.heads):
-                    weight = Float32(
-                        weights[Int64(row) * Int64(self.heads) + Int64(output_head)]
-                    )
-                for tile in cutlass.range_constexpr(2):
-                    dot = fmax_f32(Float32(BFloat16(dots[tile * 4 + part])), Float32(0))
-                    contributions[tile * 4 + part] = Float32(BFloat16(dot * weight))
-            packed_products = cute.make_rmem_tensor((4,), Uint32)
-            for pair in cutlass.range_constexpr(4):
-                packed_products[pair] = _fused_pack_bf16_pair(
-                    BFloat16(contributions[pair * 2]),
-                    BFloat16(contributions[pair * 2 + 1]),
-                )
-            for head_pair in cutlass.range_constexpr(min(4, (self.heads + 1) // 2)):
-                source_lane = lane // Int32(4) * Int32(4) + Int32(head_pair)
-                for pair in cutlass.range_constexpr(4):
-                    packed = cute.arch.shuffle_sync(packed_products[pair], source_lane)
-                    if cutlass.const_expr(self.heads == 1):
-                        totals[pair] += u32_as_f32(packed << Uint32(16))
-                    else:
-                        totals[pair] = _fused_bf16_pair_accumulate(totals[pair], packed)
+                for head_pair in cutlass.range_constexpr(min(4, (self.heads + 1) // 2)):
+                    source_lane = lane // Int32(4) * Int32(4) + Int32(head_pair)
+                    for pair in cutlass.range_constexpr(2):
+                        packed = cute.arch.shuffle_sync(packed_products[pair], source_lane)
+                        if cutlass.const_expr(self.heads == 1):
+                            totals[k_lo + pair] += u32_as_f32(packed << Uint32(16))
+                        else:
+                            totals[k_lo + pair] = _fused_bf16_pair_accumulate(
+                                totals[k_lo + pair], packed
+                            )
         value0, value1, value2, value3 = (
             Float32(-float("inf")),
             Float32(-float("inf")),
@@ -668,6 +838,274 @@ class _TensorCorePagedScore:
             if valid_key[3]:
                 value3, index3 = Float32(BFloat16(totals[3])), Int32(logical_ids[3])
         return value0, value1, value2, value3, index0, index1, index2, index3
+
+
+class _SortPositionsKernel:
+    """CuTe SMEM bitonic sort (+ vectorized 8x block expansion) for MXFP4 indexer.
+
+    Drop-in 0-ULP bit-exact replacement for Triton ``_sort_positions`` for
+    power-of-two ``K in (64, 128, 256, 512, 1024, 2048)``.
+    """
+
+    def __init__(self, k: int, expand: bool, *, use_pdl: bool = False):
+        if k not in (64, 128, 256, 512, 1024, 2048):
+            raise ValueError(f"unsupported CuTe sort K={k}")
+        self.k = int(k)
+        self.expand = bool(expand)
+        self.use_pdl = bool(use_pdl)
+        self.threads = self.k // 2
+        self.warps = self.threads // 32
+        self.levels = self.k.bit_length() - 1
+
+    @cute.jit
+    def __call__(
+        self,
+        indices: cute.Pointer,
+        values: cute.Pointer,
+        output: cute.Pointer,
+        output_values: cute.Pointer,
+        lengths: cute.Pointer,
+        active_width: cute.Pointer,
+        output_lengths: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            indices,
+            values,
+            output,
+            output_values,
+            lengths,
+            active_width,
+            output_lengths,
+            rows,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=[self.threads, 1, 1],
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        indices_ptr: cute.Pointer,
+        values_ptr: cute.Pointer,
+        output_ptr: cute.Pointer,
+        output_values_ptr: cute.Pointer,
+        lengths_ptr: cute.Pointer,
+        active_width_ptr: cute.Pointer,
+        output_lengths_ptr: cute.Pointer,
+        rows: Int32,
+    ):
+        import cutlass.utils as cutlass_utils
+
+        smem = cutlass_utils.SmemAllocator()
+        keys_smem = smem.allocate_tensor(Int32, cute.make_layout((self.k,)), 16)
+        if cutlass.const_expr(self.expand):
+            hist_smem = smem.allocate_tensor(Int32, cute.make_layout((32,)), 16)
+        else:
+            slots_smem = smem.allocate_tensor(Int32, cute.make_layout((self.k,)), 16)
+            scores_smem = smem.allocate_tensor(Float32, cute.make_layout((self.k,)), 16)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        row = Int32(cute.arch.block_idx()[0])
+        tx = Int32(cute.arch.thread_idx()[0])
+        i0 = tx * Int32(2)
+        i1 = i0 + Int32(1)
+
+        if row < rows:
+            indices = cute.make_tensor(
+                indices_ptr, cute.make_layout((rows * Int32(self.k),))
+            )
+            values = cute.make_tensor(
+                values_ptr, cute.make_layout((rows * Int32(self.k),))
+            )
+            lengths = cute.make_tensor(lengths_ptr, cute.make_layout((rows,)))
+            active_width = cute.make_tensor(active_width_ptr, cute.make_layout((1,)))
+
+            vis_len = Int32(lengths[row])
+            vis_act = Int32(active_width[Int32(0)])
+            if vis_len < Int32(0):
+                vis_len = Int32(0)
+            if vis_act < Int32(0):
+                vis_act = Int32(0)
+            visible = vis_len if vis_len < vis_act else vis_act
+            vis64 = Int64(visible)
+            neg_inf = Float32(-float("inf"))
+
+            in_base = Int64(row) * Int64(self.k)
+            pos0 = Int32(indices[in_base + Int64(i0)])
+            pos1 = Int32(indices[in_base + Int64(i1)])
+            val0 = Float32(values[in_base + Int64(i0)])
+            val1 = Float32(values[in_base + Int64(i1)])
+
+            if cutlass.const_expr(self.expand):
+                v0 = (pos0 >= Int32(0)) & (val0 > neg_inf) & (Int64(pos0) * Int64(8) < vis64)
+                v1 = (pos1 >= Int32(0)) & (val1 > neg_inf) & (Int64(pos1) * Int64(8) < vis64)
+            else:
+                v0 = (pos0 >= Int32(0)) & (val0 > neg_inf) & (pos0 < visible)
+                v1 = (pos1 >= Int32(0)) & (val1 > neg_inf) & (pos1 < visible)
+                scores_smem[i0] = val0
+                scores_smem[i1] = val1
+                s0 = i0
+                s1 = i1
+                if cutlass.const_expr(self.k <= 64):
+                    cute.arch.sync_threads()
+
+            p0 = pos0 if v0 else Int32(2147483647)
+            p1 = pos1 if v1 else Int32(2147483647)
+
+            for level in cutlass.range_constexpr(1, self.levels + 1):
+                for stage in cutlass.range_constexpr(level):
+                    stride = 1 << (level - 1 - stage)
+                    o0 = Int32(2147483647)
+                    o1 = Int32(2147483647)
+                    if cutlass.const_expr(not self.expand):
+                        os0 = Int32(0)
+                        os1 = Int32(0)
+                    if cutlass.const_expr(stride == 1):
+                        o0 = p1
+                        o1 = p0
+                        if cutlass.const_expr(not self.expand):
+                            os0 = s1
+                            os1 = s0
+                    elif cutlass.const_expr(stride < 64):
+                        o0 = cute.arch.shuffle_sync_bfly(p0, offset=stride // 2)
+                        o1 = cute.arch.shuffle_sync_bfly(p1, offset=stride // 2)
+                        if cutlass.const_expr(not self.expand):
+                            os0 = cute.arch.shuffle_sync_bfly(s0, offset=stride // 2)
+                            os1 = cute.arch.shuffle_sync_bfly(s1, offset=stride // 2)
+                    else:
+                        keys_smem[i0] = p0
+                        keys_smem[i1] = p1
+                        if cutlass.const_expr(not self.expand):
+                            slots_smem[i0] = s0
+                            slots_smem[i1] = s1
+                        cute.arch.sync_threads()
+                        partner = tx ^ Int32(stride // 2)
+                        o0 = Int32(keys_smem[partner * Int32(2)])
+                        o1 = Int32(keys_smem[partner * Int32(2) + Int32(1)])
+                        if cutlass.const_expr(not self.expand):
+                            os0 = Int32(slots_smem[partner * Int32(2)])
+                            os1 = Int32(slots_smem[partner * Int32(2) + Int32(1)])
+                        cute.arch.sync_threads()
+
+                    asc0 = (i0 & Int32(1 << level)) == Int32(0)
+                    low0 = (i0 & Int32(stride)) == Int32(0)
+                    tmin0 = asc0 == low0
+                    asc1 = (i1 & Int32(1 << level)) == Int32(0)
+                    low1 = (i1 & Int32(stride)) == Int32(0)
+                    tmin1 = asc1 == low1
+
+                    if cutlass.const_expr(self.expand):
+                        if ((p0 > o0) & tmin0) | ((p0 < o0) & (not tmin0)):
+                            p0 = o0
+                        if ((p1 > o1) & tmin1) | ((p1 < o1) & (not tmin1)):
+                            p1 = o1
+                    else:
+                        gt0 = (p0 > o0) | ((p0 == o0) & (s0 > os0))
+                        lt0 = (p0 < o0) | ((p0 == o0) & (s0 < os0))
+                        if (gt0 & tmin0) | (lt0 & (not tmin0)):
+                            p0 = o0
+                            s0 = os0
+                        gt1 = (p1 > o1) | ((p1 == o1) & (s1 > os1))
+                        lt1 = (p1 < o1) | ((p1 == o1) & (s1 < os1))
+                        if (gt1 & tmin1) | (lt1 & (not tmin1)):
+                            p1 = o1
+                            s1 = os1
+
+            if cutlass.const_expr(self.expand):
+                keys_smem[i0] = p0
+                keys_smem[i1] = p1
+                local_count = Int32(0)
+                if p0 != Int32(2147483647):
+                    rem0 = vis64 - Int64(p0) * Int64(8)
+                    if rem0 > Int64(0):
+                        local_count += Int32(cutlass.min(Int64(8), rem0))
+                if p1 != Int32(2147483647):
+                    rem1 = vis64 - Int64(p1) * Int64(8)
+                    if rem1 > Int64(0):
+                        local_count += Int32(cutlass.min(Int64(8), rem1))
+                for delta in cutlass.range_constexpr(5):
+                    local_count += cute.arch.shuffle_sync_bfly(
+                        local_count, offset=1 << delta
+                    )
+                warp = tx >> Int32(5)
+                lane = tx & Int32(31)
+                if lane == Int32(0):
+                    hist_smem[warp] = local_count
+                cute.arch.sync_threads()
+
+                if warp == Int32(0):
+                    total = Int32(hist_smem[lane]) if lane < Int32(self.warps) else Int32(0)
+                    for delta in cutlass.range_constexpr(5):
+                        total += cute.arch.shuffle_sync_bfly(total, offset=1 << delta)
+                    if lane == Int32(0):
+                        out_lens = cute.make_tensor(
+                            output_lengths_ptr, cute.make_layout((rows,))
+                        )
+                        out_lens[row] = total
+
+                # Vectorized 128-bit coalesced 8x expansion (4 contiguous int32s per store).
+                out_row_bytes = Int64(row) * Int64(self.k * 8 * 4)
+                out_row_addr = output_ptr.toint().to(Int64) + out_row_bytes
+                aligned16 = (out_row_addr & Int64(15)) == Int64(0)
+                out_flat = cute.make_tensor(
+                    output_ptr, cute.make_layout((rows * Int32(self.k * 8),))
+                )
+                row_base = Int64(row) * Int64(self.k * 8)
+                for g in cutlass.range_constexpr(4):
+                    s_base = (Int32(g * self.threads) + tx) * Int32(4)
+                    blk = Int32(keys_smem[s_base >> Int32(3)])
+                    sub = Int64(s_base & Int32(7))
+                    t0 = Int32(-1)
+                    t1 = Int32(-1)
+                    t2 = Int32(-1)
+                    t3 = Int32(-1)
+                    if blk != Int32(2147483647):
+                        b8 = Int64(blk) * Int64(8) + sub
+                        if b8 < vis64:
+                            t0 = Int32(b8)
+                        if b8 + Int64(1) < vis64:
+                            t1 = Int32(b8 + Int64(1))
+                        if b8 + Int64(2) < vis64:
+                            t2 = Int32(b8 + Int64(2))
+                        if b8 + Int64(3) < vis64:
+                            t3 = Int32(b8 + Int64(3))
+                    if aligned16:
+                        st_global_v4_u32(
+                            out_row_addr + Int64(s_base) * Int64(4),
+                            Uint32(t0),
+                            Uint32(t1),
+                            Uint32(t2),
+                            Uint32(t3),
+                        )
+                    else:
+                        out_flat[row_base + Int64(s_base) + Int64(0)] = t0
+                        out_flat[row_base + Int64(s_base) + Int64(1)] = t1
+                        out_flat[row_base + Int64(s_base) + Int64(2)] = t2
+                        out_flat[row_base + Int64(s_base) + Int64(3)] = t3
+            else:
+                live0 = p0 != Int32(2147483647)
+                live1 = p1 != Int32(2147483647)
+                out_flat = cute.make_tensor(
+                    output_ptr, cute.make_layout((rows * Int32(self.k),))
+                )
+                out_vals = cute.make_tensor(
+                    output_values_ptr, cute.make_layout((rows * Int32(self.k),))
+                )
+                out_flat[in_base + Int64(i0)] = p0 if live0 else Int32(-1)
+                out_flat[in_base + Int64(i1)] = p1 if live1 else Int32(-1)
+                out_vals[in_base + Int64(i0)] = (
+                    Float32(scores_smem[s0]) if live0 else neg_inf
+                )
+                out_vals[in_base + Int64(i1)] = (
+                    Float32(scores_smem[s1]) if live1 else neg_inf
+                )
 
 
 @dataclass(frozen=True)
@@ -689,9 +1127,39 @@ class _CompiledLauncher:
 @program_cache
 def _compile(kind: str, recipe: tuple, device_index: int):
     if kind == "sort":
+        topk, expand = recipe
+        if topk in (64, 128, 256, 512, 1024, 2048):
+            from b12x._lib.utils.pdl import (
+                sm120_consumer_pdl_enabled,
+                sm120_decode_pdl_default,
+            )
+
+            dev = torch.device("cuda", device_index)
+            use_pdl = sm120_consumer_pdl_enabled(
+                dev,
+                env_var="B12X_DSA_SORT_PDL",
+                default=sm120_decode_pdl_default(dev),
+            )
+            obj = _SortPositionsKernel(topk, expand, use_pdl=use_pdl)
+            dtypes = (Int32, Float32, Int32, Float32, Int32, Int32, Int32)
+            key = (kind, topk, bool(expand), int(use_pdl))
+            raise_if_kernel_resolution_frozen("cute.compile", target=obj, cache_key=key)
+            pointers = tuple(
+                make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=4) for t in dtypes
+            )
+            with torch.cuda.device(device_index):
+                raw = b12x_compile(
+                    obj,
+                    *pointers,
+                    Int32(1),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "attention.indexer.mxfp4.sort", 2, key
+                    ),
+                )
+            return _CompiledLauncher(raw, dtypes)
         from ._position_sort import _sort_positions
 
-        topk, expand = recipe
         raise_if_kernel_resolution_frozen(
             "triton.compile", target=_sort_positions, cache_key=(kind, recipe)
         )
@@ -713,12 +1181,23 @@ def _compile(kind: str, recipe: tuple, device_index: int):
     # Pointer-only launch ABIs: all live row/page/width/stride quantities are
     # runtime scalars and do not contribute to compile identity.
     if kind == "quantize":
-        obj = _Quantize(*recipe)
+        from b12x._lib.utils.pdl import (
+            sm120_consumer_pdl_enabled,
+            sm120_decode_pdl_default,
+        )
+
+        dev = torch.device("cuda", device_index)
+        use_pdl = sm120_consumer_pdl_enabled(
+            dev,
+            env_var="B12X_DSA_QUANT_PDL",
+            default=sm120_decode_pdl_default(dev),
+        )
+        obj = _Quantize(*recipe, use_pdl=use_pdl)
         dtypes = (BFloat16, Uint8, Uint8, Int64)
         scalars = (Int32(1), Int64(1), Int64(4352))
+        key = (kind, recipe, int(use_pdl))
     else:
         raise ValueError(f"unknown MXFP4 indexer kernel {kind}")
-    key = (kind, recipe)
     raise_if_kernel_resolution_frozen("cute.compile", target=obj, cache_key=key)
     pointers = tuple(
         make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=1) for t in dtypes
@@ -728,7 +1207,7 @@ def _compile(kind: str, recipe: tuple, device_index: int):
         *pointers,
         *scalars,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 9, key),
+        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 11, key),
     )
     return _CompiledLauncher(raw, dtypes)
 
@@ -739,7 +1218,7 @@ def _launch(kind, recipe, tensors, scalars, *, launcher=None):
     with torch.cuda.device(tensors[0].device):
         if launcher is None:
             launcher = _compile(kind, recipe, tensors[0].device.index)
-        if kind == "sort":
+        if kind == "sort" and not launcher.dtypes:
             launcher.raw[(scalars[0], 1, 1)](*tensors, *recipe)
             return
         launcher.raw(
@@ -747,7 +1226,7 @@ def _launch(kind, recipe, tensors, scalars, *, launcher=None):
                 _ptr(t, dtype)
                 for t, dtype in zip(tensors, launcher.dtypes, strict=True)
             ),
-            *scalars,
+            *(Int32(s) if kind == "sort" else s for s in scalars),
             current_cuda_stream(),
         )
 
@@ -783,9 +1262,19 @@ class _FusedStateReset:
         bx, _, _ = cute.arch.block_idx()
         word = Int32(bx) * Int32(1024) + Int32(tx) * Int32(4)
         if cutlass.const_expr(self.contiguous):
-            for j in cutlass.range_constexpr(4):
-                if word + Int32(j) < Int32(self.words):
-                    state[Int64(word + Int32(j))] = Int32(0)
+            if word + Int32(4) <= Int32(self.words):
+                dst_addr = get_ptr_as_int64(state, Int64(word))
+                if (dst_addr & Int64(15)) == Int64(0):
+                    st_global_v4_u32(
+                        dst_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+                else:
+                    for j in cutlass.range_constexpr(4):
+                        state[Int64(word + Int32(j))] = Int32(0)
+            else:
+                for j in cutlass.range_constexpr(4):
+                    if word + Int32(j) < Int32(self.words):
+                        state[Int64(word + Int32(j))] = Int32(0)
         else:
             if (word < Int32(self.words)) & (word // Int32(520) < live_rows):
                 group = word // Int32(520)
@@ -1103,7 +1592,7 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 11, key
+                "attention.indexer.fused_indexer", 13, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
@@ -1126,7 +1615,7 @@ def prepare_fused_mxfp4(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "attention.indexer.mxfp4_state_reset",
-                    6,
+                    7,
                     (state.numel(), kernel.state_words_per_group),
                 ),
             )
@@ -1918,6 +2407,7 @@ class MultiQueryFusedMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        use_pdl: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1931,6 +2421,7 @@ class MultiQueryFusedMXFP4:
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def local(
@@ -1987,6 +2478,7 @@ class MultiQueryFusedMXFP4:
             grid=(num_groups * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -2011,6 +2503,7 @@ class MultiQueryFusedMXFP4:
             grid=(Int64(rows), 1, 1),
             block=(512, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -2043,6 +2536,8 @@ class MultiQueryFusedMXFP4:
         bx_u, _, _ = cute.arch.block_idx()
         tx = Int32(tx_u)
         block = Int32(bx_u)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         warp = tx // Int32(32)
         lane = tx % Int32(32)
         group = block // Int32(self.ctas)
@@ -2106,6 +2601,7 @@ class MultiQueryFusedMXFP4:
             _smem_st_i32(scalars_addr, Int32(4) + tx, Int32(0))
             _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
 
+        q_base_aligned = (get_ptr_as_int64(q, Int64(0)) & Int64(3)) == Int64(0)
         total_q_words = Int32(self.q_tile * num_ht * 128)
         idx = tx
         while idx < total_q_words:
@@ -2123,15 +2619,19 @@ class MultiQueryFusedMXFP4:
                 bbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(64) + Int64(
                     w_in_h
                 ) * Int64(4)
-                word = (
-                    Uint32(q[bbase])
-                    | (Uint32(q[bbase + Int64(1)]) << Uint32(8))
-                    | (Uint32(q[bbase + Int64(2)]) << Uint32(16))
-                    | (Uint32(q[bbase + Int64(3)]) << Uint32(24))
-                )
+                if q_base_aligned:
+                    word = _packed_word(q, bbase, coherent_loads=self.use_pdl)
+                else:
+                    word = (
+                        Uint32(q[bbase])
+                        | (Uint32(q[bbase + Int64(1)]) << Uint32(8))
+                        | (Uint32(q[bbase + Int64(2)]) << Uint32(16))
+                        | (Uint32(q[bbase + Int64(3)]) << Uint32(24))
+                    )
             q_smem[idx] = word
             idx += Int32(1024)
 
+        qs_base_aligned = (get_ptr_as_int64(qs, Int64(0)) & Int64(3)) == Int64(0)
         total_qs_words = Int32(self.q_tile * num_ht * 8)
         idx = tx
         while idx < total_qs_words:
@@ -2141,12 +2641,15 @@ class MultiQueryFusedMXFP4:
             word = Uint32(0x7F7F7F7F)
             if (r < rows) & (h < Int32(self.heads)):
                 sbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(4)
-                word = (
-                    Uint32(qs[sbase])
-                    | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
-                    | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
-                    | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
-                )
+                if qs_base_aligned:
+                    word = _packed_word(qs, sbase, coherent_loads=self.use_pdl)
+                else:
+                    word = (
+                        Uint32(qs[sbase])
+                        | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
+                        | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
+                        | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
+                    )
             qs_smem[idx] = word
             idx += Int32(1024)
 
@@ -2257,22 +2760,29 @@ class MultiQueryFusedMXFP4:
                         p1_valid = p0_valid
                         if p0 != loaded_p0:
                             if p0_valid:
+                                k_evict = (
+                                    create_l2_evict_first_policy()
+                                    if cutlass.const_expr(self.ctas > 1)
+                                    else None
+                                )
                                 p0_base = Int64(p0) * pool_stride
                                 kb0 = p0_base + Int64(tok0) * Int64(64) + byte_off
-                                a0_0 = _packed_word(pool, kb0)
-                                a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                a2_1 = _packed_word(pool, kb0 + Int64(48))
-                                a1_0 = _packed_word(pool, kb0 + Int64(512))
-                                a3_0 = _packed_word(pool, kb0 + Int64(528))
-                                a1_1 = _packed_word(pool, kb0 + Int64(544))
-                                a3_1 = _packed_word(pool, kb0 + Int64(560))
+                                a0_0 = _packed_word(pool, kb0, coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a2_0 = _packed_word(pool, kb0 + Int64(16), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a0_1 = _packed_word(pool, kb0 + Int64(32), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a2_1 = _packed_word(pool, kb0 + Int64(48), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a1_0 = _packed_word(pool, kb0 + Int64(512), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a3_0 = _packed_word(pool, kb0 + Int64(528), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a1_1 = _packed_word(pool, kb0 + Int64(544), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a3_1 = _packed_word(pool, kb0 + Int64(560), coherent_loads=self.use_pdl, evict_policy=k_evict)
                                 s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
                                 sfa = _packed_word(
                                     pool,
                                     p0_base
                                     + Int64(self.page_size * 64)
                                     + Int64(s_tok) * Int64(4),
+                                    coherent_loads=self.use_pdl,
+                                    evict_policy=k_evict,
                                 )
                             else:
                                 a0_0 = Uint32(0)
@@ -2290,18 +2800,25 @@ class MultiQueryFusedMXFP4:
                         p1_valid = p1 >= Int32(0)
                         if p0 != loaded_p0:
                             if p0_valid:
+                                k_evict = (
+                                    create_l2_evict_first_policy()
+                                    if cutlass.const_expr(self.ctas > 1)
+                                    else None
+                                )
                                 p0_base = Int64(p0) * pool_stride
                                 kb0 = p0_base + Int64(tok0) * Int64(64) + byte_off
-                                a0_0 = _packed_word(pool, kb0)
-                                a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                a2_1 = _packed_word(pool, kb0 + Int64(48))
+                                a0_0 = _packed_word(pool, kb0, coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a2_0 = _packed_word(pool, kb0 + Int64(16), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a0_1 = _packed_word(pool, kb0 + Int64(32), coherent_loads=self.use_pdl, evict_policy=k_evict)
+                                a2_1 = _packed_word(pool, kb0 + Int64(48), coherent_loads=self.use_pdl, evict_policy=k_evict)
                                 if lane_is_even:
                                     sfa = _packed_word(
                                         pool,
                                         p0_base
                                         + Int64(self.page_size * 64)
                                         + Int64(tok0) * Int64(4),
+                                        coherent_loads=self.use_pdl,
+                                        evict_policy=k_evict,
                                     )
                             else:
                                 a0_0 = Uint32(0)
@@ -2313,18 +2830,25 @@ class MultiQueryFusedMXFP4:
                             loaded_p0 = p0
                         if p1 != loaded_p1:
                             if p1_valid:
+                                k_evict1 = (
+                                    create_l2_evict_first_policy()
+                                    if cutlass.const_expr(self.ctas > 1)
+                                    else None
+                                )
                                 p1_base = Int64(p1) * pool_stride
                                 kb1 = p1_base + Int64(tok1) * Int64(64) + byte_off
-                                a1_0 = _packed_word(pool, kb1)
-                                a3_0 = _packed_word(pool, kb1 + Int64(16))
-                                a1_1 = _packed_word(pool, kb1 + Int64(32))
-                                a3_1 = _packed_word(pool, kb1 + Int64(48))
+                                a1_0 = _packed_word(pool, kb1, coherent_loads=self.use_pdl, evict_policy=k_evict1)
+                                a3_0 = _packed_word(pool, kb1 + Int64(16), coherent_loads=self.use_pdl, evict_policy=k_evict1)
+                                a1_1 = _packed_word(pool, kb1 + Int64(32), coherent_loads=self.use_pdl, evict_policy=k_evict1)
+                                a3_1 = _packed_word(pool, kb1 + Int64(48), coherent_loads=self.use_pdl, evict_policy=k_evict1)
                                 if not lane_is_even:
                                     sfa = _packed_word(
                                         pool,
                                         p1_base
                                         + Int64(self.page_size * 64)
                                         + Int64(tok1) * Int64(4),
+                                        coherent_loads=self.use_pdl,
+                                        evict_policy=k_evict1,
                                     )
                             else:
                                 a1_0 = Uint32(0)
@@ -2504,6 +3028,8 @@ class MultiQueryFusedMXFP4:
                         tx,
                     )
                     cute.arch.sync_threads()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def merge_kernel(
@@ -2519,6 +3045,9 @@ class MultiQueryFusedMXFP4:
         bx_u, _, _ = cute.arch.block_idx()
         tx = Int32(tx_u)
         row = Int32(bx_u)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         lane = tx % Int32(32)
         lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 

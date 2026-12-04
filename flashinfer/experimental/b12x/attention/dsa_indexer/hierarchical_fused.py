@@ -15,8 +15,12 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint32
 
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_v4_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_v4_u32,
+    st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
@@ -128,7 +132,14 @@ class HierarchicalFusedMXFP4:
     logical indexing. Compilation and scratch ownership belong to the caller.
     """
 
-    def __init__(self, heads: int, page_size: int, ctas: int = 1, scorer=None):
+    def __init__(
+        self,
+        heads: int,
+        page_size: int,
+        ctas: int = 1,
+        scorer=None,
+        use_pdl: bool = False,
+    ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
         if page_size < 8 or page_size % 8 or not 1 <= ctas < 2**31:
@@ -136,6 +147,7 @@ class HierarchicalFusedMXFP4:
         self.ctas = int(ctas)
         self.heads = int(heads)
         self.page_size = int(page_size)
+        self.use_pdl = bool(use_pdl)
         self._use_fast_scorer = scorer is None
         self.scorer = (
             scorer
@@ -196,6 +208,7 @@ class HierarchicalFusedMXFP4:
             grid=(Int64(rows) * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -236,7 +249,12 @@ class HierarchicalFusedMXFP4:
             Int64(0),
             Int64(0),
             True,
-        ).launch(grid=(rows, 1, 1), block=(1024, 1, 1), stream=stream)
+        ).launch(
+            grid=(rows, 1, 1),
+            block=(1024, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
 
     @cute.kernel
     def kernel(
@@ -266,6 +284,10 @@ class HierarchicalFusedMXFP4:
     ):
         tx, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(merge):
+                cute.arch.griddepcontrol_launch_dependents()
         tx = Int32(tx)
         if cutlass.const_expr(merge):
             row, partition = Int32(block), Int32(0)
@@ -462,18 +484,18 @@ class HierarchicalFusedMXFP4:
                         a2_1 = Uint32(0)
                         sfa0 = Uint32(0x7F7F7F7F)
                         if p0_valid:
-                            kb0 = p0 * pool_stride + tok0 * Int64(64)
-                            sb0 = (
-                                p0 * pool_stride
-                                + Int64(self.page_size * 64)
-                                + tok0 * Int64(4)
-                            )
-                            a0_0 = _packed_word(pool, kb0 + byte_off)
-                            a2_0 = _packed_word(pool, kb0 + byte_off + Int64(16))
-                            a0_1 = _packed_word(pool, kb0 + byte_off + Int64(32))
-                            a2_1 = _packed_word(pool, kb0 + byte_off + Int64(48))
+                            kb0 = p0 * pool_stride + tok0 * Int64(64) + byte_off
+                            a0_0 = _packed_word(pool, kb0, coherent_loads=self.use_pdl)
+                            a2_0 = _packed_word(pool, kb0 + Int64(16), coherent_loads=self.use_pdl)
+                            a0_1 = _packed_word(pool, kb0 + Int64(32), coherent_loads=self.use_pdl)
+                            a2_1 = _packed_word(pool, kb0 + Int64(48), coherent_loads=self.use_pdl)
                             if lane_is_even:
-                                sfa0 = _packed_word(pool, sb0)
+                                sb0 = (
+                                    p0 * pool_stride
+                                    + Int64(self.page_size * 64)
+                                    + tok0 * Int64(4)
+                                )
+                                sfa0 = _packed_word(pool, sb0, coherent_loads=self.use_pdl)
 
                         a1_0 = Uint32(0)
                         a3_0 = Uint32(0)
@@ -481,22 +503,20 @@ class HierarchicalFusedMXFP4:
                         a3_1 = Uint32(0)
                         sfa1 = Uint32(0x7F7F7F7F)
                         if p1_valid:
-                            kb1 = p1 * pool_stride + tok1 * Int64(64)
-                            sb1 = (
-                                p1 * pool_stride
-                                + Int64(self.page_size * 64)
-                                + tok1 * Int64(4)
-                            )
-                            a1_0 = _packed_word(pool, kb1 + byte_off)
-                            a3_0 = _packed_word(pool, kb1 + byte_off + Int64(16))
-                            a1_1 = _packed_word(pool, kb1 + byte_off + Int64(32))
-                            a3_1 = _packed_word(pool, kb1 + byte_off + Int64(48))
+                            kb1 = p1 * pool_stride + tok1 * Int64(64) + byte_off
+                            a1_0 = _packed_word(pool, kb1, coherent_loads=self.use_pdl)
+                            a3_0 = _packed_word(pool, kb1 + Int64(16), coherent_loads=self.use_pdl)
+                            a1_1 = _packed_word(pool, kb1 + Int64(32), coherent_loads=self.use_pdl)
+                            a3_1 = _packed_word(pool, kb1 + Int64(48), coherent_loads=self.use_pdl)
                             if not lane_is_even:
-                                sfa1 = _packed_word(pool, sb1)
+                                sb1 = (
+                                    p1 * pool_stride
+                                    + Int64(self.page_size * 64)
+                                    + tok1 * Int64(4)
+                                )
+                                sfa1 = _packed_word(pool, sb1, coherent_loads=self.use_pdl)
 
                         sfa_full = sfa0 if lane_is_even else sfa1
-                        sfa_k0 = sfa_full & Uint32(0xFFFF)
-                        sfa_k1 = (sfa_full >> Uint32(16)) & Uint32(0xFFFF)
 
                         tot0 = Float32(0.0)
                         tot1 = Float32(0.0)
@@ -525,8 +545,9 @@ class HierarchicalFusedMXFP4:
                                 a3_0,
                                 b0_0,
                                 b1_0,
-                                sfa_k0,
-                                sfb_full & Uint32(0xFFFF),
+                                sfa_full,
+                                sfb_full,
+                                scale_byte_id=0,
                             )
                             d0, d1, d2, d3 = _mxfp4_mma(
                                 d0,
@@ -539,8 +560,9 @@ class HierarchicalFusedMXFP4:
                                 a3_1,
                                 b0_1,
                                 b1_1,
-                                sfa_k1,
-                                (sfb_full >> Uint32(16)) & Uint32(0xFFFF),
+                                sfa_full,
+                                sfb_full,
+                                scale_byte_id=2,
                             )
                             w_idx = Int32(head_tile * 4) + (lane % Int32(4))
                             w_word = Uint32(0)
@@ -689,6 +711,7 @@ class HierarchicalFusedMXFP4:
                         local_output=True,
                         output_base=on,
                         logical_indices=oi,
+                        coherent_loads=self.use_pdl,
                     )
                     cute.arch.sync_threads()
                     if tx < nb:
@@ -775,6 +798,9 @@ class HierarchicalFusedMXFP4:
                 block_values[base] = value
                 block_indices[base] = index
             _mxfp4_order_small_output(out_indices, out_values, row, oi, ov, tx, on)
+        if cutlass.const_expr(self.use_pdl and not merge):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 def multiquery_hierarchical_scratch_shapes(
@@ -882,17 +908,45 @@ def _bitonic_sort_2048_and_expand(
         if lane == Int32(0):
             candidate_output_lengths[row] = total
 
-    # Coalesced expansion: consecutive threads write consecutive int32 addresses.
+    # Vectorized 128-bit expansion: 4 iterations of 4 adjacent int32s share 1 SMEM
+    # block read and emit 1 st_global_v4_u32 (4x fewer SMEM reads & GMEM stores).
     row_base = Int64(row) * Int64(16384)
-    for k in cutlass.range_constexpr(16):
-        s = tx + Int32(k * 1024)
-        blk = Int32(out_blocks[s >> Int32(3)])
-        val = Int32(-1)
-        if blk != Int32(2147483647):
-            tok = Int64(blk) * Int64(8) + Int64(s & Int32(7))
-            if tok < vis64:
-                val = Int32(tok)
-        candidate_output[row_base + Int64(s)] = val
+    out_row_addr = get_ptr_as_int64(candidate_output, row_base)
+    if (out_row_addr & Int64(15)) == Int64(0):
+        for g in cutlass.range_constexpr(4):
+            s_base = (Int32(g * 1024) + tx) * Int32(4)
+            blk = Int32(out_blocks[s_base >> Int32(3)])
+            t0 = Int32(-1)
+            t1 = Int32(-1)
+            t2 = Int32(-1)
+            t3 = Int32(-1)
+            if blk != Int32(2147483647):
+                tok0 = Int64(blk) * Int64(8) + Int64(s_base & Int32(7))
+                if tok0 < vis64:
+                    t0 = Int32(tok0)
+                if tok0 + Int64(1) < vis64:
+                    t1 = Int32(tok0 + Int64(1))
+                if tok0 + Int64(2) < vis64:
+                    t2 = Int32(tok0 + Int64(2))
+                if tok0 + Int64(3) < vis64:
+                    t3 = Int32(tok0 + Int64(3))
+            st_global_v4_u32(
+                out_row_addr + Int64(s_base) * Int64(4),
+                Uint32(t0),
+                Uint32(t1),
+                Uint32(t2),
+                Uint32(t3),
+            )
+    else:
+        for k in cutlass.range_constexpr(16):
+            s = tx + Int32(k * 1024)
+            blk = Int32(out_blocks[s >> Int32(3)])
+            val = Int32(-1)
+            if blk != Int32(2147483647):
+                tok = Int64(blk) * Int64(8) + Int64(s & Int32(7))
+                if tok < vis64:
+                    val = Int32(tok)
+            candidate_output[row_base + Int64(s)] = val
 
 
 class MultiQueryHierarchicalMXFP4:
@@ -909,6 +963,7 @@ class MultiQueryHierarchicalMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        use_pdl: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -922,6 +977,7 @@ class MultiQueryHierarchicalMXFP4:
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def local(
@@ -982,6 +1038,7 @@ class MultiQueryHierarchicalMXFP4:
             grid=(num_groups * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -1020,6 +1077,7 @@ class MultiQueryHierarchicalMXFP4:
             grid=(Int64(rows), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1054,6 +1112,8 @@ class MultiQueryHierarchicalMXFP4:
         bx_u, _, _ = cute.arch.block_idx()
         tx = Int32(tx_u)
         block = Int32(bx_u)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         warp = tx // Int32(32)
         lane = tx % Int32(32)
         group = block // Int32(self.ctas)
@@ -1126,6 +1186,7 @@ class MultiQueryHierarchicalMXFP4:
             _smem_st_i32(scalars_addr, Int32(4) + tx, Int32(0))
             _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
 
+        q_base_aligned = (get_ptr_as_int64(q, Int64(0)) & Int64(3)) == Int64(0)
         total_q_words = Int32(self.q_tile * num_ht * 128)
         idx = tx
         while idx < total_q_words:
@@ -1143,15 +1204,19 @@ class MultiQueryHierarchicalMXFP4:
                 bbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(64) + Int64(
                     w_in_h
                 ) * Int64(4)
-                word = (
-                    Uint32(q[bbase])
-                    | (Uint32(q[bbase + Int64(1)]) << Uint32(8))
-                    | (Uint32(q[bbase + Int64(2)]) << Uint32(16))
-                    | (Uint32(q[bbase + Int64(3)]) << Uint32(24))
-                )
+                if q_base_aligned:
+                    word = _packed_word(q, bbase, coherent_loads=self.use_pdl)
+                else:
+                    word = (
+                        Uint32(q[bbase])
+                        | (Uint32(q[bbase + Int64(1)]) << Uint32(8))
+                        | (Uint32(q[bbase + Int64(2)]) << Uint32(16))
+                        | (Uint32(q[bbase + Int64(3)]) << Uint32(24))
+                    )
             q_smem[idx] = word
             idx += Int32(1024)
 
+        qs_base_aligned = (get_ptr_as_int64(qs, Int64(0)) & Int64(3)) == Int64(0)
         total_qs_words = Int32(self.q_tile * num_ht * 8)
         idx = tx
         while idx < total_qs_words:
@@ -1161,12 +1226,15 @@ class MultiQueryHierarchicalMXFP4:
             word = Uint32(0x7F7F7F7F)
             if (r < rows) & (h < Int32(self.heads)):
                 sbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(4)
-                word = (
-                    Uint32(qs[sbase])
-                    | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
-                    | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
-                    | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
-                )
+                if qs_base_aligned:
+                    word = _packed_word(qs, sbase, coherent_loads=self.use_pdl)
+                else:
+                    word = (
+                        Uint32(qs[sbase])
+                        | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
+                        | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
+                        | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
+                    )
             qs_smem[idx] = word
             idx += Int32(1024)
 
@@ -1279,20 +1347,21 @@ class MultiQueryHierarchicalMXFP4:
                             if p0_valid:
                                 p0_base = Int64(p0) * pool_stride
                                 kb0 = p0_base + Int64(tok0) * Int64(64) + byte_off
-                                a0_0 = _packed_word(pool, kb0)
-                                a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                a2_1 = _packed_word(pool, kb0 + Int64(48))
-                                a1_0 = _packed_word(pool, kb0 + Int64(512))
-                                a3_0 = _packed_word(pool, kb0 + Int64(528))
-                                a1_1 = _packed_word(pool, kb0 + Int64(544))
-                                a3_1 = _packed_word(pool, kb0 + Int64(560))
+                                a0_0 = _packed_word(pool, kb0, coherent_loads=self.use_pdl)
+                                a2_0 = _packed_word(pool, kb0 + Int64(16), coherent_loads=self.use_pdl)
+                                a0_1 = _packed_word(pool, kb0 + Int64(32), coherent_loads=self.use_pdl)
+                                a2_1 = _packed_word(pool, kb0 + Int64(48), coherent_loads=self.use_pdl)
+                                a1_0 = _packed_word(pool, kb0 + Int64(512), coherent_loads=self.use_pdl)
+                                a3_0 = _packed_word(pool, kb0 + Int64(528), coherent_loads=self.use_pdl)
+                                a1_1 = _packed_word(pool, kb0 + Int64(544), coherent_loads=self.use_pdl)
+                                a3_1 = _packed_word(pool, kb0 + Int64(560), coherent_loads=self.use_pdl)
                                 s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
                                 sfa = _packed_word(
                                     pool,
                                     p0_base
                                     + Int64(self.page_size * 64)
                                     + Int64(s_tok) * Int64(4),
+                                    coherent_loads=self.use_pdl,
                                 )
                             else:
                                 a0_0 = Uint32(0)
@@ -1312,16 +1381,17 @@ class MultiQueryHierarchicalMXFP4:
                             if p0_valid:
                                 p0_base = Int64(p0) * pool_stride
                                 kb0 = p0_base + Int64(tok0) * Int64(64) + byte_off
-                                a0_0 = _packed_word(pool, kb0)
-                                a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                a2_1 = _packed_word(pool, kb0 + Int64(48))
+                                a0_0 = _packed_word(pool, kb0, coherent_loads=self.use_pdl)
+                                a2_0 = _packed_word(pool, kb0 + Int64(16), coherent_loads=self.use_pdl)
+                                a0_1 = _packed_word(pool, kb0 + Int64(32), coherent_loads=self.use_pdl)
+                                a2_1 = _packed_word(pool, kb0 + Int64(48), coherent_loads=self.use_pdl)
                                 if lane_is_even:
                                     sfa = _packed_word(
                                         pool,
                                         p0_base
                                         + Int64(self.page_size * 64)
                                         + Int64(tok0) * Int64(4),
+                                        coherent_loads=self.use_pdl,
                                     )
                             else:
                                 a0_0 = Uint32(0)
@@ -1335,16 +1405,17 @@ class MultiQueryHierarchicalMXFP4:
                             if p1_valid:
                                 p1_base = Int64(p1) * pool_stride
                                 kb1 = p1_base + Int64(tok1) * Int64(64) + byte_off
-                                a1_0 = _packed_word(pool, kb1)
-                                a3_0 = _packed_word(pool, kb1 + Int64(16))
-                                a1_1 = _packed_word(pool, kb1 + Int64(32))
-                                a3_1 = _packed_word(pool, kb1 + Int64(48))
+                                a1_0 = _packed_word(pool, kb1, coherent_loads=self.use_pdl)
+                                a3_0 = _packed_word(pool, kb1 + Int64(16), coherent_loads=self.use_pdl)
+                                a1_1 = _packed_word(pool, kb1 + Int64(32), coherent_loads=self.use_pdl)
+                                a3_1 = _packed_word(pool, kb1 + Int64(48), coherent_loads=self.use_pdl)
                                 if not lane_is_even:
                                     sfa = _packed_word(
                                         pool,
                                         p1_base
                                         + Int64(self.page_size * 64)
                                         + Int64(tok1) * Int64(4),
+                                        coherent_loads=self.use_pdl,
                                     )
                             else:
                                 a1_0 = Uint32(0)
@@ -1558,6 +1629,8 @@ class MultiQueryHierarchicalMXFP4:
                         tx,
                     )
                     cute.arch.sync_threads()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def merge_expand_kernel(
@@ -1580,6 +1653,9 @@ class MultiQueryHierarchicalMXFP4:
         bx_u, _, _ = cute.arch.block_idx()
         tx = Int32(tx_u)
         row = Int32(bx_u)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         lane = tx % Int32(32)
         lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 
@@ -1752,22 +1828,59 @@ class MultiQueryHierarchicalMXFP4:
                 out_slots[dst] = b1
             cute.arch.sync_threads()
             row_base = Int64(row) * Int64(16384)
-            for k in cutlass.range_constexpr(16):
-                s = tx + Int32(k * 1024)
-                blk = Int32(out_slots[s >> Int32(3)])
-                val = Int32(-1)
-                if blk != Int32(2147483647):
-                    tok = Int64(blk) * Int64(8) + Int64(s & Int32(7))
-                    if tok < vis64:
-                        val = Int32(tok)
-                candidate_output[row_base + Int64(s)] = val
+            out_row_addr = get_ptr_as_int64(candidate_output, row_base)
+            if (out_row_addr & Int64(15)) == Int64(0):
+                for g in cutlass.range_constexpr(4):
+                    s_base = (Int32(g * 1024) + tx) * Int32(4)
+                    blk = Int32(out_slots[s_base >> Int32(3)])
+                    t0 = Int32(-1)
+                    t1 = Int32(-1)
+                    t2 = Int32(-1)
+                    t3 = Int32(-1)
+                    if blk != Int32(2147483647):
+                        tok0 = Int64(blk) * Int64(8) + Int64(s_base & Int32(7))
+                        if tok0 < vis64:
+                            t0 = Int32(tok0)
+                        if tok0 + Int64(1) < vis64:
+                            t1 = Int32(tok0 + Int64(1))
+                        if tok0 + Int64(2) < vis64:
+                            t2 = Int32(tok0 + Int64(2))
+                        if tok0 + Int64(3) < vis64:
+                            t3 = Int32(tok0 + Int64(3))
+                    st_global_v4_u32(
+                        out_row_addr + Int64(s_base) * Int64(4),
+                        Uint32(t0),
+                        Uint32(t1),
+                        Uint32(t2),
+                        Uint32(t3),
+                    )
+            else:
+                for k in cutlass.range_constexpr(16):
+                    s = tx + Int32(k * 1024)
+                    blk = Int32(out_slots[s >> Int32(3)])
+                    val = Int32(-1)
+                    if blk != Int32(2147483647):
+                        tok = Int64(blk) * Int64(8) + Int64(s & Int32(7))
+                        if tok < vis64:
+                            val = Int32(tok)
+                    candidate_output[row_base + Int64(s)] = val
         elif num_blocks <= Int32(16384):
-            # Stage compact uint16 block scores once into SMEM (<= 32 KiB).
+            # Stage compact uint16 block scores once into SMEM (<= 32 KiB) via 128-bit v4_u32.
             brow = Int64(row) * block_row_stride
-            b = tx
-            while b < num_blocks:
-                bvals_smem[b] = Uint16(block_values_u16[brow + Int64(b)])
-                b += Int32(1024)
+            bsrc_addr = get_ptr_as_int64(block_values_u16, brow)
+            bdst_addr = shared_ptr_to_u32(bvals_smem.iterator)
+            if ((bsrc_addr & Int64(15)) == Int64(0)) & ((num_blocks & Int32(7)) == Int32(0)):
+                n_vec = num_blocks >> Int32(3)
+                v = tx
+                while v < n_vec:
+                    u0, u1, u2, u3 = ld_global_v4_u32(bsrc_addr + Int64(v) * Int64(16))
+                    st_shared_v4_u32(bdst_addr + (v << Int32(4)), u0, u1, u2, u3)
+                    v += Int32(1024)
+            else:
+                b = tx
+                while b < num_blocks:
+                    bvals_smem[b] = Uint16(block_values_u16[brow + Int64(b)])
+                    b += Int32(1024)
             cute.arch.sync_threads()
             sel_count, _ = _radix_select_u16_to_slots(
                 bvals_smem,

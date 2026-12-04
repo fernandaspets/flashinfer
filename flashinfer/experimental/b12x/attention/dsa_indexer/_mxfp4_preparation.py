@@ -586,10 +586,19 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts):
+def _compile_multiquery_dense(query, q_tile, ctas, facts, ordinal=0):
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
     from .mxfp4 import MultiQueryFusedMXFP4
 
-    obj = MultiQueryFusedMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    dev = torch.device("cuda", ordinal)
+    use_pdl = sm120_consumer_pdl_enabled(
+        dev,
+        env_var="B12X_DSA_INDEXER_PDL",
+        default=sm120_decode_pdl_default(dev),
+    )
+    obj = MultiQueryFusedMXFP4(
+        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -609,7 +618,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, int(use_pdl))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -623,7 +632,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 9, spec_key
         ),
     )
     merge = None
@@ -634,16 +643,25 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 5, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 6, spec_key
             ),
         )
     return local, merge
 
 
-def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
+def _compile_multiquery_hierarchical(query, q_tile, ctas, facts, ordinal=0):
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
     from .hierarchical_fused import MultiQueryHierarchicalMXFP4
 
-    obj = MultiQueryHierarchicalMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    dev = torch.device("cuda", ordinal)
+    use_pdl = sm120_consumer_pdl_enabled(
+        dev,
+        env_var="B12X_DSA_INDEXER_PDL",
+        default=sm120_decode_pdl_default(dev),
+    )
+    obj = MultiQueryHierarchicalMXFP4(
+        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -664,7 +682,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, int(use_pdl))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -679,7 +697,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 7, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 8, spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -692,17 +710,27 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 5, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 7, spec_key
         ),
     )
     return local, merge_expand
 
 
-def _compile_hierarchical(query, config, facts):
+def _compile_hierarchical(query, config, facts, ordinal=0):
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
     from .hierarchical_fused import HierarchicalFusedMXFP4
 
+    dev = torch.device("cuda", ordinal)
+    use_pdl = sm120_consumer_pdl_enabled(
+        dev,
+        env_var="B12X_DSA_INDEXER_PDL",
+        default=sm120_decode_pdl_default(dev),
+    )
     obj = HierarchicalFusedMXFP4(
-        query.num_q_heads, query.page_size, config.mxfp4.ctas_per_row
+        query.num_q_heads,
+        query.page_size,
+        config.mxfp4.ctas_per_row,
+        use_pdl=use_pdl,
     )
     dtypes = (
         Uint8,
@@ -738,7 +766,9 @@ def _compile_hierarchical(query, config, facts):
         obj.local,
         *args,
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_hierarchical_local", 4, (facts.to_dict(),)
+            "attention.indexer.mxfp4_hierarchical_local",
+            5,
+            (facts.to_dict(), int(use_pdl)),
         ),
     )
     merge = None
@@ -749,7 +779,9 @@ def _compile_hierarchical(query, config, facts):
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_hierarchical_merge", 3, (facts.to_dict(),)
+                "attention.indexer.mxfp4_hierarchical_merge",
+                4,
+                (facts.to_dict(), int(use_pdl)),
             ),
         )
     return local, merge
@@ -793,14 +825,16 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             if mq_hier is not None:
                 q_tile, ctas, _ = mq_hier
                 local, merge = _compile_multiquery_hierarchical(
-                    query, q_tile, ctas, facts
+                    query, q_tile, ctas, facts, ordinal
                 )
             else:
-                local, merge = _compile_hierarchical(query, config, facts)
+                local, merge = _compile_hierarchical(query, config, facts, ordinal)
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
             q_tile, ctas = mq_dense
-            local, merge = _compile_multiquery_dense(query, q_tile, ctas, facts)
+            local, merge = _compile_multiquery_dense(
+                query, q_tile, ctas, facts, ordinal
+            )
         else:
             from .kernel import _to_kernel_tensor
 
@@ -845,7 +879,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 11, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 13, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel:
@@ -864,7 +898,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "attention.indexer.mxfp4_state_reset",
-                        7,
+                        8,
                         (rows, kernel.state_words_per_group),
                     ),
                 )
