@@ -37,6 +37,7 @@ from b12x._lib.utils.device import (
     get_max_active_clusters,
     get_num_sm,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
 from b12x.moe._shared.routing import (
@@ -2562,6 +2563,7 @@ def clear_tp_moe_caches() -> None:
     _compiled_direct_w4a8_compact.cache_clear()
     _MICRO_KERNEL_CACHE.clear()
     _DYNAMIC_KERNEL_CACHE.clear()
+    _COMPACT_TOPK_SUM_CACHE.clear()
     _MAC_CACHE.clear()
     _MICRO_DIRECT_LAUNCH_CAP_CACHE.clear()
     _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE.clear()
@@ -3165,15 +3167,30 @@ def _heuristic_moe_decode_config(
             and query.activation == "silu"
         )
         if compact_n64_pipeline:
-            # Larger compact launches use the split-materialized M16 kernels
-            # through 128 tokens (including pre-quantized MXFP8 inputs). Wider
-            # pre-quantized prefill batches use dense shared-input repacked
-            # routing: M64 for moderate prefill densities and M128 (with exact
-            # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
-            # >= 48 rows.
-            if query.prequantized_input and query.num_tokens > 128:
+            # On SM120, wider pre-quantized prefill batches (M > 128) use
+            # dynamic_tile_m=128 (exact N64 Phase 1 / K64 Phase 2). At M=65..128
+            # (and non-prequantized M > 64), SM120 uses dynamic_tile_m=64
+            # (3-stage N128 Phase 1 + TMA K64 Phase 2 with valid_rows<=8
+            # transpose_grouped, eliminating hot-expert weight re-reads at 0-ULP).
+            sm120_compact = (
+                device is not None and device.compute_capability == (12, 0)
+            )
+            if query.prequantized_input and query.num_tokens > 512:
                 dynamic_tile_m = (
-                    128 if query.routed_rows >= 48 * query.num_experts else 64
+                    128
+                    if (
+                        sm120_compact
+                        or query.routed_rows >= 48 * query.num_experts
+                    )
+                    else 64
+                )
+            elif sm120_compact and query.num_tokens > 64:
+                dynamic_tile_m = 64
+            elif query.prequantized_input and query.num_tokens > 128:
+                dynamic_tile_m = (
+                    128
+                    if query.routed_rows >= 48 * query.num_experts
+                    else 64
                 )
             else:
                 dynamic_tile_m = 16
@@ -11490,7 +11507,7 @@ def _get_micro_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.micro_direct",
-            1,
+            2,
             cache_key,
         ),
         **compile_kwargs,
@@ -12321,6 +12338,15 @@ def _get_dynamic_kernel(
         bool(trellis_intermediate_hadamard),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
+        *(
+            ("phase_pdl",)
+            if sm120_consumer_pdl_enabled(
+                torch.cuda.current_device(),
+                env_var="B12X_MOE_PHASE_PDL",
+                default=sm120_decode_pdl_default(torch.cuda.current_device()),
+            )
+            else ()
+        ),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -12398,6 +12424,12 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
     if csf_inline_scales:
         kernel_kwargs["csf_inline_scales"] = True
+    if sm120_consumer_pdl_enabled(
+        torch.cuda.current_device(),
+        env_var="B12X_MOE_PHASE_PDL",
+        default=sm120_decode_pdl_default(torch.cuda.current_device()),
+    ):
+        kernel_kwargs["use_pdl"] = True
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     if is_w4a8:
         launch = _DynamicMoEW4A8Launch(
@@ -12670,7 +12702,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            25,
+            28,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12965,6 +12997,62 @@ def _launch_dynamic_flat(
             blocks_per_sm=blocks_per_sm,
             reserve_sms=reserve_sms,
         )
+    # Fast BF16 -> MXFP8 prequant + single-CTA SMEM route plan bypass for
+    # split-materialized W4A8 launches: replaces 4 host .zero_() launches plus
+    # the 80 KiB cooperative 3-barrier monolithic front-end with a 0-ULP
+    # quantize_mxfp8_rows_cute + PrequantRoutePlanCute PDL chain.
+    bf16_fast_prequant = False
+    if (
+        not prequantized_input
+        and not external_route_plan
+        and quant_mode == "w4a8_mx"
+        and w4a8_repacked
+        and share_input_across_experts
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+        and m > 0
+        and a.dtype == torch.bfloat16
+        and a.ndim == 2
+        and a.is_contiguous()
+        and k % 32 == 0
+    ):
+        _scale_rows_bytes = m * (k // 32)
+        _scale_mma_off = ((_scale_rows_bytes + 15) // 16) * 16
+        _scale_mma_bytes = (
+            ((m + 127) // 128) * 128 * (((k // 32) + 3) // 4) * 4
+        )
+        if (
+            m * k <= packed_a_flat.numel()
+            and _scale_mma_off + _scale_mma_bytes <= scale_flat.numel()
+        ):
+            from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+
+            _use_phase_pdl = sm120_consumer_pdl_enabled(
+                a.device,
+                env_var="B12X_MOE_PHASE_PDL",
+                default=sm120_decode_pdl_default(a.device),
+            )
+            _quant_vals = packed_a_flat[: m * k].view(torch.float8_e4m3fn).view(m, k)
+            _quant_srows = scale_flat[:_scale_rows_bytes].view(m, k // 32)
+            _quant_smma = scale_flat[
+                _scale_mma_off : _scale_mma_off + _scale_mma_bytes
+            ]
+            quantize_mxfp8_rows_cute(
+                a,
+                _quant_vals,
+                _quant_srows,
+                _quant_smma,
+                expected_m=planned_num_tokens or m,
+                min_amax=0.0,
+                release_dependents=_use_phase_pdl,
+            )
+            a = _quant_vals
+            prequantized_input = True
+            bf16_fast_prequant = True
+    del bf16_fast_prequant
+
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -13005,7 +13093,15 @@ def _launch_dynamic_flat(
         planned_tile_m=planned_tile_m,
         planned_num_tokens=planned_num_tokens,
     )
-    if volatile_launch_state and not external_route_plan:
+    internal_fast_route = bool(
+        not external_route_plan
+        and prequantized_input
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+    )
+    if volatile_launch_state and not external_route_plan and not internal_fast_route:
         barrier_count.zero_()
         barrier_epoch.zero_()
         task_head.zero_()
@@ -13803,6 +13899,141 @@ def _raw_route_sum_fake(parts, ids, output, routes, experts, slices) -> None:
     return None
 
 
+_COMPACT_TOPK_SUM_CACHE: dict[tuple, object] = {}
+register_program_cache(_COMPACT_TOPK_SUM_CACHE)
+
+
+def _get_compact_topk_sum_launcher(
+    *,
+    k: int,
+    num_topk: int,
+    num_experts: int,
+    ids_dtype: torch.dtype,
+    use_pdl: bool,
+    device: torch.device,
+):
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(k), int(num_topk), int(num_experts), str(ids_dtype), bool(use_pdl), int(dev_idx))
+    reuse = not planning()
+    if reuse:
+        cached = _COMPACT_TOPK_SUM_CACHE.get(key)
+        if cached is not None:
+            return cached
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactTopkSumKernel,
+    )
+
+    kernel = W4A8CompactTopkSumKernel(
+        k=int(k),
+        num_topk=int(num_topk),
+        num_experts=int(num_experts),
+        use_pdl=bool(use_pdl),
+        satfinite=False,
+    )
+    ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
+    ids_align = 4 if ids_dtype == torch.int32 else 8
+
+    @cute.jit
+    def _launch(
+        route_ptr: cute.Pointer,
+        ids_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        num_pairs: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        route_t = cute.make_tensor(route_ptr, cute.make_layout((num_pairs * Int32(k),)))
+        ids_t = cute.make_tensor(ids_ptr, cute.make_layout((num_pairs,)))
+        out_t = cute.make_tensor(
+            out_ptr,
+            cute.make_ordered_layout(
+                (num_pairs // Int32(num_topk), Int32(k)), order=(1, 0)
+            ),
+        )
+        kernel(route_t, ids_t, out_t, num_pairs, stream)
+
+    compiled = b12x_compile(
+        _launch,
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(ids_cutlass, ids_align, cute.AddressSpace.gmem, assumed_align=ids_align),
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        cutlass.Int32(num_topk),
+        cuda.CUstream(0),
+        compile_spec=KernelCompileSpec.from_key(
+            "integration.tp_moe.compact_topk_sum",
+            1,
+            key,
+        ),
+    )
+    if reuse:
+        _COMPACT_TOPK_SUM_CACHE[key] = compiled
+    return compiled
+
+
+@torch.library.custom_op("b12x::moe_compact_route_sum", mutates_args=("output",))
+def _compact_topk_sum_op(
+    route_output: torch.Tensor,
+    output: torch.Tensor,
+    m: int,
+    num_topk: int,
+    k: int,
+    num_experts: int,
+    route_expert_ids: torch.Tensor,
+) -> None:
+    if route_output.numel() < m * num_topk * k:
+        raise RuntimeError(
+            "top-k reduction exceeds the planned route-output capacity: "
+            f"need {m * num_topk * k} elements, got {route_output.numel()}"
+        )
+    if m <= 0:
+        return
+    use_pdl = sm120_consumer_pdl_enabled(
+        route_output.device,
+        env_var="B12X_MOE_PHASE_PDL",
+        default=sm120_decode_pdl_default(route_output.device),
+    )
+    launcher = _get_compact_topk_sum_launcher(
+        k=k,
+        num_topk=num_topk,
+        num_experts=num_experts,
+        ids_dtype=route_expert_ids.dtype,
+        use_pdl=use_pdl,
+        device=route_output.device,
+    )
+    ids_cutlass = (
+        cutlass.Int32 if route_expert_ids.dtype == torch.int32 else cutlass.Int64
+    )
+    ids_align = 4 if route_expert_ids.dtype == torch.int32 else 8
+    launcher(
+        make_ptr(
+            cutlass.BFloat16,
+            route_output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            ids_cutlass,
+            route_expert_ids.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=ids_align,
+        ),
+        make_ptr(
+            cutlass.BFloat16,
+            output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        cutlass.Int32(m * num_topk),
+        cuda.CUstream(int(current_cuda_stream())),
+    )
+
+
+@_compact_topk_sum_op.register_fake
+def _compact_topk_sum_fake(
+    route_output, output, m, num_topk, k, num_experts, route_expert_ids
+) -> None:
+    pass
+
+
 def _launch_dynamic_topk_sum(
     *,
     route_output: torch.Tensor,
@@ -13812,8 +14043,25 @@ def _launch_dynamic_topk_sum(
     k: int,
     route_expert_ids: torch.Tensor,
     stream,
+    num_experts: int = 0,
 ) -> None:
     del stream
+    if (
+        num_experts > 0
+        and k % 256 == 0
+        and route_output.dtype == torch.bfloat16
+        and output.dtype == torch.bfloat16
+        and route_expert_ids.dtype in (torch.int32, torch.int64)
+        and route_output.is_contiguous()
+        and output.is_contiguous()
+        and route_expert_ids.is_contiguous()
+        and (route_output.data_ptr() % 16 == 0)
+        and (output.data_ptr() % 16 == 0)
+    ):
+        _compact_topk_sum_op(
+            route_output, output, m, num_topk, k, num_experts, route_expert_ids
+        )
+        return
     _dynamic_topk_sum_op(route_output, output, m, num_topk, k, route_expert_ids)
 
 
@@ -15324,6 +15572,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 k=k,
                 route_expert_ids=flat_ids,
                 stream=stream,
+                num_experts=weight_E,
             )
     else:
         _launch_micro(

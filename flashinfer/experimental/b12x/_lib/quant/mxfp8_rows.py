@@ -6,7 +6,18 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass.cutlass_dsl import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import (
+    BFloat16,
+    Float32,
+    Int32,
+    Int64,
+    T,
+    Uint8,
+    Uint32,
+    Uint64,
+    dsl_user_op,
+)
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
@@ -21,7 +32,12 @@ from b12x._lib.intrinsics.conversion import (
     ue8m0_to_output_scale,
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
-from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_u64
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
+    st_global_u64,
+)
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
@@ -34,6 +50,25 @@ from b12x._lib.utils.pointers import make_ptr
 _THREADS = 256
 _GRID_CTAS_PER_SM = 4
 _WARP_SUBGROUP_WIDTH = 4
+
+
+@dsl_user_op
+def _unpack_bf16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "shl.b32 $0, $2, 16; and.b32 $1, $2, 0xffff0000;",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
 
 
 class _MXFP8RowsQuantLaunch:
@@ -122,16 +157,35 @@ class _MXFP8RowsQuantLaunch:
             total_tasks = m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
-                group = (task % group_tiles) * Int32(8) + subgroup
+                group = (task - row * group_tiles) * Int32(8) + subgroup
                 if group < Int32(self._groups_k):
                     values = cute.make_rmem_tensor((8,), cutlass.Float32)
                     k0 = group * Int32(32) + lane8 * Int32(8)
-                    for elem in cutlass.range_constexpr(8):
-                        values[elem] = cutlass.Float32(0.0)
-                        if k0 + Int32(elem) < source_k:
-                            values[elem] = cutlass.Float32(
-                                source[row, k0 + Int32(elem)]
+                    if (
+                        cutlass.const_expr(self._source_type is BFloat16)
+                        and ((source_k & Int32(7)) == Int32(0))
+                        and (k0 + Int32(8) <= source_k)
+                        and (
+                            (get_ptr_as_int64(source, Int64(0)) & Int64(15))
+                            == Int64(0)
+                        )
+                    ):
+                        w0, w1, w2, w3 = ld_global_v4_u32(
+                            get_ptr_as_int64(
+                                source, Int64(row) * Int64(source_k) + Int64(k0)
                             )
+                        )
+                        values[0], values[1] = _unpack_bf16x2_to_f32x2(w0)
+                        values[2], values[3] = _unpack_bf16x2_to_f32x2(w1)
+                        values[4], values[5] = _unpack_bf16x2_to_f32x2(w2)
+                        values[6], values[7] = _unpack_bf16x2_to_f32x2(w3)
+                    else:
+                        for elem in cutlass.range_constexpr(8):
+                            values[elem] = cutlass.Float32(0.0)
+                            if k0 + Int32(elem) < source_k:
+                                values[elem] = cutlass.Float32(
+                                    source[row, k0 + Int32(elem)]
+                                )
                     max_abs = fabs_f32(values[0])
                     for elem in cutlass.range_constexpr(1, 8):
                         max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
@@ -152,17 +206,24 @@ class _MXFP8RowsQuantLaunch:
                         scale_byte = Uint32(127)
                     inv_scale = ue8m0_to_output_scale(scale_byte)
                     word0 = group * Int32(8) + lane8 * Int32(2)
-                    values_u32[row, word0] = cvt_f32x4_to_e4m3x4(
+                    lo = cvt_f32x4_to_e4m3x4(
                         values[0] * inv_scale,
                         values[1] * inv_scale,
                         values[2] * inv_scale,
                         values[3] * inv_scale,
                     )
-                    values_u32[row, word0 + Int32(1)] = cvt_f32x4_to_e4m3x4(
+                    hi = cvt_f32x4_to_e4m3x4(
                         values[4] * inv_scale,
                         values[5] * inv_scale,
                         values[6] * inv_scale,
                         values[7] * inv_scale,
+                    )
+                    st_global_u64(
+                        get_ptr_as_int64(
+                            values_u32,
+                            Int64(row) * Int64(self._k // 4) + Int64(word0),
+                        ),
+                        (Uint64(hi) << Uint64(32)) | Uint64(lo),
                     )
 
                     if lane8 == Int32(0):
@@ -181,7 +242,7 @@ class _MXFP8RowsQuantLaunch:
             total_tasks = m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
-                group = (task % group_tiles) * Int32(4) + subgroup
+                group = (task - row * group_tiles) * Int32(4) + subgroup
                 if group < Int32(self._groups_k):
                     values = cute.make_rmem_tensor((4,), cutlass.Float32)
                     k0 = group * Int32(32)
@@ -215,12 +276,33 @@ class _MXFP8RowsQuantLaunch:
                             values[3] = cutlass.Float32(source[row, base + Int32(9)])
                     else:
                         k0 += lane4 * Int32(4)
-                        for elem in cutlass.range_constexpr(4):
-                            values[elem] = cutlass.Float32(0.0)
-                            if k0 + Int32(elem) < source_k:
-                                values[elem] = cutlass.Float32(
-                                    source[row, k0 + Int32(elem)]
+                        if (
+                            cutlass.const_expr(self._source_type is BFloat16)
+                            and ((source_k & Int32(3)) == Int32(0))
+                            and (k0 + Int32(4) <= source_k)
+                            and (
+                                (get_ptr_as_int64(source, Int64(0)) & Int64(7))
+                                == Int64(0)
+                            )
+                        ):
+                            w0, w1 = ld_global_v2_u32(
+                                get_ptr_as_int64(
+                                    source, Int64(row) * Int64(source_k) + Int64(k0)
                                 )
+                            )
+                            v0, v1 = _unpack_bf16x2_to_f32x2(w0)
+                            v2, v3 = _unpack_bf16x2_to_f32x2(w1)
+                            values[0] = v0
+                            values[1] = v1
+                            values[2] = v2
+                            values[3] = v3
+                        else:
+                            for elem in cutlass.range_constexpr(4):
+                                values[elem] = cutlass.Float32(0.0)
+                                if k0 + Int32(elem) < source_k:
+                                    values[elem] = cutlass.Float32(
+                                        source[row, k0 + Int32(elem)]
+                                    )
 
                     max_abs = fabs_f32(values[0])
                     for elem in cutlass.range_constexpr(1, 4):
@@ -390,7 +472,7 @@ def _get_compiled_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.mxfp8_quant_cute",
-                4,
+                5,
                 cache_key,
             ),
         )
@@ -472,6 +554,7 @@ def quantize_mxfp8_rows_cute(
     expected_m: int | None = None,
     min_amax: float = 0.0,
     physical_k: int | None = None,
+    release_dependents: bool = False,
 ) -> None:
     """Quantize contiguous BF16 rows into dense-GEMM MXFP8 layouts.
 
@@ -504,6 +587,7 @@ def quantize_mxfp8_rows_cute(
         threads,
         value_order,
         min_amax,
+        release_dependents=release_dependents,
         device_ordinal=source.device.index,
     )(
         source,
@@ -691,12 +775,8 @@ class _SwiGLUMXFP8RowsQuantLaunch:
                         g_words = ld_global_v4_u32(row_bytes)
                         u_words = ld_global_v4_u32(row_bytes + Int64(self._width * 2))
                         for word in cutlass.range_constexpr(4):
-                            g_lo, g_hi = bfloat2_to_float2_scaled(
-                                g_words[word], Float32(1.0)
-                            )
-                            u_lo, u_hi = bfloat2_to_float2_scaled(
-                                u_words[word], Float32(1.0)
-                            )
+                            g_lo, g_hi = _unpack_bf16x2_to_f32x2(g_words[word])
+                            u_lo, u_hi = _unpack_bf16x2_to_f32x2(u_words[word])
                             values[word * 2] = self._swiglu_bf16(g_lo, u_lo)
                             values[word * 2 + 1] = self._swiglu_bf16(g_hi, u_hi)
                     else:
@@ -758,18 +838,41 @@ class _SwiGLUMXFP8RowsQuantLaunch:
             total_tasks = m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
-                group = (task % group_tiles) * Int32(4) + subgroup
+                group = (task - row * group_tiles) * Int32(4) + subgroup
                 if group < Int32(self._groups_k):
                     values = cute.make_rmem_tensor((4,), Float32)
                     k0 = group * Int32(32) + lane4 * Int32(4)
-                    for elem in cutlass.range_constexpr(4):
-                        col = k0 + Int32(elem)
-                        if col < Int32(self._width):
-                            g_v = Float32(gate_up[row, col])
-                            u_v = Float32(gate_up[row, col + Int32(self._width)])
-                            values[elem] = self._swiglu_bf16(g_v, u_v)
+                    if cutlass.const_expr((self._width & 3) == 0):
+                        if k0 + Int32(4) <= Int32(self._width):
+                            row_bytes = (
+                                src_addr
+                                + Int64(row) * Int64(self._width * 4)
+                                + Int64(k0) * Int64(2)
+                            )
+                            gw0, gw1 = ld_global_v2_u32(row_bytes)
+                            uw0, uw1 = ld_global_v2_u32(
+                                row_bytes + Int64(self._width * 2)
+                            )
+                            g0, g1 = _unpack_bf16x2_to_f32x2(gw0)
+                            g2, g3 = _unpack_bf16x2_to_f32x2(gw1)
+                            u0, u1 = _unpack_bf16x2_to_f32x2(uw0)
+                            u2, u3 = _unpack_bf16x2_to_f32x2(uw1)
+                            values[0] = self._swiglu_bf16(g0, u0)
+                            values[1] = self._swiglu_bf16(g1, u1)
+                            values[2] = self._swiglu_bf16(g2, u2)
+                            values[3] = self._swiglu_bf16(g3, u3)
                         else:
-                            values[elem] = Float32(0.0)
+                            for elem in cutlass.range_constexpr(4):
+                                values[elem] = Float32(0.0)
+                    else:
+                        for elem in cutlass.range_constexpr(4):
+                            col = k0 + Int32(elem)
+                            if col < Int32(self._width):
+                                g_v = Float32(gate_up[row, col])
+                                u_v = Float32(gate_up[row, col + Int32(self._width)])
+                                values[elem] = self._swiglu_bf16(g_v, u_v)
+                            else:
+                                values[elem] = Float32(0.0)
                     max_abs = fabs_f32(values[0])
                     for elem in cutlass.range_constexpr(1, 4):
                         max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
@@ -878,7 +981,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.swiglu_mxfp8_quant_cute",
-                2,
+                3,
                 cache_key,
             ),
         )

@@ -96,6 +96,7 @@ class MoEDynamicKernelGeglu(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        use_pdl: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -125,6 +126,7 @@ class MoEDynamicKernelGeglu(MoEDynamicKernelBackend):
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            use_pdl=use_pdl,
         )
 
 
