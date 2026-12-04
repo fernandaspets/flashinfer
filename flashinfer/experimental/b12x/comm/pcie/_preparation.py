@@ -304,10 +304,17 @@ def plan(
                     if query.setup.get("blocks_override", 0)
                     else 1,
                 )
-                alternatives["dcp_word"] = (
+                dcp_word_entry = (
                     replace(query, call=FrozenMapping(call)),
                     runtime,
                 )
+                if nbytes <= 2048:
+                    # On tiny C1 payloads (<= 2 KiB), 1-hop zero-membar.sys
+                    # WordExchange has the lower latency floor; start it as
+                    # initial champion while still racing all other candidates.
+                    alternatives = {"dcp_word": dcp_word_entry, **alternatives}
+                else:
+                    alternatives["dcp_word"] = dcp_word_entry
         return collective_plan(
             alternatives,
             default="dcp",

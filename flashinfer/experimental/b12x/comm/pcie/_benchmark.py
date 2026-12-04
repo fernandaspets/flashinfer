@@ -191,6 +191,32 @@ def _reduction_repetitions(shape):
     return max(1, (100 + rows - 1) // rows)
 
 
+def _dcp_repetitions(query):
+    """Repeat small/medium DCP all_gather_heads calls inside one graph replay.
+
+    Single-launch host-gated measurements suffer multi-us cross-rank release skew
+    that drowns out the latency gap between 1-hop WordExchange and 2-hop
+    AllGatherHeadsLaunch on C1 shapes and destabilizes prefill RingGather races.
+    """
+    if not query.surface.endswith(".all_gather_heads"):
+        return 1
+    call = query.call
+    shape = call.get("shape")
+    if not shape:
+        return 1
+    element_bytes = 1 if call.get("dtype") == "torch.float8_e4m3fn" else 2
+    nbytes = prod(shape) * element_bytes
+    if nbytes <= 16384:
+        return 16
+    if nbytes <= 131072:
+        return 8
+    if nbytes <= 1048576:
+        return 4
+    if nbytes <= 4194304:
+        return 2
+    return 1
+
+
 def _empty_island_operand(shape, dtype, device, alignment):
     if alignment == 256:
         return torch.empty(shape, dtype=dtype, device=device)
@@ -378,7 +404,9 @@ def benchmark_call(state, *, inplace=False):
         close=inputs.close,
         owners=(inputs, state.runtime),
         capture_context=None if dcp else state.runtime.capture,
-        benchmark_repetitions=1 if dcp else inputs.repetitions,
+        benchmark_repetitions=(
+            _dcp_repetitions(state.query) if dcp else inputs.repetitions
+        ),
     )
 
 
