@@ -9,7 +9,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -51,10 +51,18 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
 
 
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del config_payload
+    max_rows = query_payload.get("max_rows") if isinstance(query_payload, dict) else None
+    default_dsmem = isinstance(max_rows, int) and max_rows <= 16
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL"),
-        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BF16_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_dsmem_context_key(
+            ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=default_dsmem
+        ),
     )
 
 

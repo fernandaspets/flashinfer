@@ -17,14 +17,11 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_bf16,
-    ld_global_evict_v4_u32,
-    ld_global_evict_v8_u32,
     ld_global_f32,
     ld_global_nc_bf16,
-    ld_global_nc_evict_v4_u32,
-    ld_global_nc_evict_v8_u32,
     ld_global_nc_f32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
@@ -38,16 +35,74 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import warp, warpgroup
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
 _THREADS = 128
 SMALL_M_MAX = 8  # Rows sharing a weight load, not a live-row support limit.
 _DTYPES = {torch.bfloat16: BFloat16, torch.float32: Float32}
 _NAMES = {torch.bfloat16: "bf16", torch.float32: "fp32"}
+
+
+@dsl_user_op
+def _ld_global_nc_ef_hint_v4_u32(addr: Int64, policy: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+@dsl_user_op
+def _ld_global_ef_hint_v4_u32(addr: Int64, policy: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.L1::evict_first.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+@cute.jit
+def _load_w_evict_v4_u32(addr: Int64, policy: Int64, use_pdl: bool):
+    if cutlass.const_expr(use_pdl):
+        return _ld_global_ef_hint_v4_u32(addr, policy)
+    return _ld_global_nc_ef_hint_v4_u32(addr, policy)
+
+
+@cute.jit
+def _load_x_v4_u32(addr: Int64, use_pdl: bool):
+    if cutlass.const_expr(use_pdl):
+        return ld_global_v4_u32(addr)
+    return ld_global_nc_v4_u32(addr)
 
 
 def _fadd(a, b):
@@ -183,88 +238,103 @@ class SmallNGemvKernel:
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.bf16_operands and self.k % 8 == 0):
             if vector_loads != Int32(0):
-                w_col_addr = get_ptr_as_int64(weight, w_base)
-                if (w_col_addr & Int64(31)) == Int64(0):
-                    index = tid
-                    while index < Int32(self.k // 16):
-                        offset = Int64(index) * Int64(16)
-                        w_addr = get_ptr_as_int64(weight, w_base + offset)
-                        if cutlass.const_expr(self.use_pdl):
-                            w0, w1, w2, w3, w4, w5, w6, w7 = ld_global_evict_v8_u32(
-                                w_addr
+                w_row_base = get_ptr_as_int64(weight, w_base)
+                x_row_bases = [
+                    get_ptr_as_int64(source, (first_row + Int64(r)) * x_stride)
+                    for r in range(self.rows_per_tile)
+                ]
+                total_v4 = self.k // 8
+                k_steps = (total_v4 + self.block_threads - 1) // self.block_threads
+                exact_steps = total_v4 % self.block_threads == 0
+                w_evict_policy = create_l2_evict_first_policy().to(Int64)
+                full_tile = (first_row + Int64(self.rows_per_tile)) <= Int64(rows)
+                if cutlass.const_expr(k_steps <= 16):
+                    for step in cutlass.range_constexpr(k_steps):
+                        index = tid + Int32(step * self.block_threads)
+                        if cutlass.const_expr(exact_steps) or index < Int32(total_v4):
+                            off_bytes = Int64(index) * Int64(16)
+                            w0, w1, w2, w3 = _load_w_evict_v4_u32(
+                                w_row_base + off_bytes, w_evict_policy, self.use_pdl
                             )
-                        else:
-                            w0, w1, w2, w3, w4, w5, w6, w7 = ld_global_nc_evict_v8_u32(
-                                w_addr
-                            )
-                        for r in cutlass.range_constexpr(self.rows_per_tile):
-                            row = first_row + Int64(r)
-                            if row < Int64(rows):
-                                row_base = row * x_stride + offset
-                                acc[r] = _dot_bf16x8(
-                                    source,
-                                    row_base,
-                                    w0,
-                                    w1,
-                                    w2,
-                                    w3,
-                                    acc[r],
-                                    coherent_source=self.use_pdl,
-                                )
-                                acc[r] = _dot_bf16x8(
-                                    source,
-                                    row_base + Int64(8),
-                                    w4,
-                                    w5,
-                                    w6,
-                                    w7,
-                                    acc[r],
-                                    coherent_source=self.use_pdl,
-                                )
-                        index += Int32(self.block_threads)
-                    if cutlass.const_expr((self.k // 8) % 2 != 0):
-                        if tid == Int32(0):
-                            tail_offset = Int64((self.k // 16) * 16)
-                            tail_addr = get_ptr_as_int64(weight, w_base + tail_offset)
-                            if cutlass.const_expr(self.use_pdl):
-                                w0, w1, w2, w3 = ld_global_evict_v4_u32(tail_addr)
-                            else:
-                                w0, w1, w2, w3 = ld_global_nc_evict_v4_u32(tail_addr)
-                            for r in cutlass.range_constexpr(self.rows_per_tile):
-                                row = first_row + Int64(r)
-                                if row < Int64(rows):
-                                    acc[r] = _dot_bf16x8(
-                                        source,
-                                        row * x_stride + tail_offset,
-                                        w0,
-                                        w1,
-                                        w2,
-                                        w3,
-                                        acc[r],
-                                        coherent_source=self.use_pdl,
+                            wf0 = u32_as_f32(w0 << Uint32(16))
+                            wf1 = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                            wf2 = u32_as_f32(w1 << Uint32(16))
+                            wf3 = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                            wf4 = u32_as_f32(w2 << Uint32(16))
+                            wf5 = u32_as_f32(w2 & Uint32(0xFFFF0000))
+                            wf6 = u32_as_f32(w3 << Uint32(16))
+                            wf7 = u32_as_f32(w3 & Uint32(0xFFFF0000))
+                            if full_tile:
+                                for r in cutlass.range_constexpr(self.rows_per_tile):
+                                    x0, x1, x2, x3 = _load_x_v4_u32(
+                                        x_row_bases[r] + off_bytes, self.use_pdl
                                     )
+                                    res = acc[r]
+                                    res += wf0 * u32_as_f32(x0 << Uint32(16))
+                                    res += wf1 * u32_as_f32(x0 & Uint32(0xFFFF0000))
+                                    res += wf2 * u32_as_f32(x1 << Uint32(16))
+                                    res += wf3 * u32_as_f32(x1 & Uint32(0xFFFF0000))
+                                    res += wf4 * u32_as_f32(x2 << Uint32(16))
+                                    res += wf5 * u32_as_f32(x2 & Uint32(0xFFFF0000))
+                                    res += wf6 * u32_as_f32(x3 << Uint32(16))
+                                    res += wf7 * u32_as_f32(x3 & Uint32(0xFFFF0000))
+                                    acc[r] = res
+                            else:
+                                for r in cutlass.range_constexpr(self.rows_per_tile):
+                                    row = first_row + Int64(r)
+                                    if row < Int64(rows):
+                                        x0, x1, x2, x3 = _load_x_v4_u32(
+                                            x_row_bases[r] + off_bytes, self.use_pdl
+                                        )
+                                        res = acc[r]
+                                        res += wf0 * u32_as_f32(x0 << Uint32(16))
+                                        res += wf1 * u32_as_f32(
+                                            x0 & Uint32(0xFFFF0000)
+                                        )
+                                        res += wf2 * u32_as_f32(x1 << Uint32(16))
+                                        res += wf3 * u32_as_f32(
+                                            x1 & Uint32(0xFFFF0000)
+                                        )
+                                        res += wf4 * u32_as_f32(x2 << Uint32(16))
+                                        res += wf5 * u32_as_f32(
+                                            x2 & Uint32(0xFFFF0000)
+                                        )
+                                        res += wf6 * u32_as_f32(x3 << Uint32(16))
+                                        res += wf7 * u32_as_f32(
+                                            x3 & Uint32(0xFFFF0000)
+                                        )
+                                        acc[r] = res
                 else:
                     index = tid
-                    while index < Int32(self.k // 8):
-                        offset = Int64(index) * Int64(8)
-                        w_addr = get_ptr_as_int64(weight, w_base + offset)
-                        if cutlass.const_expr(self.use_pdl):
-                            w0, w1, w2, w3 = ld_global_evict_v4_u32(w_addr)
-                        else:
-                            w0, w1, w2, w3 = ld_global_nc_evict_v4_u32(w_addr)
+                    while index < Int32(total_v4):
+                        off_bytes = Int64(index) * Int64(16)
+                        w0, w1, w2, w3 = _load_w_evict_v4_u32(
+                            w_row_base + off_bytes, w_evict_policy, self.use_pdl
+                        )
+                        wf0 = u32_as_f32(w0 << Uint32(16))
+                        wf1 = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                        wf2 = u32_as_f32(w1 << Uint32(16))
+                        wf3 = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                        wf4 = u32_as_f32(w2 << Uint32(16))
+                        wf5 = u32_as_f32(w2 & Uint32(0xFFFF0000))
+                        wf6 = u32_as_f32(w3 << Uint32(16))
+                        wf7 = u32_as_f32(w3 & Uint32(0xFFFF0000))
                         for r in cutlass.range_constexpr(self.rows_per_tile):
                             row = first_row + Int64(r)
                             if row < Int64(rows):
-                                acc[r] = _dot_bf16x8(
-                                    source,
-                                    row * x_stride + offset,
-                                    w0,
-                                    w1,
-                                    w2,
-                                    w3,
-                                    acc[r],
-                                    coherent_source=self.use_pdl,
+                                x0, x1, x2, x3 = _load_x_v4_u32(
+                                    x_row_bases[r] + off_bytes, self.use_pdl
                                 )
+                                res = acc[r]
+                                res += wf0 * u32_as_f32(x0 << Uint32(16))
+                                res += wf1 * u32_as_f32(x0 & Uint32(0xFFFF0000))
+                                res += wf2 * u32_as_f32(x1 << Uint32(16))
+                                res += wf3 * u32_as_f32(x1 & Uint32(0xFFFF0000))
+                                res += wf4 * u32_as_f32(x2 << Uint32(16))
+                                res += wf5 * u32_as_f32(x2 & Uint32(0xFFFF0000))
+                                res += wf6 * u32_as_f32(x3 << Uint32(16))
+                                res += wf7 * u32_as_f32(x3 & Uint32(0xFFFF0000))
+                                acc[r] = res
                         index += Int32(self.block_threads)
             else:
                 self.scalar_dot(
@@ -302,12 +372,16 @@ class SmallNGemvKernel:
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
         for r in cutlass.range_constexpr(self.rows_per_tile):
-            total = warp_reduce(acc[r], _fadd)
-            if lane == 0:
-                reduction[r, warp] = total
+            row = first_row + Int64(r)
+            if row < Int64(rows):
+                total = warp_reduce(acc[r], _fadd)
+                if lane == 0:
+                    reduction[r, warp] = total
         cute.arch.barrier()
-        if warp == 0:
-            for r in cutlass.range_constexpr(self.rows_per_tile):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+        for r in cutlass.range_constexpr(self.rows_per_tile):
+            if warp == Int32(r % warps):
                 row = first_row + Int64(r)
                 if row < Int64(rows):
                     partial = Float32(0.0)
@@ -849,7 +923,7 @@ def _compile_projection_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 7, key
+                "gemm.bf16_projection.selected", 8, key
             ),
         )
 
@@ -900,7 +974,11 @@ def compile_projection(
     use_pdl: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BF16_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        )
         if use_pdl is None
         else bool(use_pdl)
     )
