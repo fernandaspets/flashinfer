@@ -16,12 +16,17 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as compile_cute
 from b12x._lib.compiler import run_compiled
-from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.packed import (
+    bfloat2_to_float2_scaled,
+    pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_ieee,
+)
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32, u32_as_f32
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import register_program_cache
 
@@ -61,6 +66,25 @@ def _block_sum(value: Float32, reduction: cute.Tensor) -> Float32:
 def _float_bits(value: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.bitcast(T.i32(), Float32(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def _unpack_bf16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "shl.b32 $0, $2, 16; and.b32 $1, $2, 0xffff0000;",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
     )
 
 
@@ -157,7 +181,7 @@ class _GroupedRmsNorm:
                             src_row_bytes + pack.to(Int64) * Int64(16)
                         )
                         for word in cutlass.range_constexpr(4):
-                            lo, hi = bfloat2_to_float2_scaled(words[word], Float32(1.0))
+                            lo, hi = _unpack_bf16x2_to_f32x2(words[word])
                             v_vals[item, word * 2] = lo
                             v_vals[item, word * 2 + 1] = hi
                             square_sum += lo * lo + hi * hi
@@ -198,9 +222,7 @@ class _GroupedRmsNorm:
                         else:
                             w_words = ld_global_v4_u32(wt_row_bytes + byte_off)
                             for word in cutlass.range_constexpr(4):
-                                w_lo, w_hi = bfloat2_to_float2_scaled(
-                                    w_words[word], Float32(1.0)
-                                )
+                                w_lo, w_hi = _unpack_bf16x2_to_f32x2(w_words[word])
                                 if cutlass.const_expr(self.zero_centered):
                                     w_lo += Float32(1.0)
                                     w_hi += Float32(1.0)
@@ -270,10 +292,13 @@ class _GroupedRmsNorm:
 class _EngramMix:
     """Per-stream normalized-dot gate over the existing multi-stream residual."""
 
-    def __init__(self, streams: int, hidden_size: int, has_mask: bool) -> None:
+    def __init__(
+        self, streams: int, hidden_size: int, has_mask: bool, use_pdl: bool = False
+    ) -> None:
         self.streams = int(streams)
         self.hidden_size = int(hidden_size)
         self.has_mask = bool(has_mask)
+        self.use_pdl = bool(use_pdl)
         self.items = (self.hidden_size + _THREADS - 1) // _THREADS
 
     @cute.jit
@@ -292,6 +317,7 @@ class _EngramMix:
             grid=(rows * Int32(self.streams), 1, 1),
             block=(_THREADS, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -306,6 +332,8 @@ class _EngramMix:
     ) -> None:
         row, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         token = Int64(row) // Int64(self.streams)
         stream_id = Int64(row) % Int64(self.streams)
         base = Int64(row) * Int64(self.hidden_size)
@@ -336,22 +364,31 @@ class _EngramMix:
             product += (h * w) * k
 
         allocator = cutlass.utils.SmemAllocator()
-        h_reduction = allocator.allocate_tensor(
-            Float32, cute.make_layout((1, _WARPS)), byte_alignment=16
+        reduction = allocator.allocate_tensor(
+            Float32, cute.make_layout((3, _WARPS)), byte_alignment=16
         )
-        k_reduction = allocator.allocate_tensor(
-            Float32, cute.make_layout((1, _WARPS)), byte_alignment=16
-        )
-        dot_reduction = allocator.allocate_tensor(
-            Float32, cute.make_layout((1, _WARPS)), byte_alignment=16
-        )
-        gate_storage = allocator.allocate_tensor(
-            Float32, cute.make_layout((1,)), byte_alignment=4
-        )
-        h_total = _block_sum(h_square, h_reduction)
-        k_total = _block_sum(k_square, k_reduction)
-        dot_total = _block_sum(product, dot_reduction)
-        if Int32(thread) == Int32(0):
+        h_w = warp_reduce(h_square, _add)
+        k_w = warp_reduce(k_square, _add)
+        d_w = warp_reduce(product, _add)
+        lane_idx = cute.arch.lane_idx()
+        warp_idx = cute.arch.warp_idx()
+        if lane_idx == 0:
+            reduction[0, warp_idx] = h_w
+            reduction[1, warp_idx] = k_w
+            reduction[2, warp_idx] = d_w
+        cute.arch.barrier()
+        hv = Float32(0.0)
+        kv = Float32(0.0)
+        dv = Float32(0.0)
+        if lane_idx < _WARPS:
+            hv = reduction[0, lane_idx]
+            kv = reduction[1, lane_idx]
+            dv = reduction[2, lane_idx]
+        h_total = warp_reduce(hv, _add)
+        k_total = warp_reduce(kv, _add)
+        dot_total = warp_reduce(dv, _add)
+        gate = Float32(0.0)
+        if lane_idx == 0:
             rstd = cute.math.rsqrt(
                 h_total / Float32(self.hidden_size) + eps, fastmath=True
             ) * cute.math.rsqrt(
@@ -370,15 +407,15 @@ class _EngramMix:
             if cutlass.const_expr(self.has_mask):
                 if not token_mask[token]:
                     gate = Float32(0.0)
-            gate_storage[0] = gate
-        cute.arch.sync_threads()
-        gate = Float32(gate_storage[0])
+        gate = cute.arch.shuffle_sync(gate, 0)
         for item in cutlass.range_constexpr(self.items):
             column = Int32(thread) + Int32(item * _THREADS)
             if column < Int32(self.hidden_size):
                 offset = column.to(Int64)
                 value = Float32(projected_kv[value_base + offset])
                 output[base + offset] = BFloat16(values[item] + gate * value)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class _ScaledSilu:
@@ -436,6 +473,10 @@ class _Pointwise:
         gate_stride: int = 0,
         swiglu_alpha: float = 1.0,
         swiglu_beta: float = 0.0,
+        *,
+        left_bf16: bool = False,
+        right_bf16: bool = False,
+        use_pdl: bool = False,
     ) -> None:
         self.operation = operation
         self.output_dtype = output_dtype
@@ -445,6 +486,14 @@ class _Pointwise:
         self.clamp_after_silu = bool(clamp_after_silu)
         self.heads, self.gate_stride = int(heads), int(gate_stride)
         self.swiglu_alpha, self.swiglu_beta = float(swiglu_alpha), float(swiglu_beta)
+        self.use_pdl = bool(use_pdl)
+        self.vec8 = bool(
+            left_bf16
+            and output_dtype is BFloat16
+            and operation != "swiglu"
+            and (operation != "add" or right_bf16)
+            and (operation != "head_gate" or self.width % 8 == 0)
+        )
 
     @cute.jit
     def __call__(
@@ -455,11 +504,42 @@ class _Pointwise:
         elements: Int64,
         stream: cuda.CUstream,
     ) -> None:
+        if cutlass.const_expr(self.vec8):
+            threads = 128
+            stride = Int64(threads * 8)
+            grid_x = (elements + stride - Int64(1)) // stride
+        else:
+            threads = _THREADS
+            grid_x = (elements + Int64(_THREADS - 1)) // Int64(_THREADS)
         self.kernel(left, right, output, elements).launch(
-            grid=((elements + Int64(_THREADS - 1)) // Int64(_THREADS), 1, 1),
-            block=(_THREADS, 1, 1),
+            grid=(grid_x, 1, 1),
+            block=(threads, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
+
+    @cute.jit
+    def _eval_relu2(self, value: Float32) -> Float32:
+        if value < Float32(0.0):
+            value = Float32(0.0)
+        return value * value
+
+    @cute.jit
+    def _eval_swiglu(self, gate: Float32, up: Float32) -> Float32:
+        if cutlass.const_expr(not self.clamp_after_silu):
+            if gate > Float32(self.limit):
+                gate = Float32(self.limit)
+        if up > Float32(self.limit):
+            up = Float32(self.limit)
+        if up < Float32(-self.limit):
+            up = Float32(-self.limit)
+        activated = gate * _sigmoid(Float32(self.swiglu_alpha) * gate)
+        if cutlass.const_expr(self.clamp_after_silu):
+            if activated > Float32(self.limit):
+                activated = Float32(self.limit)
+        if cutlass.const_expr(self.round_silu):
+            activated = Float32(BFloat16(activated))
+        return activated * (up + Float32(self.swiglu_beta))
 
     @cute.kernel
     def kernel(
@@ -471,44 +551,174 @@ class _Pointwise:
     ) -> None:
         block, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
-        offset = Int64(block) * Int64(_THREADS) + Int64(thread)
-        if offset < elements:
-            if cutlass.const_expr(self.operation == "swiglu"):
-                source = (offset // Int64(self.width)) * Int64(2 * self.width)
-                source += offset % Int64(self.width)
-                gate = Float32(left[source])
-                up = Float32(left[source + Int64(self.width)])
-                if cutlass.const_expr(not self.clamp_after_silu):
-                    if gate > Float32(self.limit):
-                        gate = Float32(self.limit)
-                if up > Float32(self.limit):
-                    up = Float32(self.limit)
-                if up < Float32(-self.limit):
-                    up = Float32(-self.limit)
-                activated = gate * _sigmoid(Float32(self.swiglu_alpha) * gate)
-                if cutlass.const_expr(self.clamp_after_silu):
-                    if activated > Float32(self.limit):
-                        activated = Float32(self.limit)
-                if cutlass.const_expr(self.round_silu):
-                    activated = Float32(BFloat16(activated))
-                value = activated * (up + Float32(self.swiglu_beta))
-            elif cutlass.const_expr(self.operation == "add"):
-                value = Float32(left[offset]) + Float32(right[offset])
-            elif cutlass.const_expr(self.operation == "relu2"):
-                activated = Float32(left[offset])
-                if activated < Float32(0):
-                    activated = Float32(0)
-                value = activated * activated
-            elif cutlass.const_expr(self.operation == "head_gate"):
-                row = offset // Int64(self.width * self.heads)
-                head = (offset // Int64(self.width)) % Int64(self.heads)
-                gate = BFloat16(
-                    _sigmoid(Float32(right[row * Int64(self.gate_stride) + head]))
-                )
-                value = Float32(left[offset]) * Float32(gate)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.vec8):
+            base = (Int64(block) * Int64(128) + Int64(thread)) * Int64(8)
+            left_addr = Int64(left.toint())
+            right_addr = Int64(right.toint())
+            out_addr = Int64(output.toint())
+            align_bits = left_addr | out_addr
+            if cutlass.const_expr(self.operation == "add"):
+                align_bits = align_bits | right_addr
+            if base + Int64(8) <= elements and (align_bits & Int64(15)) == Int64(0):
+                if cutlass.const_expr(self.operation == "add"):
+                    l0, l1, l2, l3 = ld_global_v4_u32(left_addr + base * Int64(2))
+                    r0, r1, r2, r3 = ld_global_v4_u32(right_addr + base * Int64(2))
+                    p0 = pack_f32x2_to_bfloat2_ieee(
+                        u32_as_f32(l0 << Uint32(16)) + u32_as_f32(r0 << Uint32(16)),
+                        u32_as_f32(l0 & Uint32(0xFFFF0000))
+                        + u32_as_f32(r0 & Uint32(0xFFFF0000)),
+                    )
+                    p1 = pack_f32x2_to_bfloat2_ieee(
+                        u32_as_f32(l1 << Uint32(16)) + u32_as_f32(r1 << Uint32(16)),
+                        u32_as_f32(l1 & Uint32(0xFFFF0000))
+                        + u32_as_f32(r1 & Uint32(0xFFFF0000)),
+                    )
+                    p2 = pack_f32x2_to_bfloat2_ieee(
+                        u32_as_f32(l2 << Uint32(16)) + u32_as_f32(r2 << Uint32(16)),
+                        u32_as_f32(l2 & Uint32(0xFFFF0000))
+                        + u32_as_f32(r2 & Uint32(0xFFFF0000)),
+                    )
+                    p3 = pack_f32x2_to_bfloat2_ieee(
+                        u32_as_f32(l3 << Uint32(16)) + u32_as_f32(r3 << Uint32(16)),
+                        u32_as_f32(l3 & Uint32(0xFFFF0000))
+                        + u32_as_f32(r3 & Uint32(0xFFFF0000)),
+                    )
+                    st_global_v4_u32(out_addr + base * Int64(2), p0, p1, p2, p3)
+                elif cutlass.const_expr(self.operation == "relu2"):
+                    l0, l1, l2, l3 = ld_global_v4_u32(left_addr + base * Int64(2))
+                    st_global_v4_u32(
+                        out_addr + base * Int64(2),
+                        pack_f32x2_to_bfloat2_ieee(
+                            self._eval_relu2(u32_as_f32(l0 << Uint32(16))),
+                            self._eval_relu2(u32_as_f32(l0 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            self._eval_relu2(u32_as_f32(l1 << Uint32(16))),
+                            self._eval_relu2(u32_as_f32(l1 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            self._eval_relu2(u32_as_f32(l2 << Uint32(16))),
+                            self._eval_relu2(u32_as_f32(l2 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            self._eval_relu2(u32_as_f32(l3 << Uint32(16))),
+                            self._eval_relu2(u32_as_f32(l3 & Uint32(0xFFFF0000))),
+                        ),
+                    )
+                elif cutlass.const_expr(self.operation == "head_gate"):
+                    # width % 8 == 0 guarantees all 8 elements share the same (row, head).
+                    row = base // Int64(self.width * self.heads)
+                    head = (base // Int64(self.width)) % Int64(self.heads)
+                    gate_f = Float32(
+                        BFloat16(
+                            _sigmoid(
+                                Float32(right[row * Int64(self.gate_stride) + head])
+                            )
+                        )
+                    )
+                    l0, l1, l2, l3 = ld_global_v4_u32(left_addr + base * Int64(2))
+                    st_global_v4_u32(
+                        out_addr + base * Int64(2),
+                        pack_f32x2_to_bfloat2_ieee(
+                            u32_as_f32(l0 << Uint32(16)) * gate_f,
+                            u32_as_f32(l0 & Uint32(0xFFFF0000)) * gate_f,
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            u32_as_f32(l1 << Uint32(16)) * gate_f,
+                            u32_as_f32(l1 & Uint32(0xFFFF0000)) * gate_f,
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            u32_as_f32(l2 << Uint32(16)) * gate_f,
+                            u32_as_f32(l2 & Uint32(0xFFFF0000)) * gate_f,
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            u32_as_f32(l3 << Uint32(16)) * gate_f,
+                            u32_as_f32(l3 & Uint32(0xFFFF0000)) * gate_f,
+                        ),
+                    )
+                else:
+                    l0, l1, l2, l3 = ld_global_v4_u32(left_addr + base * Int64(2))
+                    st_global_v4_u32(
+                        out_addr + base * Int64(2),
+                        pack_f32x2_to_bfloat2_ieee(
+                            _sigmoid(u32_as_f32(l0 << Uint32(16))),
+                            _sigmoid(u32_as_f32(l0 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            _sigmoid(u32_as_f32(l1 << Uint32(16))),
+                            _sigmoid(u32_as_f32(l1 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            _sigmoid(u32_as_f32(l2 << Uint32(16))),
+                            _sigmoid(u32_as_f32(l2 & Uint32(0xFFFF0000))),
+                        ),
+                        pack_f32x2_to_bfloat2_ieee(
+                            _sigmoid(u32_as_f32(l3 << Uint32(16))),
+                            _sigmoid(u32_as_f32(l3 & Uint32(0xFFFF0000))),
+                        ),
+                    )
             else:
-                value = _sigmoid(Float32(left[offset]))
-            output[offset] = value.to(self.output_dtype)
+                for lane_i in cutlass.range_constexpr(8):
+                    offset = base + Int64(lane_i)
+                    if offset < elements:
+                        if cutlass.const_expr(self.operation == "swiglu"):
+                            source = (offset // Int64(self.width)) * Int64(
+                                2 * self.width
+                            ) + (offset % Int64(self.width))
+                            value = self._eval_swiglu(
+                                Float32(left[source]),
+                                Float32(left[source + Int64(self.width)]),
+                            )
+                        elif cutlass.const_expr(self.operation == "add"):
+                            value = Float32(left[offset]) + Float32(right[offset])
+                        elif cutlass.const_expr(self.operation == "relu2"):
+                            activated = Float32(left[offset])
+                            if activated < Float32(0):
+                                activated = Float32(0)
+                            value = activated * activated
+                        elif cutlass.const_expr(self.operation == "head_gate"):
+                            row = offset // Int64(self.width * self.heads)
+                            head = (offset // Int64(self.width)) % Int64(self.heads)
+                            gate = BFloat16(
+                                _sigmoid(
+                                    Float32(right[row * Int64(self.gate_stride) + head])
+                                )
+                            )
+                            value = Float32(left[offset]) * Float32(gate)
+                        else:
+                            value = _sigmoid(Float32(left[offset]))
+                        output[offset] = value.to(self.output_dtype)
+        else:
+            offset = Int64(block) * Int64(_THREADS) + Int64(thread)
+            if offset < elements:
+                if cutlass.const_expr(self.operation == "swiglu"):
+                    source = (offset // Int64(self.width)) * Int64(2 * self.width)
+                    source += offset % Int64(self.width)
+                    value = self._eval_swiglu(
+                        Float32(left[source]),
+                        Float32(left[source + Int64(self.width)]),
+                    )
+                elif cutlass.const_expr(self.operation == "add"):
+                    value = Float32(left[offset]) + Float32(right[offset])
+                elif cutlass.const_expr(self.operation == "relu2"):
+                    activated = Float32(left[offset])
+                    if activated < Float32(0):
+                        activated = Float32(0)
+                    value = activated * activated
+                elif cutlass.const_expr(self.operation == "head_gate"):
+                    row = offset // Int64(self.width * self.heads)
+                    head = (offset // Int64(self.width)) % Int64(self.heads)
+                    gate = BFloat16(
+                        _sigmoid(Float32(right[row * Int64(self.gate_stride) + head]))
+                    )
+                    value = Float32(left[offset]) * Float32(gate)
+                else:
+                    value = _sigmoid(Float32(left[offset]))
+                output[offset] = value.to(self.output_dtype)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class _GateMean:
@@ -702,19 +912,11 @@ class _CombineNorm:
             layout=cute.make_layout((1, _WARPS)),
             byte_alignment=16,
         )
-        inverse = allocator.allocate_tensor(
-            element_type=Float32,
-            layout=cute.make_layout((1,)),
-            byte_alignment=4,
-        )
         total = _block_sum(square_sum, reduction)
-        if thread_i == Int32(0):
-            inverse[0] = cute.math.rsqrt(
-                total / Float32(self.hidden_size) + eps,
-                fastmath=True,
-            )
-        cute.arch.sync_threads()
-        inv_rms = Float32(inverse[0])
+        inv_rms = cute.math.rsqrt(
+            total / Float32(self.hidden_size) + eps,
+            fastmath=True,
+        )
         for item in cutlass.range_constexpr(self.items):
             column = thread_i + Int32(item * _THREADS)
             if column < Int32(self.hidden_size):
@@ -830,8 +1032,6 @@ class _PackedCombineNorm:
         rounded = cute.make_rmem_tensor((self.items, self._PACK_ELEMENTS), Float32)
         square_sum = Float32(0.0)
         for item in cutlass.range_constexpr(self.items):
-            for element in cutlass.range_constexpr(self._PACK_ELEMENTS):
-                rounded[item, element] = Float32(0.0)
             pack = thread_i + Int32(item * self._THREADS)
             if pack < Int32(self.packs):
                 byte_offset = pack.to(Int64) * Int64(16)
@@ -839,22 +1039,18 @@ class _PackedCombineNorm:
                 output_words = ld_global_v4_u32(output_base + byte_offset)
                 combined_words = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
-                    state_lo, state_hi = bfloat2_to_float2_scaled(
-                        state_words[word], Float32(1.0)
-                    )
-                    output_lo, output_hi = bfloat2_to_float2_scaled(
-                        output_words[word], Float32(1.0)
-                    )
+                    state_lo, state_hi = _unpack_bf16x2_to_f32x2(state_words[word])
+                    output_lo, output_hi = _unpack_bf16x2_to_f32x2(output_words[word])
                     combined_words[word] = pack_f32x2_to_bfloat2(
                         state_lo + scale * output_lo,
                         state_hi + scale * output_hi,
                     )
-                    value_lo, value_hi = bfloat2_to_float2_scaled(
-                        combined_words[word], Float32(1.0)
-                    )
+                    value_lo, value_hi = _unpack_bf16x2_to_f32x2(combined_words[word])
                     element = word * 2
                     rounded[item, element] = value_lo
                     rounded[item, element + 1] = value_hi
+                    square_sum += value_lo * value_lo
+                    square_sum += value_hi * value_hi
                 st_global_v4_u32(
                     combined_base + byte_offset,
                     combined_words[0],
@@ -862,9 +1058,6 @@ class _PackedCombineNorm:
                     combined_words[2],
                     combined_words[3],
                 )
-            for element in cutlass.range_constexpr(self._PACK_ELEMENTS):
-                value = rounded[item, element]
-                square_sum += value * value
 
         total = _block_sum(square_sum, reduction)
         inv_rms = cute.math.rsqrt(
@@ -887,9 +1080,7 @@ class _PackedCombineNorm:
                 else:
                     weight_words = ld_global_v4_u32(weight_base + byte_offset)
                     for word in cutlass.range_constexpr(4):
-                        lo, hi = bfloat2_to_float2_scaled(
-                            weight_words[word], Float32(1.0)
-                        )
+                        lo, hi = _unpack_bf16x2_to_f32x2(weight_words[word])
                         gains[word * 2], gains[word * 2 + 1] = lo, hi
                 normalized_words = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
@@ -965,7 +1156,7 @@ def _compile(
                 *args,
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.hyperconnection.cute",
-                    11,
+                    13,
                     key,
                 ),
             )
@@ -1153,15 +1344,21 @@ def engram_mix(
     streams: int,
     hidden_size: int,
 ) -> None:
+    use_pdl = sm120_consumer_pdl_enabled(
+        state.device,
+        env_var="B12X_HYPERCONNECTION_PDL",
+        default=sm120_decode_pdl_default(state.device),
+    )
     key = (
         "engram_mix",
         int(streams),
         int(hidden_size),
         token_mask is not None,
+        use_pdl,
     )
     _run(
         key,
-        _EngramMix(streams, hidden_size, token_mask is not None),
+        _EngramMix(streams, hidden_size, token_mask is not None, use_pdl=use_pdl),
         (
             state,
             projected_kv,
@@ -1195,7 +1392,15 @@ def pointwise(
     )
     _run(
         key,
-        _Pointwise(operation, _POINTER_DTYPES[output.dtype], width, limit, round_silu),
+        _Pointwise(
+            operation,
+            _POINTER_DTYPES[output.dtype],
+            width,
+            limit,
+            round_silu,
+            left_bf16=(left.dtype == torch.bfloat16),
+            right_bf16=(right.dtype == torch.bfloat16),
+        ),
         (left, right, output),
         runtime_int64s=(int(output.numel()),),
     )

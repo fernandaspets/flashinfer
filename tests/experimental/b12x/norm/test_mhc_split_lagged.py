@@ -62,7 +62,7 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
         pytest.skip("reduced matrix for FP32 norm weights")
 
     device = torch.device("cuda", torch.cuda.current_device())
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert supports_split_lagged(device, tokens, hidden, norm_dtype)
     assert not supports_split_lagged(device, 0, hidden, norm_dtype)
     assert not supports_split_lagged(

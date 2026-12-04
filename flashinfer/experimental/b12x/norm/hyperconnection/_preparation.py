@@ -151,9 +151,19 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
             ),
         )
     if role == "engram_mix":
+        from b12x._lib.utils.pdl import (
+            sm120_consumer_pdl_enabled,
+            sm120_decode_pdl_default,
+        )
+
+        use_pdl = sm120_consumer_pdl_enabled(
+            device,
+            env_var="B12X_HYPERCONNECTION_PDL",
+            default=sm120_decode_pdl_default(device),
+        )
         return native._compile(
-            ("engram_mix", streams, hidden, query.token_mask),
-            native._EngramMix(streams, hidden, query.token_mask),
+            ("engram_mix", streams, hidden, query.token_mask, use_pdl),
+            native._EngramMix(streams, hidden, query.token_mask, use_pdl=use_pdl),
             5,
             device,
             has_eps=True,
@@ -197,6 +207,8 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
                 query.gate_stride,
                 query.swiglu_alpha,
                 query.swiglu_beta,
+                left_bf16=(dtypes[0] == torch.bfloat16),
+                right_bf16=(dtypes[1] == torch.bfloat16),
             ),
             3,
             device,
