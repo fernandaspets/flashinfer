@@ -554,8 +554,10 @@ def test_quantized_nvfp4_activation_contract():
 def test_quantized_graph_and_dispatch(recipe):
     require_b12x()
     weight, _, _ = make_weight(recipe, 128, 256)
-    source = torch.randn(9, 256, device="cuda", dtype=torch.bfloat16)
-    output = torch.empty(9, 128, device="cuda", dtype=torch.bfloat16)
+    # SM120 MXFP8 auto keeps narrow-N (N<=1024) on a16 TC-GEMV through M=48.
+    rows = 49 if recipe == "mxfp8" else 9
+    source = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty(rows, 128, device="cuda", dtype=torch.bfloat16)
     options = (
         {"activation_global_scale": torch.tensor([128.0], device="cuda")}
         if recipe == "nvfp4"
@@ -1312,10 +1314,10 @@ def test_mxfp8_tc_gemv_extended_rows_and_tile_n32_accuracy(m):
 def test_mxfp8_tc_gemv_sm120_default_and_strided_tile_n32_accuracy():
     require_b12x()
     torch.manual_seed(4096)
-    # Contiguous M=32, N=2112, K=5120 uses default SM120 tile_n=32 TC-GEMV.
+    # Contiguous M=32, N=1024, K=5120 uses default SM120 tile_n=32 TC-GEMV.
     source = torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) * 0.125
-    weight, decoded, _ = make_weight("mxfp8", 2112, 5120)
-    out = torch.full((32, 2112), float("nan"), device="cuda", dtype=torch.bfloat16)
+    weight, decoded, _ = make_weight("mxfp8", 1024, 5120)
+    out = torch.full((32, 1024), float("nan"), device="cuda", dtype=torch.bfloat16)
     workspace = make_workspace(source, weight, activation_mode="auto", out=out).fill_(
         255
     )

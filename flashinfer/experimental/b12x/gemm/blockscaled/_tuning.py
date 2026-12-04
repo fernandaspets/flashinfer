@@ -327,8 +327,13 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     sm121 = device is not None and device.compute_capability == (12, 1)
     if sm121 and n >= 24576 and k % 256 == 0 and m <= 16:
         n_per_cta = 32
+    elif (n >= 24576 and m >= 9 and k % 256 == 0) or (
+        n >= 16384 and m >= 17 and k % 256 == 0
+    ):
+        n_per_cta = 128
     elif (
-        (m >= 9 and n >= 1024)
+        m > 32
+        or (m >= 9 and n >= 1024)
         or (24576 <= n < 131072 and k % 256 == 0)
         or (n >= 131072 and m >= 5 and k % 256 == 0)
     ):
@@ -351,7 +356,9 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
         sk = 2
     else:
         sk = splits[0]
-    if n_per_cta == 64:
+    if n_per_cta == 128:
+        warps = 8
+    elif n_per_cta == 64:
         warps = 4
     else:
         chunks_per_split = (k // 64) // sk
@@ -434,12 +441,20 @@ def _a16_default_config(query, device):
                 split_k=1,
             )
     tile_m = 16 if iq2 else max(16, min(64, 1 << (m.bit_length() - 1)))
-    if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
+    wide_nvfp4_m64 = (
+        query.recipe == "nvfp4" and 32 < m <= 64 and (n + 127) // 128 >= sms / 2
+    )
+    wide_nvfp4_gt64 = query.recipe == "nvfp4" and m > 64 and (n + 127) // 128 >= sms / 2
+    if wide_nvfp4_m64 or wide_nvfp4_gt64:
+        tile_m = 64
+    elif query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
         tile_m = 32
     rows = (m + tile_m - 1) // tile_m
     wide = rows * ((n + 127) // 128) >= sms / 2
     tile_n = (
-        128
+        64
+        if wide_nvfp4_m64
+        else 128
         if (
             query.recipe == "nvfp4"
             or (m > 16 and (iq2 or n % 128 or wide))
@@ -465,7 +480,11 @@ def _a16_default_config(query, device):
             ((grid * split + sms - 1) // sms) / split + reduction_penalty * (split - 1)
         ),
     )
-    if query.recipe == "nvfp4" and m <= 16 and split_k == 1:
+    if (
+        query.recipe == "nvfp4"
+        and (m <= 16 or wide_nvfp4_m64 or wide_nvfp4_gt64)
+        and split_k == 1
+    ):
         tile_k = 128
     return BlockscaledConfig(
         mode="a16",
@@ -589,6 +608,7 @@ def nvfp4_a16_tc_gemv_eligible(query, device):
         and device.compute_capability in ((12, 0), (12, 1))
         and query.recipe == "nvfp4"
         and query.num_tokens <= NVFP4_TC_GEMV_MAX_ROWS
+        and (query.num_tokens <= 32 or query.out_features >= 1024)
         and query.in_features % 8 == 0
         and query.padded_in_features % 64 == 0
         and query.out_features % 8 == 0
@@ -683,7 +703,11 @@ def _validate_config(query, config, device):
             active_k = mxfp8_tc_gemv_active_k(
                 query.in_features, query.padded_in_features
             )
-        valid_tile_n = (16, 32, 64) if query.recipe == "nvfp4" else (16, 32)
+        valid_tile_n = (
+            ((64, 128) if query.num_tokens > 32 else (16, 32, 64, 128))
+            if query.recipe == "nvfp4"
+            else (16, 32)
+        )
         if (
             config.tile_m not in (None, 16)
             or config.tile_n not in valid_tile_n
@@ -693,7 +717,9 @@ def _validate_config(query, config, device):
             or (active_k // 64) % config.split_k != 0
             or type(config.mma_warps) is not int
             or (
-                config.mma_warps != 4
+                config.mma_warps != 8
+                if config.tile_n == 128
+                else config.mma_warps != 4
                 if config.tile_n == 64
                 else config.mma_warps not in (2, 4, 8)
             )
@@ -881,15 +907,20 @@ def _tuning_parameters(query, device):
         )
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_ok = False
+        tc_splits_128 = ()
         tc_active_k = mxfp8_tc_gemv_active_k(
             query.in_features, query.padded_in_features
         )
     elif nvfp4_tc_gemv:
-        tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16)
-        tc_n32_ok = query.out_features >= 512
+        tc_n16_32_ok = query.num_tokens <= 32
+        tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16) if tc_n16_32_ok else ()
+        tc_n32_ok = tc_n16_32_ok and query.out_features >= 512
         tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
         tc_n64_ok = query.out_features >= 1024
         tc_splits_64 = nvfp4_a16_tc_gemv_splits(query, 64) if tc_n64_ok else ()
+        tc_n128_ok = query.out_features >= 4096 and query.padded_in_features % 256 == 0
+        tc_splits_128 = nvfp4_a16_tc_gemv_splits(query, 128) if tc_n128_ok else ()
         tc_active_k = query.padded_in_features
     else:
         tc_splits_16 = ()
@@ -897,6 +928,8 @@ def _tuning_parameters(query, device):
         tc_splits_32 = ()
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_ok = False
+        tc_splits_128 = ()
         tc_active_k = query.padded_in_features
 
     def eligible(parameters):
@@ -929,6 +962,10 @@ def _tuning_parameters(query, device):
                 if parameters["split_k"] not in tc_splits_64:
                     return False
                 return parameters["mma_warps"] == 4
+            elif parameters["tile_n"] == 128 and tc_n128_ok:
+                if parameters["split_k"] not in tc_splits_128:
+                    return False
+                return parameters["mma_warps"] == 8
             else:
                 return False
             chunks_per_split = (tc_active_k // 64) // parameters["split_k"]

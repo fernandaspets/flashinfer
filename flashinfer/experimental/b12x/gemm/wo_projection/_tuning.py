@@ -198,10 +198,24 @@ def _is_sm121(device) -> bool:
     )
 
 
+def _prefer_mxfp8_over_a16(query, device) -> bool:
+    """Return True when high-SM SM120 MXFP8 TMA DenseGemm beats A16 TC-GEMV.
+
+    On SM120 GPUs with >= 128 SMs (RTX 5090 / RTX PRO 6000), single-launch A16
+    TC-GEMV still wins for TP4 (groups=2, 18.9 MB/L) decode, whereas for DP4
+    (groups >= 8, 75.6 MB/L) MXFP8 TMA DenseGemm wins in both cold and hot L2
+    across M=1..32 (up to 1.76x at M=32) and for groups >= 4 at M >= 16.
+    """
+    if device is None or device.compute_capability != (12, 0) or device.sm_count < 128:
+        return False
+    return query.groups >= 8 or (query.groups >= 4 and query.max_tokens >= 16)
+
+
 def _default(query, device):
     if (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
+        and not _prefer_mxfp8_over_a16(query, device)
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     ):
@@ -274,11 +288,19 @@ def _parameters(query, device):
             and choice["wo_b_warps"] in (4, 8)
         )
 
+    mxfp8_preferred = _prefer_mxfp8_over_a16(query, device)
+
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
-        # without activation quantization, consistently beating MXFP8 DenseGemm
-        # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
-        return not a16_ok or query.dynamic_tokens or choice["backend"] == "a16_tc_gemv"
+        # without activation quantization, beating MXFP8 DenseGemm in cold DRAM
+        # for TP4 (groups=2) M <= 32 even when hot-L2 single-layer tuning prefers
+        # MXFP8. On high-SM SM120 DP4 (groups >= 8) and wide M >= 16 (groups >= 4),
+        # MXFP8 TMA DenseGemm wins in both cold and hot DRAM, so prefer MXFP8.
+        if not a16_ok or query.dynamic_tokens:
+            return True
+        if mxfp8_preferred:
+            return choice["backend"] == "mxfp8"
+        return choice["backend"] == "a16_tc_gemv"
 
     return ParameterSpace.create(
         TUNING.knobs,
