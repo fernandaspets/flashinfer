@@ -36,6 +36,22 @@ from b12x._lib.scratch import (
 from b12x._lib.utils.device import current_cuda_stream
 
 # Kept in lock-step with the source kernels we fuse.
+from b12x.attention._shared.fused_indexer_scratch import (
+    FUSED_MAX_ROWS,
+    _C4_B12X_FUSED_MAX_ROWS,
+    _COOP_STATE_WORDS,
+    _FUSED_COARSE0,
+    _FUSED_COARSE1,
+    _FUSED_COARSE2,
+    _FUSED_FINE0,
+    _FUSED_FINE1,
+    _FUSED_RADIX,
+    _FUSED_STATE_ARRIVAL,
+    _FUSED_WIDE_RADIX,
+    _GLM32_FUSED_MAX_ROWS,
+    fused_indexer_scratch_capacity,
+    fused_indexer_scratch_max_rows,
+)
 from b12x.attention.dsa_indexer._tuning import (
     FUSED_MERGE_AUTO,
     FUSED_MERGE_CHOICES,
@@ -146,13 +162,6 @@ KV_LAYOUT_PAGED = 1
 # L2-flushed DSV4F measurements select fused through B16 for C4 on both
 # RTX-class SM120 and GB10/SM121.
 # Prefill remains packed-contiguous and never reaches this decode-only resolver.
-FUSED_MAX_ROWS = 6
-_C4_B12X_FUSED_MAX_ROWS = 16
-# GLM re-measured after the two-level tiled fold landed: fused keeps rows 1-16
-# (wins/ties at 8K, dominant at 32K-131K, e.g. r1@131K 41us vs 90us tiled) but
-# loses rows 32-64 everywhere (r64@131K 1541us vs 1043us tiled, r64@8K 100 vs
-# 78) -- the 2-CTAs-per-group merge and one-resident-CTA occupancy starve it.
-_GLM32_FUSED_MAX_ROWS = 16
 FUSED_MIN_WIDTH = 20480  # (capacity-sizing only; no longer a routing gate)
 
 
@@ -354,20 +363,13 @@ _K_STAGES = 3
 # A 12-bit round publishes both a 256-bin coarse histogram (top 8 bits of
 # the digit) and a 4096-bin fine histogram, so the pivot scan reads the
 # coarse buffer and then only the 16 fine bins under the coarse pivot.
-_FUSED_WIDE_RADIX = 4096
-_FUSED_COARSE0 = 0
-_FUSED_FINE0 = _FUSED_COARSE0 + _RADIX
-_FUSED_COARSE1 = _FUSED_FINE0 + _FUSED_WIDE_RADIX
-_FUSED_FINE1 = _FUSED_COARSE1 + _RADIX
-_FUSED_COARSE2 = _FUSED_FINE1 + _FUSED_WIDE_RADIX
-_FUSED_STATE_ARRIVAL = _FUSED_COARSE2 + _RADIX
+assert _RADIX == _FUSED_RADIX
 _FUSED_STATE_TOTAL = _FUSED_STATE_ARRIVAL + 1
 # Output (winner) and tie counters are adjacent and 8-byte aligned so one
 # 64-bit fetch-add reserves both slot ranges.
 _FUSED_STATE_OUTPUT = _FUSED_STATE_ARRIVAL + 2
 _FUSED_STATE_TIES = _FUSED_STATE_ARRIVAL + 3
 _FUSED_STATE_CLEANUP = _FUSED_STATE_ARRIVAL + 4
-_COOP_STATE_WORDS = _FUSED_STATE_ARRIVAL + 8
 assert (_FUSED_STATE_OUTPUT % 2 == 0) and (_COOP_STATE_WORDS % 4 == 0)
 assert _FUSED_WIDE_RADIX == 4 * _RADIX_THREADS
 
@@ -983,25 +985,6 @@ def resolve_fused_indexer_path(
     if int(topk) == 2048 and num_heads is not None and int(num_heads) == 32:
         return int(num_rows) <= _GLM32_FUSED_MAX_ROWS
     return int(num_rows) <= FUSED_MAX_ROWS
-
-
-def fused_indexer_scratch_max_rows(
-    *,
-    topk: int,
-    num_heads: int,
-    compute_capability: tuple[int, int] | None = None,
-) -> int:
-    """Return the fixed row capacity needed by fused decode scratch."""
-
-    if (
-        int(topk) == 512
-        and int(num_heads) in {32, 64}
-        and compute_capability in {(12, 0), (12, 1)}
-    ):
-        return _C4_B12X_FUSED_MAX_ROWS
-    if int(topk) == 2048 and int(num_heads) == 32:
-        return _GLM32_FUSED_MAX_ROWS
-    return FUSED_MAX_ROWS
 
 
 def _resolve_default_ctas_per_group(
@@ -5718,28 +5701,6 @@ def _alloc_merge_scratch(rows: int, topk: int, ctas_per_group: int, dev):
         pack_i = torch.empty((cap,), dtype=torch.int32, device=dev)
         state = torch.zeros((rows * _COOP_STATE_WORDS,), dtype=torch.int32, device=dev)
     return pack_v, pack_i, state
-
-
-def fused_indexer_scratch_capacity(
-    max_rows: int, topk: int, num_sms: int
-) -> tuple[int, int]:
-    """Frugal FIXED capacity for the fused cross-CTA merge scratch -- for a workspace to
-    allocate ONCE and reuse, never grow.
-
-    The merge packs each cooperating CTA's local top-k (already trimmed to `topk`) into a
-    per-group slab slot. With ctas_per_group = num_sms // rows, the total packed
-    candidates = rows * ctas_per_group * topk <= num_sms * topk for ANY rows in
-    [1, num_sms]. So the pack slab is bounded by num_sms * topk -- INDEPENDENT of batch
-    size AND sequence length (the candidate count is capped by per-CTA top-k trimming,
-    not seq_len). This is the whole point: unlike a per-seq gather buffer, the fused merge
-    scratch never scales with context/max_model_len, so the frugal constant cap is exact.
-
-    Returns (pack_elems, state_words): pack_values and pack_indices each need pack_elems
-    (f32 / i32); merge_state needs state_words int32.
-    """
-    pack_elems = max(1, int(num_sms)) * int(topk)
-    state_words = max(1, int(max_rows)) * _COOP_STATE_WORDS
-    return pack_elems, state_words
 
 
 def _can_vectorize_q_load(q_bytes: torch.Tensor) -> bool:

@@ -277,3 +277,23 @@ class SourceDependencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_compressed_sparse_mla_and_pcie_exclude_dsa_indexer_from_closures():
+    from pathlib import Path
+    import b12x
+    from b12x._lib.source_dependencies import SourceDependencies
+    from b12x.attention.compressed_sparse_mla import _preparation as csm_prep
+
+    root = Path(b12x.__file__).resolve().parent
+    deps = SourceDependencies(root)
+
+    csm_closure = dict(
+        deps.closure(
+            "b12x.attention.compressed_sparse_mla._preparation",
+            Path(csm_prep.__file__).resolve(),
+        )
+    )
+    assert not any("dsa_indexer" in mod for mod in csm_closure)
+    assert not (root / "comm" / "pcie" / "overlap_probe.py").exists()
+    assert (root / "tools" / "pcie_overlap_probe.py").is_file()

@@ -8,7 +8,7 @@ a separate NCCL communicator for each contiguous DCP rank group.
 Example::
 
     torchrun --standalone --nproc-per-node=8 \
-      -m b12x.comm.pcie.overlap_probe \
+      -m b12x.tools.pcie_overlap_probe \
       --tp-size 8 --dcp-size 4 --context-tokens 8192,65536,131072
 
 The result is a calibration, not an end-to-end model benchmark. It measures:
