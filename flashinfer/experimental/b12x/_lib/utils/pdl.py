@@ -42,6 +42,17 @@ def parse_pdl_env(value: str | None) -> bool | None:
     )
 
 
+def sm120_decode_pdl_default(
+    device: int | torch.device | str | None = None,
+) -> bool:
+    """Return True on SM120 (RTX 5090 / RTX PRO 6000) where decode PDL defaults on."""
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return False
+    if isinstance(device, str) and not device.startswith("cuda"):
+        return False
+    return get_sm_version(device) == 120
+
+
 def sm120_consumer_pdl_enabled(
     device: int | torch.device | str | None = None,
     *,
@@ -76,4 +87,4 @@ def sm120_consumer_pdl_enabled(
     return bool(default)
 
 
-__all__ = ["parse_pdl_env", "sm120_consumer_pdl_enabled"]
+__all__ = ["parse_pdl_env", "sm120_consumer_pdl_enabled", "sm120_decode_pdl_default"]
