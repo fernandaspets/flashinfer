@@ -12,6 +12,7 @@ from ._cache import digest
 from ._efficiency import AutotuneEffort
 from ._ledger import RaceLedger
 from ._measurement import capture_benchmark_call, no_compilation
+from ._restore import best_restored
 from .tuning import CollectiveBucket
 from .types import (
     CollectiveTuningRequirement,
@@ -22,6 +23,11 @@ from .types import (
 
 if TYPE_CHECKING:
     from .session import _Obligation
+
+
+COLLECTIVE_MEASUREMENT = (
+    "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
+)
 
 
 @dataclass(frozen=True)
@@ -359,10 +365,19 @@ def select(job, obligation, selections):
             }
         elif grid.role == "reused":
             grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
+    obligation.dependency_selections = job._dependency_selections(
+        obligation.request, selections
+    )
+    obligation.restore_members = {
+        "measurement": COLLECTIVE_MEASUREMENT,
+        "ranks": list(requirement.ranks),
+        "devices": [peer["device"] for peer in peers],
+    }
+    obligation.restore_identity = job._restore_identity(
+        obligation, "collective", obligation.restore_members
+    )
     cache_identity = {
-        "measurement": (
-            "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
-        ),
+        "measurement": COLLECTIVE_MEASUREMENT,
         "repetitions": {"reduction_token_target": 100, "default": 1},
         "rounds": job.session.rounds,
         "samples": job.session.samples,
@@ -635,15 +650,41 @@ def _reuse_calibration(job, obligation, choice):
             trial.close()
 
 
+def _restored(job, obligation):
+    """Restored collective latencies that every member holds.
+
+    Each member reads its own progress database; only candidates restored on
+    every member are skipped, at the slowest member's latency, so all members
+    run the same pairs.
+    """
+    local = {}
+    if obligation.key is not None:
+        local = job._restored_measurements(
+            obligation,
+            job.session._race_progress_cache(),
+            range(len(obligation.candidates)),
+        )
+    peers = yield from exchange(
+        obligation.request.collective,
+        "restored",
+        measurements=tuple(sorted(local.items())),
+    )
+    tables = [dict(peer["measurements"]) for peer in peers]
+    common = set(tables[0]).intersection(*tables[1:])
+    return {index: max(table[index] for table in tables) for index in sorted(common)}
+
+
 def race(job, obligation, *, bucket=None):
     requirement = obligation.request.collective
     contract = obligation.request.plan.contract
     champion = None
+    champion_index = None
     live = []
     measurements = {}
 
     job._candidate_sharded = False
     job._candidate_count = len(obligation.candidates)
+    restored = yield from _restored(job, obligation)
     ledger = RaceLedger(
         job=job,
         obligation=obligation,
@@ -651,7 +692,7 @@ def race(job, obligation, *, bucket=None):
         shard_index=0,
         shard_count=1,
         local_indices=range(len(obligation.candidates)),
-        restored={},
+        restored=restored,
     )
 
     def sample_exchange(indices, turn, repetition, groups):
@@ -703,14 +744,26 @@ def race(job, obligation, *, bucket=None):
 
     completed = False
     try:
+        pending = [
+            (index, candidate)
+            for index, candidate in enumerate(obligation.candidates)
+            if index not in restored
+        ]
         if (
-            job.session.compile_workers > 0
+            pending
+            and job.session.compile_workers > 0
             and not job.session.cache_only
             and not job.session._stop.is_set()
         ):
+            compile_targets = list(pending)
+            if restored:
+                restored_best = best_restored(restored)
+                compile_targets.insert(
+                    0, (restored_best, obligation.candidates[restored_best])
+                )
             compile_started = time.perf_counter()
             try:
-                for index, (_, config) in enumerate(obligation.candidates):
+                for index, (_, config) in compile_targets:
                     if job.session._stop.is_set():
                         break
                     ledger.note_precompiled(
@@ -723,7 +776,26 @@ def race(job, obligation, *, bucket=None):
                     yield from job._compile(obligation, config, required=False)
             finally:
                 ledger.add_phase("compile", time.perf_counter() - compile_started)
-        for index, (assignment, config) in enumerate(obligation.candidates):
+        if restored:
+            # Restored losers are never prepared; the restored champion is
+            # re-measured in every pair against the remaining candidates.
+            measurements.update(restored)
+            champion_index = best_restored(restored)
+            job._restored += len(restored)
+            job._candidates_prepared += len(restored)
+            if pending:
+                assignment, config = obligation.candidates[champion_index]
+                champion = yield from _prepare_trial(
+                    job,
+                    obligation,
+                    champion_index,
+                    assignment,
+                    config,
+                    live,
+                    ledger=ledger,
+                )
+                champion.latency_us = restored[champion_index]
+        for index, (assignment, config) in pending:
             compile_before = ledger.phase_seconds.get("compile", 0.0)
             trial_started = time.perf_counter()
             trial = yield from _prepare_trial(
@@ -775,6 +847,7 @@ def race(job, obligation, *, bucket=None):
                     item.close()
                     live.remove(item)
             champion = trials[best]
+            champion_index = champion.index
             champion.latency_us = measurement.latencies_us[best]
             with job._timing.span("trial_reclamation"):
                 job._program_cache.clear()
@@ -790,18 +863,17 @@ def race(job, obligation, *, bucket=None):
                 latencies_us=measurement.latencies_us,
                 winner=champion.index,
             )
-        if champion is None:
+        if champion_index is None:
             raise ValueError("collective race has no eligible candidates")
-        peers = yield from exchange(
-            requirement, "selected", assignment=champion.assignment
-        )
+        assignment, config = obligation.candidates[champion_index]
+        peers = yield from exchange(requirement, "selected", assignment=assignment)
         _same(peers, "assignment")
         obligation.coverage["measured_count"] = len(measurements)
         if bucket is not None:
             ranked = sorted(
                 measurements,
                 key=lambda index: (
-                    index != champion.index,
+                    index != champion_index,
                     measurements[index],
                     digest(obligation.candidates[index][0]),
                 ),
@@ -815,12 +887,10 @@ def race(job, obligation, *, bucket=None):
             ledger.commit(
                 job.session._race_progress_cache,
                 measurements=measurements,
-                champion_index=champion.index,
+                champion_index=champion_index,
                 rejected_count=0,
             )
-        result = job._selection(
-            obligation, champion.config, "tuned", champion.assignment
-        )
+        result = job._selection(obligation, config, "tuned", assignment)
         completed = True
         return result
     finally:

@@ -644,14 +644,44 @@ def test_grid_parent_program_change_invalidates_only_dependent_intervals(
                 )
             )
         with session(tmp_path, prime=False, compile_workers=0) as engine:
-            return engine.prepare(items, coordinator=coordinate)
+            result = engine.prepare(items, coordinator=coordinate)
+            records = engine._race_progress_cache().ledger_records()
+        return result, records
 
-    assert prepare().benchmarked_candidates == 16
-    assert prepare().cache_hits == 6
+    def candidates(records, row):
+        """``(width, blocks) -> candidate`` of the latest record of one row."""
+        record = next(
+            item["record"]
+            for item in reversed(records)
+            if item["record"]["query"]["rows"] == row
+        )
+        return {
+            (c["config"]["width"], c["config"]["blocks"]): c
+            for c in record["candidates"]
+        }
+
+    first, first_records = prepare()
+    assert first.benchmarked_candidates == 16
+    assert prepare()[0].cache_hits == 6
     changed = True
-    result = prepare()
-    assert result.benchmarked_candidates == 10
+    result, records = prepare()
+    # Only the changed (16, 4, 1) program is measured; the dependent races'
+    # unchanged candidates restore their measurements.
+    assert result.benchmarked_candidates == 1
+    assert result.restored_candidates == 9
     assert result.cache_hits == 3
+    changed_candidate = candidates(records, 16)[(4, 1)]
+    assert changed_candidate["restored"] is False
+    assert changed_candidate["programs"] == [["cute", "grid-16-4-1-1"]]
+    assert changed_candidate["latency_us"] == pytest.approx(
+        candidates(first_records, 16)[(4, 1)]["latency_us"]
+    )
+    assert all(
+        c["restored"]
+        for row in (16, 19)
+        for pair, c in candidates(records, row).items()
+        if c["latency_us"] is not None and (row, pair) != (16, (4, 1))
+    )
     assert {
         name
         for name, selected in result.selections.items()

@@ -36,7 +36,11 @@ from b12x._lib.compile_plan import (
     retain_compiled_programs,
 )
 from b12x._lib.compile_pool import CompilePool, describe_compilation, compile_in_process
-from b12x._lib.compiler import discard_prefetched_cute_objects, prefetch_cute_objects
+from b12x._lib.compiler import (
+    _cache_object_path,
+    discard_prefetched_cute_objects,
+    prefetch_cute_objects,
+)
 from b12x._lib.program_cache import (
     PreparationProgramCache,
     discard_added_programs,
@@ -51,8 +55,17 @@ from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
 from ._discovery import discovery_key, discovery_record, restore_discovery
 from ._measurement import DEFAULT_SAMPLES, COLLECTIVE_MAX_ROUNDS
-from ._ledger import RaceLedger
+from ._ledger import RaceLedger, measurement_protocol
 from ._race_cache import RaceCache, RaceCheckpoint
+from ._artifact import file_digest
+from ._restore import (
+    best_restored,
+    config_identity,
+    match_latency,
+    program_digests,
+    program_list,
+    restore_identity,
+)
 from ._timing import PreparationTiming
 from .device import DetectedDevice, detect_device
 from .types import (
@@ -118,6 +131,15 @@ class _Obligation:
     discovery: _Discovery | None = None
     compiles_submitted: bool = False
     payloads: dict = field(default_factory=dict)
+    # Per-candidate restore (``_restore``): the selected dependency payloads,
+    # a collective race's members, the timing-context digest, and the
+    # checkpoint synthesized from restore rows, memoized per checkpoint key so
+    # compile submission and the race see the same one.
+    dependency_selections: list | None = None
+    restore_members: dict | None = None
+    restore_identity: str | None = None
+    restore_checkpoint: tuple | None = None
+    restore_disabled: bool = False
 
     @cached_property
     def memory_requests(self):
@@ -1793,10 +1815,9 @@ class PreparationJob:
                         )
                     )
 
-    def _choice_key(self, obligation, selections):
-        if obligation.candidate_program_identity is None:
-            return None
-        request, configuration = obligation.request, obligation.configuration
+    @staticmethod
+    def _dependency_selections(request, selections):
+        """Selected dependency payloads in declaration order; None until all exist."""
         dependencies = []
         for name in request.dependencies:
             if name not in selections:
@@ -1810,6 +1831,32 @@ class PreparationJob:
                     "semantic_version": contract.semantic_version,
                 }
             )
+        return dependencies
+
+    def _restore_identity(self, obligation, kind, members=None):
+        configuration = obligation.configuration
+        plan = obligation.request.plan
+        contract = plan.contract
+        return restore_identity(
+            kind=kind,
+            component_id=plan.component_id,
+            query=configuration.encoded_query.to_dict(),
+            invocation=plan.invocation.to_dict(),
+            pin=None
+            if configuration.pinned is None
+            else contract.config_payload(configuration.pinned).to_dict(),
+            dependencies=obligation.dependency_selections,
+            protocol=measurement_protocol(self.session),
+            members=members,
+        )
+
+    def _choice_key(self, obligation, selections):
+        if obligation.candidate_program_identity is None:
+            return None
+        request, configuration = obligation.request, obligation.configuration
+        dependencies = self._dependency_selections(request, selections)
+        if dependencies is None:
+            return None
         contract = request.plan.contract
         identity = {
             "component": contract.component_id,
@@ -1856,6 +1903,10 @@ class PreparationJob:
         obligation.key = self._choice_key(obligation, selections)
         if obligation.key is None:
             return
+        obligation.dependency_selections = self._dependency_selections(
+            obligation.request, selections
+        )
+        obligation.restore_identity = self._restore_identity(obligation, "local")
         with self._timing.span("cache_lookup"):
             cache = self.session._selection_cache()
             record = cache.get(obligation.key)
@@ -2398,12 +2449,101 @@ class PreparationJob:
             }
         )
 
+    def _restored_measurements(self, obligation, cache, indices):
+        """Restore-row latencies of the given candidates whose identity is unchanged."""
+        if obligation.restore_identity is None or obligation.restore_disabled:
+            return {}
+        with self._timing.span("restore_lookup"):
+            table = cache.restore_candidates(obligation.restore_identity)
+            if not table:
+                return {}
+            digest_of = self._artifact_digests(cache)
+            digests = {}
+
+            def program_digest(programs):
+                if programs not in digests:
+                    digests[programs] = program_digests(programs, digest_of)
+                return digests[programs]
+
+            measurements = {}
+            for index in indices:
+                payload = self._payload(obligation, obligation.candidates[index][1])
+                rows = table.get(config_identity(payload.to_dict()))
+                if rows is None:
+                    continue
+                programs = program_list(
+                    [
+                        (program.dialect, program.key)
+                        for program in obligation.programs.get(payload, ())
+                    ]
+                )
+                if programs is None:
+                    continue
+                latency = match_latency(rows, programs, program_digest)
+                if latency is not None:
+                    measurements[index] = float(latency)
+        return measurements
+
+    @staticmethod
+    def _artifact_digests(cache):
+        """A memoized CuTe artifact digest lookup that records new digests."""
+        memo = {}
+
+        def digest_of(key):
+            if key not in memo:
+                value = cache.artifact_digests((key,)).get(key)
+                if value is None:
+                    value = file_digest(_cache_object_path(key))
+                    if value is not None:
+                        cache.save_artifact_digests({key: value})
+                memo[key] = value
+            return memo[key]
+
+        return digest_of
+
+    @staticmethod
+    def _record_artifact_digests(cache, programs):
+        """Record digests of published CuTe objects not yet in the database."""
+        keys = {program.key for program in programs if program.dialect == "cute"}
+        if not keys:
+            return
+        known = cache.artifact_digests(keys)
+        found = {}
+        for key in keys.difference(known):
+            value = file_digest(_cache_object_path(key))
+            if value is not None:
+                found[key] = value
+        cache.save_artifact_digests(found)
+
+    def _load_checkpoint(self, obligation, cache, checkpoint_key, local_indices):
+        """This shard's same-key checkpoint, else one synthesized from restore rows.
+
+        Returns the checkpoint and whether it was synthesized.
+        """
+        checkpoint = cache.load(checkpoint_key)
+        if checkpoint is not None:
+            return checkpoint, False
+        memo = obligation.restore_checkpoint
+        if memo is None or memo[0] != checkpoint_key:
+            measurements = self._restored_measurements(obligation, cache, local_indices)
+            memo = (
+                checkpoint_key,
+                RaceCheckpoint(measurements, best_restored(measurements))
+                if measurements
+                else None,
+            )
+            obligation.restore_checkpoint = memo
+        return memo[1], memo[1] is not None
+
     def _submit_candidate_compiles(self, obligation):
         """Queue this shard's unmeasured candidates and a restored champion."""
         rank_index = self.session._tuning_ranks.index(self.session._tuning_rank)
         rank_count = len(self.session._tuning_ranks)
-        checkpoint = self.session._race_progress_cache().load(
-            self._checkpoint_key(obligation, rank_index, rank_count)
+        checkpoint, _ = self._load_checkpoint(
+            obligation,
+            self.session._race_progress_cache(),
+            self._checkpoint_key(obligation, rank_index, rank_count),
+            range(rank_index, len(obligation.candidates), rank_count),
         )
         measured = (
             frozenset()
@@ -2933,10 +3073,16 @@ class PreparationJob:
                 f"multi-candidate preparation requires a representative benchmark: {request.name}"
             )
         cache = checkpoint = checkpoint_key = None
+        synthesized = False
         if obligation.key is not None:
             cache = self.session._race_progress_cache()
             checkpoint_key = self._checkpoint_key(obligation, rank_index, rank_count)
-            checkpoint = cache.load(checkpoint_key)
+            checkpoint, synthesized = self._load_checkpoint(
+                obligation,
+                cache,
+                checkpoint_key,
+                [index for index, _ in local_candidates],
+            )
         measurements = {} if checkpoint is None else dict(checkpoint.measurements)
         if not set(measurements).issubset(index for index, _ in local_candidates):
             raise ValueError("race checkpoint contains candidates outside its shard")
@@ -3046,6 +3192,9 @@ class PreparationJob:
                     # A resource-dependent launch rejection can invalidate the
                     # carried winner. Its eliminated competitors must race again.
                     cache.delete(checkpoint_key)
+                    if synthesized:
+                        obligation.restore_disabled = True
+                        obligation.restore_checkpoint = None
                     self._restored -= len(measurements)
                     return (yield from self._race(obligation))
                 if champion is None:
