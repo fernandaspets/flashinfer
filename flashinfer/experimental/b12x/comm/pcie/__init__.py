@@ -35,6 +35,8 @@ kernel; DMA and hierarchical collectives do not provide this operation.
   per-token FP8-e4m3 transport.
 - ``DcpAllToAll``: DCP attention exchange with fused LSE reduce-scatter.
 - ``DcpTopKOwnerExchange``: exact DCP candidate owner staging.
+- ``EpAllToAll``: zero-sync token-deduplicated expert-parallel Dispatch/Combine
+  for DP-Attention + EP-MoE over PCIe P2P BAR1 IPC slabs.
 - ``VocabParallelArgmax``: TP8/TP12/TP16 fused BF16 add and exact global
   greedy argmax.
 
@@ -66,6 +68,10 @@ META = OpMeta(
         "OneshotAllReducePool",
         "DmaAllReduce",
         "supports_segmented_all_gather",
+        "EpAllToAll",
+        "EpDispatchResult",
+        "EpSlabLayout",
+        "ep_all_to_all_reference",
         "PCIeTwoShotBF16",
         "WireMxfp8RSAG",
         "scale_mma_num_bytes",
@@ -129,6 +135,10 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         DcpTopKOwnerExchange,
         DmaAllReduce,
         supports_segmented_all_gather,
+        EpAllToAll,
+        EpDispatchResult,
+        EpSlabLayout,
+        ep_all_to_all_reference,
         OneshotAllReduce,
         OneshotAllReducePool,
         PCIeTwoShotBF16,
