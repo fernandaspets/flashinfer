@@ -5,7 +5,7 @@ DP-Attention + EP-MoE serving on PCIe P2P multi-GPU boxes (e.g., 4x RTX PRO 6000
 Blackwell SM120):
 
 1. ``_EpRoutePlanLaunch``: deterministic warp-ballot token deduplication per peer
-   rank, building ``send_counts``, ``send_tok_idx``, ``send_peer_slot``,
+   rank, building ``send_counts``, ``send_peer_slot``,
    local-expert masked ``local_topk_ids``, and 16B-aligned compact routing headers
    without global atomics.
 2. ``_EpDispatchPushLaunch``: fused single-pass BF16 -> MXFP8 / BF16
@@ -58,6 +58,8 @@ from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v4_u32,
+    st_global_u32,
+    st_global_v4_u32,
 )
 from ._cute_intrinsics import (
     ld_relaxed_gpu_u32,
@@ -341,29 +343,6 @@ def _spin_wait_acquire_sys_u64(
 
 
 @dsl_user_op
-def _st_global_v4_u32(
-    addr: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None
-) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(w0).ir_value(loc=loc, ip=ip),
-            Uint32(w1).ir_value(loc=loc, ip=ip),
-            Uint32(w2).ir_value(loc=loc, ip=ip),
-            Uint32(w3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _st_relaxed_sys_global_u32(
     addr: Int64, value: Uint32, *, loc=None, ip=None
 ) -> None:
@@ -372,21 +351,6 @@ def _st_relaxed_sys_global_u32(
         [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
         "st.relaxed.sys.global.u32 [$0], $1;",
         "l,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_u32_addr(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
-        "st.global.u32 [$0], $1;",
-        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -405,23 +369,6 @@ def _ld_relaxed_sys_global_u32_addr(addr: Int64, *, loc=None, ip=None) -> Uint32
             "ld.relaxed.sys.global.u32 $0, [$1];",
             "=r,l,~{memory}",
             has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_u8_zx(addr: Int64, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.u8 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -472,7 +419,7 @@ def _popc_u32(mask: Uint32, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def _next_gen_u32(gen: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Increment monotonic generation counter, skipping 0 on 32-bit wrap."""
+    """Increment monotonic generation counter, skipping 0 and preserving 2/4-bank parity on wrap."""
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -483,7 +430,7 @@ def _next_gen_u32(gen: Uint32, *, loc=None, ip=None) -> Uint32:
                 .reg .pred is_zero;
                 add.u32 nxt, $1, 1;
                 setp.eq.u32 is_zero, nxt, 0;
-                selp.u32 $0, 1, nxt, is_zero;
+                selp.u32 $0, 4, nxt, is_zero;
             }
             """,
             "=r,r",
@@ -581,8 +528,10 @@ class _EpRoutePlanLaunch:
             raise ValueError(
                 f"my_rank={my_rank} out of range for world_size={world_size}"
             )
-        if local_experts <= 0:
-            raise ValueError(f"local_experts must be positive, got {local_experts}")
+        if not 1 <= local_experts <= 32768:
+            raise ValueError(
+                f"local_experts must be in 1..32768, got {local_experts}"
+            )
         if threads != 256:
             raise ValueError("_EpRoutePlanLaunch requires threads == 256")
         self._world = int(world_size)
@@ -602,7 +551,6 @@ class _EpRoutePlanLaunch:
         topk_weights_ptr: cute.Pointer,
         live_local_ptr: cute.Pointer,
         send_counts_ptr: cute.Pointer,
-        send_tok_idx_ptr: cute.Pointer,
         send_peer_slot_ptr: cute.Pointer,
         local_topk_ids_ptr: cute.Pointer,
         local_topk_weights_ptr: cute.Pointer,
@@ -621,10 +569,6 @@ class _EpRoutePlanLaunch:
         live_local = cute.make_tensor(live_local_ptr, cute.make_layout((1,)))
         send_counts = cute.make_tensor(
             send_counts_ptr, cute.make_layout((self._world,))
-        )
-        send_tok_idx = cute.make_tensor(
-            send_tok_idx_ptr,
-            cute.make_ordered_layout((self._world, layout_m), order=(1, 0)),
         )
         send_peer_slot = cute.make_tensor(
             send_peer_slot_ptr,
@@ -649,7 +593,6 @@ class _EpRoutePlanLaunch:
             topk_weights,
             live_local,
             send_counts,
-            send_tok_idx,
             send_peer_slot,
             local_topk_ids,
             local_topk_weights,
@@ -669,7 +612,6 @@ class _EpRoutePlanLaunch:
         topk_weights: cute.Tensor,
         live_local: cute.Tensor,
         send_counts: cute.Tensor,
-        send_tok_idx: cute.Tensor,
         send_peer_slot: cute.Tensor,
         local_topk_ids: cute.Tensor,
         local_topk_weights: cute.Tensor,
@@ -767,7 +709,6 @@ class _EpRoutePlanLaunch:
                     if in_bounds:
                         if reg_need[p] != Uint32(0):
                             slot = base_p + warp_base + reg_lane_off[p]
-                            send_tok_idx[p, slot] = t
                             send_peer_slot[t, p] = slot
                             dst_meta_row = rmeta_base + (
                                 Int64(p) * Int64(max_local_tokens) + Int64(slot)
@@ -791,7 +732,7 @@ class _EpRoutePlanLaunch:
                                         words.append(pw)
                                     else:
                                         words.append(Uint32(0x0000FFFF))
-                                _st_global_v4_u32(
+                                st_global_v4_u32(
                                     dst_meta_row + Int64(vec_idx * 16),
                                     words[0],
                                     words[1],
@@ -1001,7 +942,7 @@ class _EpDispatchPushLaunch:
                         val_off = Int64(g_idx) * Int64(32) + Int64(
                             lane4 >> Int32(1)
                         ) * Int64(16)
-                        _st_global_v4_u32(
+                        st_global_v4_u32(
                             dst_local_val + val_off, q_lo, q_hi, pair_lo0, pair_hi0
                         )
                         for p in cutlass.range_constexpr(lay.world_size):
@@ -1056,13 +997,14 @@ class _EpDispatchPushLaunch:
                 cute.arch.sync_threads()
                 if cutlass.const_expr(groups_k % 16 == 0):
                     sc_vecs = groups_k // 16
-                    if tid < Int32(sc_vecs):
-                        s0 = s_scales_u32[tid * Int32(4)]
-                        s1 = s_scales_u32[tid * Int32(4) + Int32(1)]
-                        s2 = s_scales_u32[tid * Int32(4) + Int32(2)]
-                        s3 = s_scales_u32[tid * Int32(4) + Int32(3)]
-                        sv_off = Int64(tid) * Int64(16)
-                        _st_global_v4_u32(dst_local_sc + sv_off, s0, s1, s2, s3)
+                    sv = tid
+                    while sv < Int32(sc_vecs):
+                        s0 = s_scales_u32[sv * Int32(4)]
+                        s1 = s_scales_u32[sv * Int32(4) + Int32(1)]
+                        s2 = s_scales_u32[sv * Int32(4) + Int32(2)]
+                        s3 = s_scales_u32[sv * Int32(4) + Int32(3)]
+                        sv_off = Int64(sv) * Int64(16)
+                        st_global_v4_u32(dst_local_sc + sv_off, s0, s1, s2, s3)
                         for p in cutlass.range_constexpr(lay.world_size):
                             if cutlass.const_expr(p != self._rank):
                                 p_rec = s_peer_rec[p]
@@ -1076,12 +1018,14 @@ class _EpDispatchPushLaunch:
                                         s2,
                                         s3,
                                     )
+                        sv = sv + Int32(self._threads)
                 else:
                     sc_words = groups_k // 4
-                    if tid < Int32(sc_words):
-                        sw_val = s_scales_u32[tid]
-                        sw_off = Int64(tid) * Int64(4)
-                        _st_global_u32_addr(dst_local_sc + sw_off, sw_val)
+                    sw = tid
+                    while sw < Int32(sc_words):
+                        sw_val = s_scales_u32[sw]
+                        sw_off = Int64(sw) * Int64(4)
+                        st_global_u32(dst_local_sc + sw_off, sw_val)
                         for p in cutlass.range_constexpr(lay.world_size):
                             if cutlass.const_expr(p != self._rank):
                                 p_rec = s_peer_rec[p]
@@ -1092,13 +1036,14 @@ class _EpDispatchPushLaunch:
                                         + sw_off,
                                         sw_val,
                                     )
+                        sw = sw + Int32(self._threads)
             else:
                 vec_count = lay.dispatch_values_bytes // 16
                 v = tid
                 while v < Int32(vec_count):
                     b_off = Int64(v) * Int64(16)
                     w0, w1, w2, w3 = ld_global_v4_u32(src_row + b_off)
-                    _st_global_v4_u32(dst_local_val + b_off, w0, w1, w2, w3)
+                    st_global_v4_u32(dst_local_val + b_off, w0, w1, w2, w3)
                     for p in cutlass.range_constexpr(lay.world_size):
                         if cutlass.const_expr(p != self._rank):
                             p_rec = s_peer_rec[p]
@@ -1181,7 +1126,7 @@ class _EpDispatchWaitUnpackLaunch:
     def __call__(
         self,
         local_slab_ptr: cute.Pointer,
-        live_local_ptr: cute.Pointer,
+        local_count_ptr: cute.Pointer,
         ep_values_ptr: cute.Pointer,
         ep_scales_ptr: cute.Pointer,
         ep_topk_ids_ptr: cute.Pointer,
@@ -1189,9 +1134,9 @@ class _EpDispatchWaitUnpackLaunch:
         recv_counts_ptr: cute.Pointer,
         recv_offsets_ptr: cute.Pointer,
         ep_valid_tokens_ptr: cute.Pointer,
+        ep_overflow_ptr: cute.Pointer,
         epoch_state_ptr: cute.Pointer,
         arrived_ptr: cute.Pointer,
-        max_local_tokens: Int32,
         max_ep_tokens: Int32,
         grid_x: Int32,
         stream: cuda.CUstream,
@@ -1201,14 +1146,14 @@ class _EpDispatchWaitUnpackLaunch:
         local_slab = cute.make_tensor(
             local_slab_ptr, cute.make_layout((lay.total_slab_bytes,))
         )
-        live_local = cute.make_tensor(live_local_ptr, cute.make_layout((1,)))
+        local_count = cute.make_tensor(local_count_ptr, cute.make_layout((1,)))
         ep_values = cute.make_tensor(
             ep_values_ptr,
             cute.make_ordered_layout(
                 (layout_ep, lay.dispatch_values_bytes), order=(1, 0)
             ),
         )
-        scale_cols = max(1, lay.dispatch_scales_bytes)
+        scale_cols = max(1, lay.hidden_size // 32)
         ep_scales = cute.make_tensor(
             ep_scales_ptr,
             cute.make_ordered_layout((layout_ep, scale_cols), order=(1, 0)),
@@ -1228,11 +1173,12 @@ class _EpDispatchWaitUnpackLaunch:
             recv_offsets_ptr, cute.make_layout((lay.world_size,))
         )
         ep_valid_tokens = cute.make_tensor(ep_valid_tokens_ptr, cute.make_layout((1,)))
+        ep_overflow = cute.make_tensor(ep_overflow_ptr, cute.make_layout((1,)))
         epoch_state = cute.make_tensor(epoch_state_ptr, cute.make_layout((4,)))
         arrived = cute.make_tensor(arrived_ptr, cute.make_layout((4 * lay.num_banks,)))
         self.kernel(
             local_slab,
-            live_local,
+            local_count,
             ep_values,
             ep_scales,
             ep_topk_ids,
@@ -1240,9 +1186,9 @@ class _EpDispatchWaitUnpackLaunch:
             recv_counts,
             recv_offsets,
             ep_valid_tokens,
+            ep_overflow,
             epoch_state,
             arrived,
-            max_local_tokens,
             max_ep_tokens,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -1255,7 +1201,7 @@ class _EpDispatchWaitUnpackLaunch:
     def kernel(
         self,
         local_slab: cute.Tensor,
-        live_local: cute.Tensor,
+        local_count: cute.Tensor,
         ep_values: cute.Tensor,
         ep_scales: cute.Tensor,
         ep_topk_ids: cute.Tensor,
@@ -1263,9 +1209,9 @@ class _EpDispatchWaitUnpackLaunch:
         recv_counts: cute.Tensor,
         recv_offsets: cute.Tensor,
         ep_valid_tokens: cute.Tensor,
+        ep_overflow: cute.Tensor,
         epoch_state: cute.Tensor,
         arrived: cute.Tensor,
-        max_local_tokens: Int32,
         max_ep_tokens: Int32,
     ) -> None:
         lay = self._layout
@@ -1288,9 +1234,9 @@ class _EpDispatchWaitUnpackLaunch:
 
         if tid < Int32(lay.world_size):
             if tid == Int32(self._rank):
-                raw_live = live_local[0].to(Int32)
+                raw_live = local_count[0].to(Int32)
                 s_counts[tid] = cutlass.max(
-                    Int32(0), cutlass.min(raw_live, max_local_tokens)
+                    Int32(0), cutlass.min(raw_live, Int32(lay.max_local_tokens))
                 )
             else:
                 flag_addr = (
@@ -1304,17 +1250,19 @@ class _EpDispatchWaitUnpackLaunch:
 
         if tid == Int32(0):
             s_offsets[Int32(self._rank)] = Int32(0)
-            local_safe = cutlass.max(
-                Int32(0), cutlass.min(s_counts[Int32(self._rank)], max_ep_tokens)
-            )
+            local_req = s_counts[Int32(self._rank)]
+            local_safe = cutlass.max(Int32(0), cutlass.min(local_req, max_ep_tokens))
+            dropped = cutlass.max(Int32(0), local_req - local_safe)
             s_counts[Int32(self._rank)] = local_safe
             running = local_safe
             for r in cutlass.range_constexpr(lay.world_size):
                 if cutlass.const_expr(r != self._rank):
                     s_offsets[r] = running
+                    r_req = s_counts[r]
                     r_safe = cutlass.max(
-                        Int32(0), cutlass.min(s_counts[r], max_ep_tokens - running)
+                        Int32(0), cutlass.min(r_req, max_ep_tokens - running)
                     )
+                    dropped = dropped + cutlass.max(Int32(0), r_req - r_safe)
                     s_counts[r] = r_safe
                     running = running + r_safe
             s_total[0] = running
@@ -1323,6 +1271,7 @@ class _EpDispatchWaitUnpackLaunch:
                     recv_counts[r] = s_counts[r]
                     recv_offsets[r] = s_offsets[r]
                 ep_valid_tokens[0] = running
+                ep_overflow[0] = dropped
         cute.arch.sync_threads()
 
         ep_val_base = get_ptr_as_int64(ep_values, Int64(0))
@@ -1354,7 +1303,7 @@ class _EpDispatchWaitUnpackLaunch:
                     while v < Int32(val_vecs):
                         b_off = Int64(v) * Int64(16)
                         w0, w1, w2, w3 = ld_relaxed_sys_global_v4_u32(rec_addr + b_off)
-                        _st_global_v4_u32(dst_val_addr + b_off, w0, w1, w2, w3)
+                        st_global_v4_u32(dst_val_addr + b_off, w0, w1, w2, w3)
                         v = v + Int32(self._threads)
                     if cutlass.const_expr(lay.dispatch_scales_bytes > 0):
                         dst_sc_addr = ep_sc_base + Int64(dst_row) * Int64(sc_row_bytes)
@@ -1367,7 +1316,7 @@ class _EpDispatchWaitUnpackLaunch:
                                 sw0, sw1, sw2, sw3 = ld_relaxed_sys_global_v4_u32(
                                     s_base + s_off
                                 )
-                                _st_global_v4_u32(
+                                st_global_v4_u32(
                                     dst_sc_addr + s_off, sw0, sw1, sw2, sw3
                                 )
                                 sv = sv + Int32(self._threads)
@@ -1375,7 +1324,7 @@ class _EpDispatchWaitUnpackLaunch:
                             sw = tid
                             while sw < Int32(sc_u32_words):
                                 s_off = Int64(sw) * Int64(4)
-                                _st_global_u32_addr(
+                                st_global_u32(
                                     dst_sc_addr + s_off,
                                     _ld_relaxed_sys_global_u32_addr(s_base + s_off),
                                 )
@@ -1411,8 +1360,8 @@ class _EpDispatchWaitUnpackLaunch:
         tail_idx = total_ep * Int32(lay.topk) + Int32(bidx) * Int32(self._threads) + tid
         while tail_idx < tail_end:
             byte_off = Int64(tail_idx) * Int64(4)
-            _st_global_u32_addr(ep_ids_base + byte_off, Uint32(0xFFFFFFFF))
-            _st_global_u32_addr(ep_w_base + byte_off, Uint32(0))
+            st_global_u32(ep_ids_base + byte_off, Uint32(0xFFFFFFFF))
+            st_global_u32(ep_w_base + byte_off, Uint32(0))
             tail_idx = tail_idx + tail_stride
 
         cute.arch.sync_threads()
@@ -1600,29 +1549,33 @@ class _EpCombinePushLaunch:
                         cute.arch.sync_threads()
                         if cutlass.const_expr(groups_k % 16 == 0):
                             sc_vecs = groups_k // 16
-                            if tid < Int32(sc_vecs):
-                                s0 = s_scales_u32[tid * Int32(4)]
-                                s1 = s_scales_u32[tid * Int32(4) + Int32(1)]
-                                s2 = s_scales_u32[tid * Int32(4) + Int32(2)]
-                                s3 = s_scales_u32[tid * Int32(4) + Int32(3)]
+                            sv = tid
+                            while sv < Int32(sc_vecs):
+                                s0 = s_scales_u32[sv * Int32(4)]
+                                s1 = s_scales_u32[sv * Int32(4) + Int32(1)]
+                                s2 = s_scales_u32[sv * Int32(4) + Int32(2)]
+                                s3 = s_scales_u32[sv * Int32(4) + Int32(3)]
                                 st_relaxed_sys_global_v4_u32(
                                     dst_rec
                                     + Int64(lay.combine_values_bytes)
-                                    + Int64(tid) * Int64(16),
+                                    + Int64(sv) * Int64(16),
                                     s0,
                                     s1,
                                     s2,
                                     s3,
                                 )
+                                sv = sv + Int32(self._threads)
                         else:
                             sc_words = groups_k // 4
-                            if tid < Int32(sc_words):
+                            sw = tid
+                            while sw < Int32(sc_words):
                                 _st_relaxed_sys_global_u32(
                                     dst_rec
                                     + Int64(lay.combine_values_bytes)
-                                    + Int64(tid) * Int64(4),
-                                    s_scales_u32[tid],
+                                    + Int64(sw) * Int64(4),
+                                    s_scales_u32[sw],
                                 )
+                                sw = sw + Int32(self._threads)
                         cute.arch.sync_threads()
                     else:
                         vec_count = lay.combine_values_bytes // 16
@@ -1779,6 +1732,7 @@ class _EpCombineWaitReduceLaunch:
             cutlass.Uint32, cute.make_layout((lay.world_size, sc_u32_cap)), 16
         )
         s_n_live = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), 16)
+        s_comb_counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
 
         if tid < Int32(lay.world_size):
             if tid == Int32(self._rank):
@@ -1786,11 +1740,15 @@ class _EpCombineWaitReduceLaunch:
                 s_n_live[0] = cutlass.max(
                     Int32(0), cutlass.min(raw_live, max_local_tokens)
                 )
+                s_comb_counts[tid] = Int32(0)
             else:
                 flag_addr = (
                     slab_base + Int64(lay.combine_flags_offset) + Int64(tid) * Int64(8)
                 )
-                _ = _spin_wait_acquire_sys_u64(flag_addr, gen)
+                cnt = Int32(_spin_wait_acquire_sys_u64(flag_addr, gen))
+                s_comb_counts[tid] = cutlass.max(
+                    Int32(0), cutlass.min(cnt, Int32(lay.max_local_tokens))
+                )
         cute.arch.sync_threads()
 
         n_live = s_n_live[0]
@@ -1800,7 +1758,7 @@ class _EpCombineWaitReduceLaunch:
             if tid < Int32(lay.world_size):
                 if tid != Int32(self._rank):
                     sl = send_peer_slot[t, tid].to(Int32)
-                    if sl >= Int32(0):
+                    if sl >= Int32(0) and sl < s_comb_counts[tid]:
                         s_peer_rec[tid] = (
                             slab_base
                             + Int64(lay.combine_recv_offset)
@@ -1823,22 +1781,26 @@ class _EpCombineWaitReduceLaunch:
                             sc_src = p_rec + Int64(lay.combine_values_bytes)
                             if cutlass.const_expr(groups_k % 16 == 0):
                                 sc_vecs = groups_k // 16
-                                if tid < Int32(sc_vecs):
+                                sv = tid
+                                while sv < Int32(sc_vecs):
                                     sv0, sv1, sv2, sv3 = ld_relaxed_sys_global_v4_u32(
-                                        sc_src + Int64(tid) * Int64(16)
+                                        sc_src + Int64(sv) * Int64(16)
                                     )
-                                    s_peer_scales[p, tid * Int32(4)] = sv0
-                                    s_peer_scales[p, tid * Int32(4) + Int32(1)] = sv1
-                                    s_peer_scales[p, tid * Int32(4) + Int32(2)] = sv2
-                                    s_peer_scales[p, tid * Int32(4) + Int32(3)] = sv3
+                                    s_peer_scales[p, sv * Int32(4)] = sv0
+                                    s_peer_scales[p, sv * Int32(4) + Int32(1)] = sv1
+                                    s_peer_scales[p, sv * Int32(4) + Int32(2)] = sv2
+                                    s_peer_scales[p, sv * Int32(4) + Int32(3)] = sv3
+                                    sv = sv + Int32(self._threads)
                             else:
                                 sc_words = groups_k // 4
-                                if tid < Int32(sc_words):
-                                    s_peer_scales[p, tid] = (
+                                sw = tid
+                                while sw < Int32(sc_words):
+                                    s_peer_scales[p, sw] = (
                                         _ld_relaxed_sys_global_u32_addr(
-                                            sc_src + Int64(tid) * Int64(4)
+                                            sc_src + Int64(sw) * Int64(4)
                                         )
                                     )
+                                    sw = sw + Int32(self._threads)
                 cute.arch.sync_threads()
 
             local_row = ep_out_base + Int64(t) * row_stride_bf16
@@ -1926,14 +1888,14 @@ class _EpCombineWaitReduceLaunch:
                                 a14 = a14 + r14 * sc_f32
                                 a15 = a15 + r15 * sc_f32
 
-                    _st_global_v4_u32(
+                    st_global_v4_u32(
                         dst_row + b_off0,
                         pack_f32x2_to_bf16x2(a0, a1),
                         pack_f32x2_to_bf16x2(a2, a3),
                         pack_f32x2_to_bf16x2(a4, a5),
                         pack_f32x2_to_bf16x2(a6, a7),
                     )
-                    _st_global_v4_u32(
+                    st_global_v4_u32(
                         dst_row + b_off1,
                         pack_f32x2_to_bf16x2(a8, a9),
                         pack_f32x2_to_bf16x2(a10, a11),
@@ -1986,7 +1948,7 @@ class _EpCombineWaitReduceLaunch:
                                 a6 = a6 + r6
                                 a7 = a7 + r7
 
-                    _st_global_v4_u32(
+                    st_global_v4_u32(
                         dst_row + b_off,
                         pack_f32x2_to_bf16x2(a0, a1),
                         pack_f32x2_to_bf16x2(a2, a3),
@@ -2005,7 +1967,7 @@ class _EpCombineWaitReduceLaunch:
             dst_pad = out_base + Int64(t_pad) * row_stride_bf16
             vz = tid
             while vz < Int32(vec_zero_count):
-                _st_global_v4_u32(
+                st_global_v4_u32(
                     dst_pad + Int64(vz) * Int64(16),
                     Uint32(0),
                     Uint32(0),
