@@ -1988,6 +1988,445 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
     assert re.search(r"selp\.u32\s+%r\d+,\s+4,", ptx_cw) is not None
 
 
+def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
+    monkeypatch,
+):
+    """Verify combine push/wait PTX enforces max_ep_tokens bounds, layout flags alignment, and dispatch_wait local_count selection."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie._ep_a2a_cute import _FLAG_ALIGN_BYTES, _align_up
+
+    stream = cuda.CUstream(0)
+    p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+    p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
+    p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+
+    for world_size in (2, 4, 8):
+        lay_w = EpSlabLayout.build(
+            world_size=world_size,
+            max_local_tokens=32,
+            hidden_size=256,
+            topk=4,
+            dispatch_codec="mxfp8",
+            combine_codec="bf16",
+        )
+        assert lay_w.bank_stride_bytes == lay_w.dispatch_flags_offset + _align_up(
+            2 * world_size * 8, _FLAG_ALIGN_BYTES
+        )
+
+    for c_codec in ("bf16", "mxfp8"):
+        lay = EpSlabLayout.build(
+            world_size=4,
+            max_local_tokens=128,
+            hidden_size=5120,
+            topk=6,
+            dispatch_codec="mxfp8",
+            combine_codec=c_codec,
+        )
+        # _EpCombinePushLaunch must take max_ep_tokens as kernel param_6 and clamp
+        # both the push loop and published flags against (max_ep_tokens - r_off).
+        ptx_cp = _compile_and_ptxas_check(
+            _EpCombinePushLaunch(layout=lay, my_rank=0),
+            p_bf16,
+            p_i32,
+            p_i32,
+            p_i64,
+            p_u32,
+            p_u32,
+            Int32(512),
+            Int32(32),
+            stream,
+        )
+        m_cp = re.search(
+            r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_6\];", ptx_cp
+        )
+        assert m_cp is not None, "missing max_ep_tokens param_6 in _EpCombinePushLaunch"
+        cp_reg = re.escape(m_cp.group(1))
+        # 3 remote peers x (push loop + flag publish) = 6 subtractions of (max_ep_tokens - r_off).
+        sub_uses = re.findall(rf"sub\.s32\s+%r\d+,\s+{cp_reg},\s+%r\d+;", ptx_cp)
+        assert len(sub_uses) >= 6, f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
+
+        # _EpCombineWaitReduceLaunch must take max_ep_tokens as kernel param_9 and
+        # branch around the local ep_out ld.global.v4.u32 when t >= max_ep_tokens.
+        for has_addend in (False, True):
+            ptx_cw = _compile_and_ptxas_check(
+                _EpCombineWaitReduceLaunch(
+                    layout=lay, my_rank=0, has_addend=has_addend
+                ),
+                p_u8_256,
+                p_bf16,
+                p_bf16,
+                p_bf16,
+                p_i32_4,
+                p_i32,
+                p_u32,
+                p_u32,
+                Int32(128),
+                Int32(512),
+                Int32(32),
+                stream,
+            )
+            m_cw = re.search(
+                r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_9\];", ptx_cw
+            )
+            assert m_cw is not None, "missing max_ep_tokens param_9 in _EpCombineWaitReduceLaunch"
+            cw_reg = re.escape(m_cw.group(1))
+            assert re.search(
+                rf"setp\.(?:ge|lt)\.s32\s+%p\d+,\s+%r\d+,\s+{cw_reg};", ptx_cw
+            ) is not None, "expected t vs max_ep_tokens predicate in combine_wait"
+            cw_lines = ptx_cw.splitlines()
+            first_ld_idx = next(
+                i for i, line in enumerate(cw_lines) if "ld.global.v4.u32" in line
+            )
+            pre_ld = "\n".join(cw_lines[max(0, first_ld_idx - 8) : first_ld_idx])
+            assert re.search(r"@%p\d+\s+bra\s+\$L__", pre_ld) is not None, (
+                f"expected guarded branch before ep_out ld.global.v4.u32:\n{pre_ld}"
+            )
+
+    # Verify KernelCompileSpec versions bumped for updated combine kernel signatures.
+    recorded_specs: dict[str, object] = {}
+    with mod._EP_A2A_CACHE_LOCK:
+        saved_cache = dict(mod._EP_A2A_CACHE)
+        mod._EP_A2A_CACHE.clear()
+    monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
+    monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda *a, compile_spec=None, **kw: recorded_specs.setdefault(
+            compile_spec.kernel_id, compile_spec
+        ),
+    )
+    try:
+        lay_s = EpSlabLayout.build(
+            world_size=4,
+            max_local_tokens=32,
+            hidden_size=256,
+            topk=4,
+            dispatch_codec="mxfp8",
+            combine_codec="bf16",
+        )
+        mod._get_compiled_combine_push(
+            layout=lay_s, my_rank=0, device=torch.device("cpu")
+        )
+        mod._get_compiled_combine_wait(
+            layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
+        )
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 5
+        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 6
+    finally:
+        with mod._EP_A2A_CACHE_LOCK:
+            mod._EP_A2A_CACHE.clear()
+            mod._EP_A2A_CACHE.update(saved_cache)
+
+    # Verify CPU dispatch/combine launch arguments for max_ep_tokens < m_loc (8 and 0)
+    # and simplified dispatch_wait local_count selection.
+    calls: list[tuple[str, tuple]] = []
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: cuda.CUstream(0))
+    monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_route_plan",
+        lambda **_kw: (lambda *a: calls.append(("route", a))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_dispatch_push",
+        lambda **_kw: (lambda *a: calls.append(("dpush", a))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_dispatch_wait",
+        lambda **_kw: (lambda *a: calls.append(("dwait", a))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_push",
+        lambda **_kw: (lambda *a: calls.append(("cpush", a))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_wait",
+        lambda **_kw: (lambda *a: calls.append(("cwait", a))),
+    )
+
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=0, max_local_tokens=64, hidden_size=256, topk=4
+    )
+    live_ext = torch.tensor([11], dtype=torch.int32)
+    # When _last_dispatch_m_loc is None and live_local_tokens is passed, use live_ext.
+    ep.dispatch_wait(live_local_tokens=live_ext, max_local_tokens=16, max_ep_tokens=8)
+    assert calls[-1][0] == "dwait"
+    assert calls[-1][1][1] == live_ext.data_ptr()
+    # Once _last_dispatch_m_loc is recorded, dispatch_wait prefers _send_counts[rank:rank+1].
+    ep.dispatch_wait(live_local_tokens=live_ext, max_local_tokens=16, max_ep_tokens=8)
+    assert calls[-1][1][1] == ep._send_counts[0:1].data_ptr()
+
+    x = torch.zeros((16, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((16, 4), dtype=torch.int32)
+    ws = torch.ones((16, 4), dtype=torch.float32)
+    for trunc_ep in (8, 0):
+        calls.clear()
+        res = ep.dispatch(x, ids, ws, max_local_tokens=16, max_ep_tokens=trunc_ep)
+        assert res.values.shape == (trunc_ep, 256)
+        ep_out = torch.empty((trunc_ep, 256), dtype=torch.bfloat16)
+        out = ep.combine(ep_out)
+        assert out.shape == (16, 256)
+        by_name = dict(calls)
+        assert int(by_name["cpush"][6]) == trunc_ep
+        assert int(by_name["cwait"][8]) == 16
+        assert int(by_name["cwait"][9]) == trunc_ep
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "dispatch_codec,combine_codec",
+    [
+        ("mxfp8", "bf16"),
+        ("mxfp8", "mxfp8"),
+        ("bf16", "bf16"),
+    ],
+)
+def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
+    dispatch_codec: str, combine_codec: str
+):
+    """Exercise max_ep_tokens < m_loc (8 and 0) and combine_start max_ep clamping on SM120 without OOB reads."""
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM120 required")
+    from b12x.comm.pcie.pcie_ep_a2a import (
+        _DEFAULT_PUSH_CTAS,
+        _DEFAULT_WAIT_CTAS,
+        PCIeEpAllToAll,
+        _resolve_default_ctas,
+    )
+
+    dev = torch.device("cuda:0")
+    world, m_cap, m_loc, hidden, topk, local_e = 4, 32, 16, 256, 2, 4
+    layout = EpSlabLayout.build(
+        world_size=world,
+        max_local_tokens=m_cap,
+        hidden_size=hidden,
+        topk=topk,
+        dispatch_codec=dispatch_codec,
+        combine_codec=combine_codec,
+    )
+    slabs = [
+        torch.zeros(layout.total_slab_bytes, dtype=torch.uint8, device=dev)
+        for _ in range(world)
+    ]
+    peer_ptrs = [s.data_ptr() for s in slabs]
+    push_ctas = _resolve_default_ctas(dev, None, _DEFAULT_PUSH_CTAS)
+    wait_ctas = _resolve_default_ctas(dev, None, _DEFAULT_WAIT_CTAS)
+    ranks = []
+    for r in range(world):
+        obj = object.__new__(PCIeEpAllToAll)
+        obj.group = None
+        obj.world_size = world
+        obj.rank = r
+        obj.device = dev
+        obj.local_experts = local_e
+        obj.total_experts = local_e * world
+        obj.expert_layout = "interleaved"
+        obj.interleaved = True
+        obj.push_ctas = push_ctas
+        obj.wait_ctas = wait_ctas
+        obj.layout = layout
+        obj._ipc = None
+        obj._closed = False
+        obj._shared_slab = None
+        obj._last_dispatch_m_loc = None
+        obj._last_dispatch_max_ep = None
+        obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
+        obj._local_slab_ptr_int = peer_ptrs[r]
+        obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
+        obj._arrived = torch.zeros((4 * layout.num_banks,), dtype=torch.uint32, device=dev)
+        max_ep_cap = world * m_cap
+        obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
+        obj._send_peer_slot = torch.full((m_cap, world), -1, dtype=torch.int32, device=dev)
+        obj._send_route_meta = torch.zeros(
+            (world, m_cap, layout.route_words), dtype=torch.uint32, device=dev
+        )
+        obj._recv_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
+        obj._recv_offsets = torch.zeros((world,), dtype=torch.int32, device=dev)
+        obj._ep_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
+        obj._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=dev)
+        obj._default_live_table = torch.arange(m_cap + 1, dtype=torch.int32, device=dev)
+        if dispatch_codec == "mxfp8":
+            obj._ep_values = torch.zeros(
+                (max_ep_cap, hidden), dtype=torch.float8_e4m3fn, device=dev
+            )
+            obj._ep_scales = torch.zeros(
+                (max_ep_cap, hidden // 32), dtype=torch.uint8, device=dev
+            )
+        else:
+            obj._ep_values = torch.zeros(
+                (max_ep_cap, hidden), dtype=torch.bfloat16, device=dev
+            )
+            obj._ep_scales = None
+        obj._ep_topk_ids = torch.full(
+            (max_ep_cap, topk), -1, dtype=torch.int32, device=dev
+        )
+        obj._ep_topk_weights = torch.zeros(
+            (max_ep_cap, topk), dtype=torch.float32, device=dev
+        )
+        obj._dummy_scale = torch.zeros((1,), dtype=torch.uint8, device=dev)
+        obj.prime(has_addend=True)
+        obj.prime(has_addend=False)
+        ranks.append(obj)
+    torch.cuda.synchronize()
+
+    # Every token on rank r routes to local expert r and remote peer (r + 1) % world.
+    xs = [torch.ones((m_loc, hidden), dtype=torch.bfloat16, device=dev) for _ in range(world)]
+    adds = [
+        torch.full((m_loc, hidden), 0.25, dtype=torch.bfloat16, device=dev)
+        for _ in range(world)
+    ]
+    ids_list = [
+        torch.stack(
+            [
+                torch.full((m_loc,), r, dtype=torch.int32, device=dev),
+                torch.full((m_loc,), (r + 1) % world, dtype=torch.int32, device=dev),
+            ],
+            dim=-1,
+        ).contiguous()
+        for r in range(world)
+    ]
+    w_list = [
+        torch.full((m_loc, topk), 0.5, dtype=torch.float32, device=dev)
+        for _ in range(world)
+    ]
+
+    # Case 1 & 2: Local-token truncation on rank 0 with max_ep_tokens = 8 and 0 (< m_loc = 16),
+    # with and without addend, while peers run full max_ep = 64 and return remote partials (1.0).
+    for trunc_ep in (8, 0):
+        for use_addend in (True, False):
+            for r in range(world):
+                ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+            max_eps = [trunc_ep if r == 0 else world * m_loc for r in range(world)]
+            disps = [
+                ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=max_eps[r])
+                for r in range(world)
+            ]
+            assert disps[0].values.shape == (trunc_ep, hidden)
+            assert int(disps[0].num_valid_tokens.item()) == trunc_ep
+            assert int(disps[0].recv_counts[0].item()) == trunc_ep
+            assert int(disps[0].overflow_tokens.item()) == (m_loc - trunc_ep) + m_loc
+
+            ep_outs = [
+                torch.full((trunc_ep, hidden), 2.0, dtype=torch.bfloat16, device=dev)
+                if r == 0
+                else torch.full((max_eps[r], hidden), 1.0, dtype=torch.bfloat16, device=dev)
+                for r in range(world)
+            ]
+            for r in range(world):
+                ranks[r].combine_start(ep_outs[r], max_ep_tokens=max_eps[r])
+            outs = [
+                ranks[r].combine_wait(
+                    ep_outs[r],
+                    addend=adds[r] if use_addend else None,
+                    max_local_tokens=m_loc,
+                    max_ep_tokens=max_eps[r],
+                )
+                for r in range(world)
+            ]
+            torch.cuda.synchronize()
+            add_val = 0.25 if use_addend else 0.0
+            if trunc_ep > 0:
+                assert torch.equal(
+                    outs[0][:trunc_ep],
+                    torch.full(
+                        (trunc_ep, hidden),
+                        2.0 + 1.0 + add_val,
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    ),
+                )
+            assert torch.equal(
+                outs[0][trunc_ep:],
+                torch.full(
+                    (m_loc - trunc_ep, hidden),
+                    1.0 + add_val,
+                    dtype=torch.bfloat16,
+                    device=dev,
+                ),
+            )
+            # Rank 3 routed to rank 0 (which dropped remote tokens -> cnt_r == 0).
+            assert torch.equal(
+                outs[world - 1],
+                torch.full(
+                    (m_loc, hidden), 1.0 + add_val, dtype=torch.bfloat16, device=dev
+                ),
+            )
+
+    # Case 3: _EpCombinePushLaunch clamps ep_out reads and published cnt_r when
+    # combine_start receives fewer rows than the prior dispatch_wait.
+    ep_four = torch.full((world * m_loc, hidden), 4.0, dtype=torch.bfloat16, device=dev)
+    for _ in range(2):
+        for r in range(world):
+            ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+        for r in range(world):
+            ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=world * m_loc)
+        for r in range(world):
+            ranks[r].combine_start(ep_four, max_ep_tokens=world * m_loc)
+        for r in range(world):
+            ranks[r].combine_wait(
+                ep_four, max_local_tokens=m_loc, max_ep_tokens=world * m_loc
+            )
+    torch.cuda.synchronize()
+
+    ep_zero = torch.zeros((world * m_loc, hidden), dtype=torch.bfloat16, device=dev)
+    for comb_ep_rank1, expected_slots in ((20, 4), (0, 0)):
+        for r in range(world):
+            ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+        disps = [
+            ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=world * m_loc)
+            for r in range(world)
+        ]
+        # Rank 1 placed rank 0's 16 remote tokens at rows [16..31].
+        assert int(disps[1].recv_offsets[0].item()) == m_loc
+        assert int(disps[1].recv_counts[0].item()) == m_loc
+        ep_rank1_small = torch.full(
+            (comb_ep_rank1, hidden), 1.0, dtype=torch.bfloat16, device=dev
+        )
+        for r in range(world):
+            if r == 1:
+                ranks[r].combine_start(ep_rank1_small, max_ep_tokens=comb_ep_rank1)
+            else:
+                ranks[r].combine_start(ep_zero, max_ep_tokens=world * m_loc)
+        outs = []
+        for r in range(world):
+            if r == 1:
+                outs.append(
+                    ranks[r].combine_wait(
+                        ep_rank1_small,
+                        max_local_tokens=m_loc,
+                        max_ep_tokens=comb_ep_rank1,
+                    )
+                )
+            else:
+                outs.append(
+                    ranks[r].combine_wait(
+                        ep_zero, max_local_tokens=m_loc, max_ep_tokens=world * m_loc
+                    )
+                )
+        torch.cuda.synchronize()
+        if expected_slots > 0:
+            assert torch.equal(
+                outs[0][:expected_slots],
+                torch.ones((expected_slots, hidden), dtype=torch.bfloat16, device=dev),
+            )
+        # Dropped slots must be 0.0 and never read stale 4.0 from the primed combine slab.
+        assert torch.equal(
+            outs[0][expected_slots:],
+            torch.zeros(
+                (m_loc - expected_slots, hidden), dtype=torch.bfloat16, device=dev
+            ),
+        )
+
+
 def _gloo_ep_reset_worker(rank: int, world: int, port: int, q) -> None:
     import time
     import torch.distributed as dist
@@ -2360,6 +2799,83 @@ def _multigpu_ep_a2a_worker(
         torch.cuda.synchronize(device)
         assert int(res_trunc.overflow_tokens.item()) > 0
         assert torch.equal(out_trunc, torch.zeros_like(out_trunc))
+
+        # Phase 4b: Local-token truncation (max_ep_tokens < m_small: 8 and 0) on rank 0
+        # while peers run full max_ep and return remote partials (1.0), verifying zero OOB
+        # reads on tightly-sized ep_out and preserved remote + addend contributions.
+        ids_lt = torch.full((m_small, topk), rank, dtype=torch.int32, device=device)
+        ids_lt[:, 1] = (rank + 1) % world_size
+        w_lt = torch.zeros((m_small, topk), dtype=torch.float32, device=device)
+        w_lt[:, :2] = 0.5
+        add_lt = torch.full((m_small, hidden), 0.25, dtype=torch.bfloat16, device=device)
+        for trunc_ep in (m_small // 2, 0):
+            my_max_ep = trunc_ep if rank == 0 else world_size * m_small
+            res_lt = ep.dispatch(
+                x_ones,
+                ids_lt,
+                w_lt,
+                max_local_tokens=m_small,
+                max_ep_tokens=my_max_ep,
+            )
+            if rank == 0:
+                assert res_lt.values.shape == (trunc_ep, hidden)
+                assert int(res_lt.num_valid_tokens.item()) == trunc_ep
+                assert int(res_lt.recv_counts[0].item()) == trunc_ep
+                assert int(res_lt.overflow_tokens.item()) == (m_small - trunc_ep) + m_small
+                ep_out_lt = torch.full(
+                    (trunc_ep, hidden), 2.0, dtype=torch.bfloat16, device=device
+                )
+            else:
+                ep_out_lt = torch.full(
+                    (my_max_ep, hidden), 1.0, dtype=torch.bfloat16, device=device
+                )
+            if trunc_ep == 0:
+                # Also exercise omitted max_local_tokens / max_ep_tokens inference.
+                out_lt = ep.combine(ep_out_lt, addend=add_lt)
+            else:
+                out_lt = ep.combine(
+                    ep_out_lt,
+                    addend=add_lt,
+                    max_local_tokens=m_small,
+                    max_ep_tokens=my_max_ep,
+                )
+            torch.cuda.synchronize(device)
+            assert out_lt.shape == (m_small, hidden)
+            if rank == 0:
+                if trunc_ep > 0:
+                    assert torch.equal(
+                        out_lt[:trunc_ep],
+                        torch.full(
+                            (trunc_ep, hidden),
+                            3.25,
+                            dtype=torch.bfloat16,
+                            device=device,
+                        ),
+                    )
+                assert torch.equal(
+                    out_lt[trunc_ep:],
+                    torch.full(
+                        (m_small - trunc_ep, hidden),
+                        1.25,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                )
+            elif rank == world_size - 1:
+                # Routed to rank 0 which truncated all remote tokens (cnt_r == 0).
+                assert torch.equal(
+                    out_lt,
+                    torch.full(
+                        (m_small, hidden), 1.25, dtype=torch.bfloat16, device=device
+                    ),
+                )
+            else:
+                assert torch.equal(
+                    out_lt,
+                    torch.full(
+                        (m_small, hidden), 2.25, dtype=torch.bfloat16, device=device
+                    ),
+                )
     finally:
         if ep is not None:
             ep.close()
@@ -2381,7 +2897,10 @@ def _multigpu_ep_a2a_worker(
 def test_pcie_ep_a2a_multigpu_ipc_bar1_split_overlap_and_cuda_graph(
     dispatch_codec: str, combine_codec: str, min_cos: float
 ):
-    """Real multi-GPU CUDA IPC BAR1 test exercising __init__, split overlap, reset_state, CUDA graphs, overflow guard, and close."""
+    """Real multi-GPU CUDA IPC BAR1 test exercising __init__, split overlap, reset_state, CUDA graphs, truncation/overflow guards, and close.
+
+    Runs 4 ranks on hosts with >=4 GPUs and falls back to 2 ranks on 2-GPU hosts.
+    """
     import socket
     import torch.multiprocessing as mp
 

@@ -132,7 +132,16 @@ class EpDispatchResult:
 
 
 class PCIeEpAllToAll:
-    """Zero-sync PCIe P2P token-deduplicated EP All-to-All runtime."""
+    """Zero-sync PCIe P2P token-deduplicated EP All-to-All runtime.
+
+    Each instance executes one lockstep round
+    (``dispatch_start -> dispatch_wait -> combine_start -> combine_wait``) at a
+    time per rank; multi-bank slabs permit cross-rank arrival skew, not
+    overlapping ``dispatch_start(N+1)`` before ``combine_wait(N)`` completes on
+    the same instance. After any mid-round failure once ``*_start`` has run, all
+    ranks must call collective ``reset_state()`` or ``close()`` before issuing
+    further rounds.
+    """
 
     def __init__(
         self,
@@ -731,9 +740,7 @@ class PCIeEpAllToAll:
         # Prefer the exact clamped local token count published by dispatch_start
         # into _send_counts[rank] so split-overlap dispatch_start/dispatch_wait
         # can never disagree on local token count.
-        if last_m is not None:
-            local_count = self._send_counts[self.rank : self.rank + 1]
-        elif live_local_tokens is not None:
+        if last_m is None and live_local_tokens is not None:
             local_count = live_local_tokens
         else:
             local_count = self._send_counts[self.rank : self.rank + 1]
@@ -1402,7 +1409,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 4, disk_key
+                "comm.pcie_ep_combine_push", 5, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1440,7 +1447,7 @@ def _get_compiled_combine_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_wait", 5, disk_key
+                "comm.pcie_ep_combine_wait", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
