@@ -10,7 +10,7 @@ from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
 )
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 from b12x.preparation._efficiency import AutotuneEffort
 
@@ -23,6 +23,10 @@ from b12x.preparation import (
     TuningContract,
     make_fixed_contract,
 )
+
+
+def _is_ep_world_size(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 1
 
 
 @dataclass(frozen=True)
@@ -1427,6 +1431,15 @@ class MoeRouteQuery:
     ids_row_stride: int
     weights_row_stride: int
     has_valid_tokens: bool = False
+    ep_world_size: int = 1
+    ep_layout: str = "interleaved"
+
+    def to_dict(self) -> dict[str, object]:
+        payload = asdict(self)
+        if not _is_ep_world_size(self.ep_world_size):
+            payload.pop("ep_world_size", None)
+            payload.pop("ep_layout", None)
+        return payload
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1505,6 +1518,17 @@ def _validate_route_query(query: MoeRouteQuery, _device) -> None:
         <= 0
     ):
         raise ValueError("route row strides must be positive")
+    if (
+        isinstance(query.ep_world_size, bool)
+        or not isinstance(query.ep_world_size, int)
+        or query.ep_world_size < 1
+        or query.num_experts % query.ep_world_size != 0
+    ):
+        raise ValueError(
+            "route ep_world_size must be a positive integer dividing num_experts"
+        )
+    if query.ep_layout not in {"interleaved", "contiguous"}:
+        raise ValueError("route ep_layout must be 'interleaved' or 'contiguous'")
 
 
 def _validate_fc2_query(query: MoeFC2Query, _device) -> None:
@@ -1625,8 +1649,29 @@ ROUTE_TUNING = make_fixed_contract(
     component_id="moe.route_topk", query_type=MoeRouteQuery, backend="triton"
 )
 ROUTE_TUNING = replace(
-    ROUTE_TUNING, query_schema_version=23, validate_query=_validate_route_query
+    ROUTE_TUNING,
+    query_schema_version=23,
+    query_fields=frozenset(MoeRouteQuery.__dataclass_fields__)
+    - {"ep_world_size", "ep_layout"},
+    encode_query=MoeRouteQuery.to_dict,
+    validate_query=_validate_route_query,
 )
+
+_EP_LOCAL_ROUTE_TUNING = replace(
+    ROUTE_TUNING,
+    query_schema_version=24,
+    query_fields=frozenset(MoeRouteQuery.__dataclass_fields__),
+)
+
+
+def route_contract_for_query(query: MoeRouteQuery) -> TuningContract:
+    """Preserve schema v23 cache keys when ep_world_size == 1."""
+    return (
+        _EP_LOCAL_ROUTE_TUNING
+        if _is_ep_world_size(getattr(query, "ep_world_size", 1))
+        else ROUTE_TUNING
+    )
+
 
 FC2_TUNING = make_fixed_contract(
     component_id="moe.fc2_w4a16", query_type=MoeFC2Query, backend="cutedsl"
@@ -1819,6 +1864,7 @@ TUNING = TuningContract(
 __all__ = [
     "TUNING",
     "ROUTE_TUNING",
+    "route_contract_for_query",
     "FC2_TUNING",
     "NVFP4_DECODE_TC_DIRECT_POOL_TUNING",
     "NVFP4_PREFILL_DIRECT_POOL_TUNING",

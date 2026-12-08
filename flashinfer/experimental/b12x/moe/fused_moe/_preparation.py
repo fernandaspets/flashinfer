@@ -42,6 +42,8 @@ from ._tuning import (
     MoeNvfp4DecodeTcDirectPoolQuery,
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
+    _is_ep_world_size,
+    route_contract_for_query,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 from .planning import _packed_recipe
@@ -81,6 +83,8 @@ class RouteTopKInvocation:
     topk_row_stride: int | None = None
     ids_row_stride: int | None = None
     weights_row_stride: int | None = None
+    ep_world_size: int = 1
+    ep_layout: str = "interleaved"
 
     def query(self):
         from ._tuning import MoeRouteQuery
@@ -101,6 +105,13 @@ class RouteTopKInvocation:
             topk_row_stride=self.topk_row_stride or self.top_k,
             ids_row_stride=self.ids_row_stride or self.top_k,
             weights_row_stride=self.weights_row_stride or self.top_k,
+            ep_world_size=self.ep_world_size,
+            ep_layout=(
+                "interleaved"
+                if not _is_ep_world_size(self.ep_world_size)
+                and self.ep_layout in ("interleaved", "contiguous")
+                else self.ep_layout
+            ),
         )
 
 
@@ -3036,15 +3047,52 @@ def compile_dynamic_route_plan(payload, ordinal):
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton
-    from b12x.moe._shared.routing import _route_topk_kernel
+    from b12x.moe._shared.routing import (
+        _route_topk_ep_local_kernel,
+        _route_topk_kernel,
+    )
     from ._tuning import MoeRouteQuery
 
     query = MoeRouteQuery(**dict(query_payload))
-    ROUTE_TUNING.validate_query(query, None)
+    route_contract_for_query(query).validate_query(query, None)
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     use_pdl = get_sm_version(ordinal) >= 120
     with torch.cuda.device(ordinal):
+        if query.ep_world_size > 1:
+            return _route_topk_ep_local_kernel.warmup(
+                getattr(torch, query.logits_dtype),
+                torch.float32,
+                torch.int32,
+                torch.float32,
+                torch.float32,
+                torch.float32,
+                torch.bool if query.has_image_mask else torch.float32,
+                query.logits_row_stride,
+                query.topk_row_stride,
+                query.ids_row_stride,
+                query.weights_row_stride,
+                1 if query.has_correction_bias else 0,
+                1 if query.has_image_correction_bias else 0,
+                1 if query.has_image_mask else 0,
+                query.routed_scaling_factor,
+                query.num_experts,
+                torch.int32,
+                torch.int32,
+                BLOCK_E=block_e,
+                TOP_K=query.top_k,
+                TOPK_BLOCK=topk_block,
+                RENORMALIZE=query.renormalize,
+                SCORE_FUNC=query.score_func,
+                HAS_CORRECTION_BIAS=query.has_correction_bias,
+                HAS_IMAGE_BIAS=query.has_image_correction_bias,
+                HAS_VALID_TOKENS=query.has_valid_tokens,
+                EP_WORLD_SIZE=query.ep_world_size,
+                EP_CONTIGUOUS=(query.ep_layout == "contiguous"),
+                USE_PDL=use_pdl,
+                num_warps=4 if block_e <= 512 else 8,
+                grid=(query.num_tokens,),
+            )
         return _route_topk_kernel.warmup(
             getattr(torch, query.logits_dtype),
             torch.float32,
@@ -3111,6 +3159,7 @@ class _RouteTopKState:
         image_correction_bias = kwargs.pop("image_correction_bias", None)
         image_mask = kwargs.pop("image_mask", None)
         num_valid_tokens = kwargs.pop("num_valid_tokens", None)
+        ep_rank = kwargs.pop("ep_rank", None)
         if (num_valid_tokens is not None) != self.query.has_valid_tokens:
             raise ValueError(
                 "valid-token count differs from the prepared route invocation"
@@ -3127,6 +3176,10 @@ class _RouteTopKState:
             raise ValueError(
                 "image routing controls differ from the prepared route invocation"
             )
+        if (ep_rank is not None) != (self.query.ep_world_size > 1):
+            raise ValueError(
+                "EP rank tensor presence differs from the prepared route invocation"
+            )
         route_topk(
             router_logits,
             topk_logits,
@@ -3139,6 +3192,9 @@ class _RouteTopKState:
             image_mask=image_mask,
             num_valid_tokens=num_valid_tokens,
             routed_scaling_factor=self.query.routed_scaling_factor,
+            ep_world_size=self.query.ep_world_size,
+            ep_layout=self.query.ep_layout,
+            ep_rank=ep_rank,
             _launcher=self.launcher,
             **kwargs,
         )
@@ -3183,24 +3239,25 @@ def plan_route_topk(
     if not isinstance(invocation, RouteTopKInvocation):
         raise TypeError("route_topk preparation requires RouteTopKInvocation")
     query = invocation.query()
+    contract = route_contract_for_query(query)
     declaration_invocation = FrozenMapping(declaration_invocation)
 
     def jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.moe.fused_moe._preparation:compile_route_topk",
-                ROUTE_TUNING.encode_query(query),
+                contract.encode_query(query),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, device):
-        launcher = compile_route_topk(ROUTE_TUNING.encode_query(query), device.ordinal)
+        launcher = compile_route_topk(contract.encode_query(query), device.ordinal)
         load_programs(launcher)
         return _RouteTopKState(query, launcher)
 
     return Plan(
-        contract=ROUTE_TUNING,
+        contract=contract,
         query=query,
         invocation=declaration_invocation,
         override=override,
