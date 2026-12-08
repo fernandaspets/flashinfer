@@ -183,7 +183,7 @@ class EpSlabLayout:
         combine_recv_bytes = _align_up(
             world_size * max_local_tokens * c_rec, _FLAG_ALIGN_BYTES
         )
-        flags_bytes = _FLAG_ALIGN_BYTES
+        flags_bytes = _align_up(2 * world_size * 8, _FLAG_ALIGN_BYTES)
 
         d_off = 0
         c_off = d_off + dispatch_recv_bytes
@@ -1433,6 +1433,7 @@ class _EpCombinePushLaunch:
             peer_slabs,
             epoch_state,
             arrived,
+            max_ep_tokens,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
@@ -1449,6 +1450,7 @@ class _EpCombinePushLaunch:
         peer_slabs: cute.Tensor,
         epoch_state: cute.Tensor,
         arrived: cute.Tensor,
+        max_ep_tokens: Int32,
     ) -> None:
         lay = self._layout
         tidx, _, _ = cute.arch.thread_idx()
@@ -1480,10 +1482,17 @@ class _EpCombinePushLaunch:
         for r in cutlass.range_constexpr(lay.world_size):
             if cutlass.const_expr(r != self._rank):
                 r_cnt = recv_counts[r].to(Int32)
-                r_off = recv_offsets[r].to(Int32)
+                r_off = cutlass.max(Int32(0), recv_offsets[r].to(Int32))
+                r_cnt_safe = cutlass.max(
+                    Int32(0),
+                    cutlass.min(
+                        cutlass.min(r_cnt, Int32(lay.max_local_tokens)),
+                        max_ep_tokens - r_off,
+                    ),
+                )
                 p_base = peer_slabs[r].to(Int64) + bank_off + peer_rank_off
                 i = Int32(bidx)
-                while i < r_cnt:
+                while i < r_cnt_safe:
                     src_row = ep_out_base + Int64(r_off + i) * row_stride_bf16
                     dst_rec = p_base + Int64(i) * Int64(lay.combine_record_bytes)
                     if cutlass.const_expr(lay.combine_codec == "mxfp8"):
@@ -1604,7 +1613,16 @@ class _EpCombinePushLaunch:
                             + bank_off
                             + Int64(lay.combine_flags_offset + self._rank * 8)
                         )
-                        cnt_r = recv_counts[r].to(Uint32)
+                        r_cnt = recv_counts[r].to(Int32)
+                        r_off = cutlass.max(Int32(0), recv_offsets[r].to(Int32))
+                        r_cnt_safe = cutlass.max(
+                            Int32(0),
+                            cutlass.min(
+                                cutlass.min(r_cnt, Int32(lay.max_local_tokens)),
+                                max_ep_tokens - r_off,
+                            ),
+                        )
+                        cnt_r = r_cnt_safe.to(Uint32)
                         _st_release_sys_global_u64(
                             flag_addr, _pack_u64_flag(gen, cnt_r)
                         )
@@ -1686,6 +1704,7 @@ class _EpCombineWaitReduceLaunch:
             epoch_state,
             arrived,
             max_local_tokens,
+            max_ep_tokens,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
@@ -1705,6 +1724,7 @@ class _EpCombineWaitReduceLaunch:
         epoch_state: cute.Tensor,
         arrived: cute.Tensor,
         max_local_tokens: Int32,
+        max_ep_tokens: Int32,
     ) -> None:
         lay = self._layout
         tidx, _, _ = cute.arch.thread_idx()
@@ -1803,6 +1823,7 @@ class _EpCombineWaitReduceLaunch:
                                     sw = sw + Int32(self._threads)
                 cute.arch.sync_threads()
 
+            has_local_ep = t < max_ep_tokens
             local_row = ep_out_base + Int64(t) * row_stride_bf16
             add_row = addend_base + Int64(t) * row_stride_bf16
             dst_row = out_base + Int64(t) * row_stride_bf16
@@ -1814,8 +1835,17 @@ class _EpCombineWaitReduceLaunch:
                 while v16 < Int32(vec16_count):
                     b_off0 = Int64(v16) * Int64(32)
                     b_off1 = b_off0 + Int64(16)
-                    l0, l1, l2, l3 = ld_global_v4_u32(local_row + b_off0)
-                    l4, l5, l6, l7 = ld_global_v4_u32(local_row + b_off1)
+                    l0 = Uint32(0)
+                    l1 = Uint32(0)
+                    l2 = Uint32(0)
+                    l3 = Uint32(0)
+                    l4 = Uint32(0)
+                    l5 = Uint32(0)
+                    l6 = Uint32(0)
+                    l7 = Uint32(0)
+                    if has_local_ep:
+                        l0, l1, l2, l3 = ld_global_v4_u32(local_row + b_off0)
+                        l4, l5, l6, l7 = ld_global_v4_u32(local_row + b_off1)
                     a0, a1 = unpack_bf16x2(l0)
                     a2, a3 = unpack_bf16x2(l1)
                     a4, a5 = unpack_bf16x2(l2)
@@ -1908,7 +1938,12 @@ class _EpCombineWaitReduceLaunch:
                 v = tid
                 while v < Int32(vec_count):
                     b_off = Int64(v) * Int64(16)
-                    l0, l1, l2, l3 = ld_global_v4_u32(local_row + b_off)
+                    l0 = Uint32(0)
+                    l1 = Uint32(0)
+                    l2 = Uint32(0)
+                    l3 = Uint32(0)
+                    if has_local_ep:
+                        l0, l1, l2, l3 = ld_global_v4_u32(local_row + b_off)
                     a0, a1 = unpack_bf16x2(l0)
                     a2, a3 = unpack_bf16x2(l1)
                     a4, a5 = unpack_bf16x2(l2)
