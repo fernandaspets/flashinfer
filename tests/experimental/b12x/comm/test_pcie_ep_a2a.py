@@ -600,9 +600,7 @@ def test_pcie_ep_a2a_live_4rank_loopback_and_cuda_graph(
         obj._recv_offsets = torch.zeros((world,), dtype=torch.int32, device=dev)
         obj._ep_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
         obj._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=dev)
-        obj._default_live_table = torch.arange(
-            m_cap + 1, dtype=torch.int32, device=dev
-        )
+        obj._default_live_table = torch.arange(m_cap + 1, dtype=torch.int32, device=dev)
         if dispatch_codec == "mxfp8":
             obj._ep_values = torch.zeros(
                 (max_ep, hidden), dtype=torch.float8_e4m3fn, device=dev
@@ -1606,7 +1604,9 @@ def _make_mock_cpu_ep(
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
     ep._arrived = torch.zeros((4 * lay.num_banks,), dtype=torch.uint32)
     ep._send_counts = torch.zeros((world_size,), dtype=torch.int32)
-    ep._send_peer_slot = torch.full((max_local_tokens, world_size), -1, dtype=torch.int32)
+    ep._send_peer_slot = torch.full(
+        (max_local_tokens, world_size), -1, dtype=torch.int32
+    )
     ep._send_route_meta = torch.zeros(
         (world_size, max_local_tokens, lay.route_words), dtype=torch.uint32
     )
@@ -1636,22 +1636,34 @@ def test_pcie_ep_a2a_split_overlap_default_m_loc_and_hetero_combine_wait(monkeyp
     monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
     monkeypatch.setattr(
-        mod, "_get_compiled_route_plan", lambda **_kw: (lambda *a: captured.setdefault("route", a))
+        mod,
+        "_get_compiled_route_plan",
+        lambda **_kw: (lambda *a: captured.setdefault("route", a)),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_dispatch_push", lambda **_kw: (lambda *a: captured.setdefault("dpush", a))
+        mod,
+        "_get_compiled_dispatch_push",
+        lambda **_kw: (lambda *a: captured.setdefault("dpush", a)),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_dispatch_wait", lambda **_kw: (lambda *a: captured.setdefault("dwait", a))
+        mod,
+        "_get_compiled_dispatch_wait",
+        lambda **_kw: (lambda *a: captured.setdefault("dwait", a)),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_combine_push", lambda **_kw: (lambda *a: captured.setdefault("cpush", a))
+        mod,
+        "_get_compiled_combine_push",
+        lambda **_kw: (lambda *a: captured.setdefault("cpush", a)),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_combine_wait", lambda **_kw: (lambda *a: captured.setdefault("cwait", a))
+        mod,
+        "_get_compiled_combine_wait",
+        lambda **_kw: (lambda *a: captured.setdefault("cwait", a)),
     )
 
-    ep = _make_mock_cpu_ep(world_size=4, rank=1, max_local_tokens=128, hidden_size=256, topk=6)
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=1, max_local_tokens=128, hidden_size=256, topk=6
+    )
     m_small = 8
     x = torch.zeros((m_small, 256), dtype=torch.bfloat16)
     ids = torch.zeros((m_small, 6), dtype=torch.int32)
@@ -1689,22 +1701,34 @@ def test_pcie_ep_a2a_capture_safety_stream_normalization_and_operand_validation(
     monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
     monkeypatch.setattr(
-        mod, "_get_compiled_route_plan", lambda **_kw: (lambda *a: seen_streams.append(a[-1]))
+        mod,
+        "_get_compiled_route_plan",
+        lambda **_kw: (lambda *a: seen_streams.append(a[-1])),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_dispatch_push", lambda **_kw: (lambda *a: seen_streams.append(a[-1]))
+        mod,
+        "_get_compiled_dispatch_push",
+        lambda **_kw: (lambda *a: seen_streams.append(a[-1])),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_dispatch_wait", lambda **_kw: (lambda *a: seen_streams.append(a[-1]))
+        mod,
+        "_get_compiled_dispatch_wait",
+        lambda **_kw: (lambda *a: seen_streams.append(a[-1])),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_combine_push", lambda **_kw: (lambda *a: seen_streams.append(a[-1]))
+        mod,
+        "_get_compiled_combine_push",
+        lambda **_kw: (lambda *a: seen_streams.append(a[-1])),
     )
     monkeypatch.setattr(
-        mod, "_get_compiled_combine_wait", lambda **_kw: (lambda *a: seen_streams.append(a[-1]))
+        mod,
+        "_get_compiled_combine_wait",
+        lambda **_kw: (lambda *a: seen_streams.append(a[-1])),
     )
 
-    ep = _make_mock_cpu_ep(world_size=4, rank=0, max_local_tokens=64, hidden_size=256, topk=6)
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=0, max_local_tokens=64, hidden_size=256, topk=6
+    )
 
     # Preallocated _default_live_table returns zero-alloc views for every m_loc in 0..max_local.
     assert not hasattr(ep, "_default_live_by_m")
@@ -1750,16 +1774,24 @@ def test_pcie_ep_a2a_capture_safety_stream_normalization_and_operand_validation(
         ep.dispatch_start(torch.zeros((256, 8), dtype=torch.bfloat16).t(), ids, ws)
     with pytest.raises(ValueError, match="topk_weights must have shape"):
         ep.dispatch_start(x, ids, torch.ones((4, 6), dtype=torch.float32))
-    with pytest.raises(ValueError, match="live_local_tokens must have dtype torch.int32"):
-        ep.dispatch_start(x, ids, ws, live_local_tokens=torch.tensor([8], dtype=torch.int64))
+    with pytest.raises(
+        ValueError, match="live_local_tokens must have dtype torch.int32"
+    ):
+        ep.dispatch_start(
+            x, ids, ws, live_local_tokens=torch.tensor([8], dtype=torch.int64)
+        )
     with pytest.raises(ValueError, match="ep_out must have dtype torch.bfloat16"):
         ep.combine_start(ep_out.float())
     with pytest.raises(ValueError, match="out must have shape"):
-        ep.combine_wait(ep_out, out=torch.zeros((4, 256), dtype=torch.bfloat16), max_local_tokens=8)
+        ep.combine_wait(
+            ep_out, out=torch.zeros((4, 256), dtype=torch.bfloat16), max_local_tokens=8
+        )
 
     # combine_wait must reject out=None during CUDA graph capture.
     monkeypatch.setattr(mod, "_is_current_stream_capturing", lambda _dev: True)
-    with pytest.raises(RuntimeError, match="CUDA graph capture requires a caller-owned `out`"):
+    with pytest.raises(
+        RuntimeError, match="CUDA graph capture requires a caller-owned `out`"
+    ):
         ep.combine_wait(ep_out, max_local_tokens=8)
     # With caller-owned out, combine_wait succeeds during capture.
     out_buf = torch.zeros((8, 256), dtype=torch.bfloat16)
@@ -1767,7 +1799,9 @@ def test_pcie_ep_a2a_capture_safety_stream_normalization_and_operand_validation(
 
     # reset_state must reject CUDA graph capture when on CUDA.
     ep.device = torch.device("cuda", 0)
-    with pytest.raises(RuntimeError, match="cannot be called during CUDA graph capture"):
+    with pytest.raises(
+        RuntimeError, match="cannot be called during CUDA graph capture"
+    ):
         ep.reset_state()
 
 
@@ -1785,7 +1819,9 @@ def test_pcie_ep_a2a_init_contract_validation_and_rollback(monkeypatch):
     monkeypatch.setattr(
         mod.PCIeOneshotAllReduce,
         "_allocate_shared_buffer",
-        staticmethod(lambda *a, **kw: alloc_called.__setitem__("n", alloc_called["n"] + 1)),
+        staticmethod(
+            lambda *a, **kw: alloc_called.__setitem__("n", alloc_called["n"] + 1)
+        ),
     )
     with pytest.raises(ValueError, match="local_experts"):
         mod.PCIeEpAllToAll(
@@ -2039,14 +2075,14 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             Int32(32),
             stream,
         )
-        m_cp = re.search(
-            r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_6\];", ptx_cp
-        )
+        m_cp = re.search(r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_6\];", ptx_cp)
         assert m_cp is not None, "missing max_ep_tokens param_6 in _EpCombinePushLaunch"
         cp_reg = re.escape(m_cp.group(1))
         # 3 remote peers x (push loop + flag publish) = 6 subtractions of (max_ep_tokens - r_off).
         sub_uses = re.findall(rf"sub\.s32\s+%r\d+,\s+{cp_reg},\s+%r\d+;", ptx_cp)
-        assert len(sub_uses) >= 6, f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
+        assert len(sub_uses) >= 6, (
+            f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
+        )
 
         # _EpCombineWaitReduceLaunch must take max_ep_tokens as kernel param_9 and
         # branch around the local ep_out ld.global.v4.u32 when t >= max_ep_tokens.
@@ -2068,14 +2104,17 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
                 Int32(32),
                 stream,
             )
-            m_cw = re.search(
-                r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_9\];", ptx_cw
+            m_cw = re.search(r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_9\];", ptx_cw)
+            assert m_cw is not None, (
+                "missing max_ep_tokens param_9 in _EpCombineWaitReduceLaunch"
             )
-            assert m_cw is not None, "missing max_ep_tokens param_9 in _EpCombineWaitReduceLaunch"
             cw_reg = re.escape(m_cw.group(1))
-            assert re.search(
-                rf"setp\.(?:ge|lt)\.s32\s+%p\d+,\s+%r\d+,\s+{cw_reg};", ptx_cw
-            ) is not None, "expected t vs max_ep_tokens predicate in combine_wait"
+            assert (
+                re.search(
+                    rf"setp\.(?:ge|lt)\.s32\s+%p\d+,\s+%r\d+,\s+{cw_reg};", ptx_cw
+                )
+                is not None
+            ), "expected t vs max_ep_tokens predicate in combine_wait"
             cw_lines = ptx_cw.splitlines()
             first_ld_idx = next(
                 i for i, line in enumerate(cw_lines) if "ld.global.v4.u32" in line
@@ -2242,10 +2281,14 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
-        obj._arrived = torch.zeros((4 * layout.num_banks,), dtype=torch.uint32, device=dev)
+        obj._arrived = torch.zeros(
+            (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+        )
         max_ep_cap = world * m_cap
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
-        obj._send_peer_slot = torch.full((m_cap, world), -1, dtype=torch.int32, device=dev)
+        obj._send_peer_slot = torch.full(
+            (m_cap, world), -1, dtype=torch.int32, device=dev
+        )
         obj._send_route_meta = torch.zeros(
             (world, m_cap, layout.route_words), dtype=torch.uint32, device=dev
         )
@@ -2279,7 +2322,10 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
     torch.cuda.synchronize()
 
     # Every token on rank r routes to local expert r and remote peer (r + 1) % world.
-    xs = [torch.ones((m_loc, hidden), dtype=torch.bfloat16, device=dev) for _ in range(world)]
+    xs = [
+        torch.ones((m_loc, hidden), dtype=torch.bfloat16, device=dev)
+        for _ in range(world)
+    ]
     adds = [
         torch.full((m_loc, hidden), 0.25, dtype=torch.bfloat16, device=dev)
         for _ in range(world)
@@ -2304,7 +2350,9 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
     for trunc_ep in (8, 0):
         for use_addend in (True, False):
             for r in range(world):
-                ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+                ranks[r].dispatch_start(
+                    xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc
+                )
             max_eps = [trunc_ep if r == 0 else world * m_loc for r in range(world)]
             disps = [
                 ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=max_eps[r])
@@ -2318,7 +2366,9 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
             ep_outs = [
                 torch.full((trunc_ep, hidden), 2.0, dtype=torch.bfloat16, device=dev)
                 if r == 0
-                else torch.full((max_eps[r], hidden), 1.0, dtype=torch.bfloat16, device=dev)
+                else torch.full(
+                    (max_eps[r], hidden), 1.0, dtype=torch.bfloat16, device=dev
+                )
                 for r in range(world)
             ]
             for r in range(world):
@@ -2366,7 +2416,9 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
     ep_four = torch.full((world * m_loc, hidden), 4.0, dtype=torch.bfloat16, device=dev)
     for _ in range(2):
         for r in range(world):
-            ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+            ranks[r].dispatch_start(
+                xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc
+            )
         for r in range(world):
             ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=world * m_loc)
         for r in range(world):
@@ -2380,7 +2432,9 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
     ep_zero = torch.zeros((world * m_loc, hidden), dtype=torch.bfloat16, device=dev)
     for comb_ep_rank1, expected_slots in ((20, 4), (0, 0)):
         for r in range(world):
-            ranks[r].dispatch_start(xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc)
+            ranks[r].dispatch_start(
+                xs[r], ids_list[r], w_list[r], max_local_tokens=m_loc
+            )
         disps = [
             ranks[r].dispatch_wait(max_local_tokens=m_loc, max_ep_tokens=world * m_loc)
             for r in range(world)
@@ -2446,7 +2500,9 @@ def _gloo_ep_reset_worker(rank: int, world: int, port: int, q) -> None:
             def cudaMemset(self, ptr: int, value: int, count: int) -> None:
                 events.append(f"memset:{hex(ptr)}:{value}:{count}")
 
-        ep = _make_mock_cpu_ep(world_size=world, rank=rank, max_local_tokens=16, hidden_size=128, topk=2)
+        ep = _make_mock_cpu_ep(
+            world_size=world, rank=rank, max_local_tokens=16, hidden_size=128, topk=2
+        )
         ep.group = dist.group.WORLD
         ep._ipc = _RecIPC()
         local_ptr = 0x5000 + rank
@@ -2509,13 +2565,23 @@ def _multigpu_ep_a2a_expert_fn(
 
 
 def _multigpu_ep_a2a_make_inputs(
-    *, step: int, world_size: int, m_rows: int, hidden: int, total_experts: int, topk: int
+    *,
+    step: int,
+    world_size: int,
+    m_rows: int,
+    hidden: int,
+    total_experts: int,
+    topk: int,
 ):
     gen = torch.Generator(device="cpu").manual_seed(20260 + step * 97)
     xs, adds, ids_list, w_list = [], [], [], []
     for _ in range(world_size):
-        x = (torch.randn((m_rows, hidden), dtype=torch.bfloat16, generator=gen) * 0.5).contiguous()
-        add = (torch.randn((m_rows, hidden), dtype=torch.bfloat16, generator=gen) * 0.2).contiguous()
+        x = (
+            torch.randn((m_rows, hidden), dtype=torch.bfloat16, generator=gen) * 0.5
+        ).contiguous()
+        add = (
+            torch.randn((m_rows, hidden), dtype=torch.bfloat16, generator=gen) * 0.2
+        ).contiguous()
         scores = torch.randn((m_rows, total_experts), generator=gen)
         tv, ti = torch.topk(scores, topk, dim=-1)
         ids = ti.to(torch.int32).contiguous()
@@ -2586,7 +2652,9 @@ def _multigpu_ep_a2a_worker(
                 )
             valid = (res.topk_ids >= 0).float()
             scale = (
-                valid * res.topk_weights * (1.0 + 0.01 * res.topk_ids.clamp(min=0).float())
+                valid
+                * res.topk_weights
+                * (1.0 + 0.01 * res.topk_ids.clamp(min=0).float())
             ).sum(dim=-1, keepdim=True)
             return (x_f * scale).to(torch.bfloat16).contiguous()
 
@@ -2647,7 +2715,9 @@ def _multigpu_ep_a2a_worker(
             cos = torch.nn.functional.cosine_similarity(
                 out.float().reshape(-1), ref_r.float().reshape(-1), dim=0
             ).item()
-            assert cos >= min_cos, f"multigpu eager step={step} rank={rank} cos={cos:.6f}"
+            assert cos >= min_cos, (
+                f"multigpu eager step={step} rank={rank} cos={cos:.6f}"
+            )
             if dispatch_codec == "bf16" and combine_codec == "bf16":
                 assert torch.allclose(out, ref_r, atol=1e-2, rtol=1e-2)
 
@@ -2778,8 +2848,12 @@ def _multigpu_ep_a2a_worker(
 
         # Phase 4: Intentional peer truncation must surface overflow_tokens > 0 and never
         # accumulate stale combine payloads from prior bank rounds.
-        ids_remote = torch.full((m_small, topk), (rank + 1) % world_size, dtype=torch.int32, device=device)
-        w_remote = torch.full((m_small, topk), 1.0 / topk, dtype=torch.float32, device=device)
+        ids_remote = torch.full(
+            (m_small, topk), (rank + 1) % world_size, dtype=torch.int32, device=device
+        )
+        w_remote = torch.full(
+            (m_small, topk), 1.0 / topk, dtype=torch.float32, device=device
+        )
         x_ones = torch.ones((m_small, hidden), dtype=torch.bfloat16, device=device)
         ep_out_four = torch.full(
             (world_size * m_small, hidden), 4.0, dtype=torch.bfloat16, device=device
@@ -2787,12 +2861,22 @@ def _multigpu_ep_a2a_worker(
         # Prime both banks' combine_recv slabs with 4.0.
         for _ in range(2):
             ep.dispatch(x_ones, ids_remote, w_remote)
-            ep.combine(ep_out_four, max_local_tokens=m_small, max_ep_tokens=world_size * m_small)
+            ep.combine(
+                ep_out_four,
+                max_local_tokens=m_small,
+                max_ep_tokens=world_size * m_small,
+            )
         # Truncate all remote peer tokens (max_ep_tokens == m_small == local count).
         res_trunc = ep.dispatch(
-            x_ones, ids_remote, w_remote, max_local_tokens=m_small, max_ep_tokens=m_small
+            x_ones,
+            ids_remote,
+            w_remote,
+            max_local_tokens=m_small,
+            max_ep_tokens=m_small,
         )
-        ep_out_zero = torch.zeros((m_small, hidden), dtype=torch.bfloat16, device=device)
+        ep_out_zero = torch.zeros(
+            (m_small, hidden), dtype=torch.bfloat16, device=device
+        )
         out_trunc = ep.combine(
             ep_out_zero, max_local_tokens=m_small, max_ep_tokens=m_small
         )
@@ -2807,7 +2891,9 @@ def _multigpu_ep_a2a_worker(
         ids_lt[:, 1] = (rank + 1) % world_size
         w_lt = torch.zeros((m_small, topk), dtype=torch.float32, device=device)
         w_lt[:, :2] = 0.5
-        add_lt = torch.full((m_small, hidden), 0.25, dtype=torch.bfloat16, device=device)
+        add_lt = torch.full(
+            (m_small, hidden), 0.25, dtype=torch.bfloat16, device=device
+        )
         for trunc_ep in (m_small // 2, 0):
             my_max_ep = trunc_ep if rank == 0 else world_size * m_small
             res_lt = ep.dispatch(
@@ -2821,7 +2907,9 @@ def _multigpu_ep_a2a_worker(
                 assert res_lt.values.shape == (trunc_ep, hidden)
                 assert int(res_lt.num_valid_tokens.item()) == trunc_ep
                 assert int(res_lt.recv_counts[0].item()) == trunc_ep
-                assert int(res_lt.overflow_tokens.item()) == (m_small - trunc_ep) + m_small
+                assert (
+                    int(res_lt.overflow_tokens.item()) == (m_small - trunc_ep) + m_small
+                )
                 ep_out_lt = torch.full(
                     (trunc_ep, hidden), 2.0, dtype=torch.bfloat16, device=device
                 )
