@@ -17,6 +17,7 @@ Provides ``PCIeEpAllToAll`` (exported as ``b12x.comm.pcie.EpAllToAll``):
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
 from typing import Optional
@@ -31,6 +32,8 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import (
+    cuda_stream_from_int_or_current,
+    cuda_stream_to_int,
     current_cuda_stream,
     get_visible_sm_count,
     require_min_compute_sms,
@@ -62,13 +65,40 @@ from .pcie_oneshot import (
     _ABANDONED_PCIE_RUNTIME_QUARANTINE,
     PCIeOneshotAllReduce,
     _coordinated_close_channels,
+    _cuda_device_index,
+    _finish_collective_runtime_setup,
+    _is_current_stream_capturing,
+    _normalize_device,
     _OwnedSharedBuffer,
     _raise_local_cleanup_errors,
+    _require_collective_contract,
 )
 
 
 _DEFAULT_PUSH_CTAS = 128
 _DEFAULT_WAIT_CTAS = 128
+
+
+def _cuda_device_context(device: torch.device):
+    if device.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def _resolve_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    if device.type == "cuda" and torch.cuda.is_available():
+        return int(_cuda_device_index(device))
+    return 0
+
+
+def _resolve_cu_stream(stream: object | None) -> cuda.CUstream:
+    if stream is None:
+        return current_cuda_stream()
+    if isinstance(stream, cuda.CUstream):
+        return stream
+    return cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
 
 
 def _resolve_default_ctas(
@@ -98,6 +128,7 @@ class EpDispatchResult:
     send_counts: torch.Tensor
     send_peer_slot: torch.Tensor
     dispatch_codec: str
+    overflow_tokens: Optional[torch.Tensor] = None
 
 
 class PCIeEpAllToAll:
@@ -127,12 +158,16 @@ class PCIeEpAllToAll:
         self.group = group
         self.world_size = int(dist.get_world_size(group=group))
         self.rank = int(dist.get_rank(group=group))
-        self.device = (
-            torch.device(f"cuda:{device}")
-            if isinstance(device, int)
-            else torch.device(device)
-        )
+        self.device = _normalize_device(device)
+        if self.device.type != "cuda":
+            raise ValueError(
+                f"PCIeEpAllToAll requires a CUDA device, got {self.device}"
+            )
         self.local_experts = int(local_experts)
+        if not 1 <= self.local_experts <= 32768:
+            raise ValueError(
+                f"local_experts must be in 1..32768, got {self.local_experts}"
+            )
         self.total_experts = self.local_experts * self.world_size
         self.expert_layout = expert_layout
         self.interleaved = expert_layout == "interleaved"
@@ -159,8 +194,28 @@ class PCIeEpAllToAll:
         self._coordinated_close_complete = False
         self._owned_buffers: list[_OwnedSharedBuffer] = []
         self._shared_slab: Optional[_OwnedSharedBuffer] = None
+        self._local_slab_ptr_int = 0
+        self._last_dispatch_m_loc: Optional[int] = None
+        self._last_dispatch_max_ep: Optional[int] = None
 
-        with torch.cuda.device(self.device):
+        _require_collective_contract(
+            owner="PCIe EP all-to-all",
+            exchange_group=group,
+            contract=(
+                "pcie_ep_a2a",
+                self.world_size,
+                self.layout.max_local_tokens,
+                self.layout.hidden_size,
+                self.local_experts,
+                self.layout.topk,
+                self.layout.dispatch_codec,
+                self.layout.combine_codec,
+                self.expert_layout,
+                self.layout.num_banks,
+            ),
+        )
+
+        with _cuda_device_context(self.device):
             self._shared_slab = PCIeOneshotAllReduce._allocate_shared_buffer(
                 group,
                 self.layout.total_slab_bytes,
@@ -168,103 +223,160 @@ class PCIeEpAllToAll:
                 ipc=self._ipc,
             )
             self._owned_buffers = [self._shared_slab]
-            self._peer_ptrs = torch.tensor(
-                [int(ptr) for ptr in self._shared_slab.peer_ptrs],
-                dtype=torch.int64,
-                device=self.device,
-            )
-            self._local_slab_ptr_int = int(self._shared_slab.local_ptr)
+            local_error: BaseException | None = None
+            try:
+                self._init_runtime_tensors()
+            except Exception as exc:
+                local_error = exc
 
-            # Device-side monotonic epoch counters [disp_push, disp_wait, comb_push, comb_wait]
-            # initialized to 1 (0 is reserved as unarrived sentinel).
-            self._epoch_state = torch.ones((4,), dtype=torch.uint32, device=self.device)
-            self._arrived = torch.zeros(
-                (4 * self.layout.num_banks,), dtype=torch.uint32, device=self.device
+            def _detach_shared_ownership() -> None:
+                self._owned_buffers.clear()
+                self._shared_slab = None
+                self._local_slab_ptr_int = 0
+                self._closed = True
+
+            _finish_collective_runtime_setup(
+                owner="PCIe EP all-to-all",
+                exchange_group=group,
+                ipc=self._ipc,
+                shared=self._shared_slab,
+                local_error=local_error,
+                detach_shared_ownership=_detach_shared_ownership,
             )
 
-            m_loc = self.layout.max_local_tokens
-            max_ep = self.world_size * m_loc
-            self._send_counts = torch.zeros(
-                (self.world_size,), dtype=torch.int32, device=self.device
-            )
-            self._send_tok_idx = torch.zeros(
-                (self.world_size, m_loc), dtype=torch.int32, device=self.device
-            )
-            self._send_peer_slot = torch.full(
-                (m_loc, self.world_size), -1, dtype=torch.int32, device=self.device
-            )
-            self._send_route_meta = torch.zeros(
-                (self.world_size, m_loc, self.layout.route_words),
-                dtype=torch.uint32,
-                device=self.device,
-            )
-            self._recv_counts = torch.zeros(
-                (self.world_size,), dtype=torch.int32, device=self.device
-            )
-            self._recv_offsets = torch.zeros(
-                (self.world_size,), dtype=torch.int32, device=self.device
-            )
-            self._ep_valid_tokens = torch.zeros(
-                (1,), dtype=torch.int32, device=self.device
-            )
-            self._default_live_local = torch.tensor(
-                [m_loc], dtype=torch.int32, device=self.device
-            )
-            self._default_live_by_m: dict[int, torch.Tensor] = {
-                m_loc: self._default_live_local
-            }
+    def _init_runtime_tensors(self) -> None:
+        assert self._shared_slab is not None
+        self._peer_ptrs = torch.tensor(
+            [int(ptr) for ptr in self._shared_slab.peer_ptrs],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._local_slab_ptr_int = int(self._shared_slab.local_ptr)
 
-            if dispatch_codec == "mxfp8":
-                self._ep_values = torch.empty(
-                    (max_ep, hidden_size), dtype=torch.float8_e4m3fn, device=self.device
-                )
-                self._ep_scales: Optional[torch.Tensor] = torch.empty(
-                    (max_ep, hidden_size // 32), dtype=torch.uint8, device=self.device
-                )
-            else:
-                self._ep_values = torch.empty(
-                    (max_ep, hidden_size), dtype=torch.bfloat16, device=self.device
-                )
-                self._ep_scales = None
+        # Device-side monotonic epoch counters [disp_push, disp_wait, comb_push, comb_wait]
+        # initialized to 1 (0 is reserved as unarrived sentinel).
+        self._epoch_state = torch.ones((4,), dtype=torch.uint32, device=self.device)
+        self._arrived = torch.zeros(
+            (4 * self.layout.num_banks,), dtype=torch.uint32, device=self.device
+        )
 
-            self._ep_topk_ids = torch.full(
-                (max_ep, topk), -1, dtype=torch.int32, device=self.device
+        m_loc = self.layout.max_local_tokens
+        max_ep = self.world_size * m_loc
+        hidden_size = self.layout.hidden_size
+        topk = self.layout.topk
+        self._send_counts = torch.zeros(
+            (self.world_size,), dtype=torch.int32, device=self.device
+        )
+        self._send_peer_slot = torch.full(
+            (m_loc, self.world_size), -1, dtype=torch.int32, device=self.device
+        )
+        self._send_route_meta = torch.zeros(
+            (self.world_size, m_loc, self.layout.route_words),
+            dtype=torch.uint32,
+            device=self.device,
+        )
+        self._recv_counts = torch.zeros(
+            (self.world_size,), dtype=torch.int32, device=self.device
+        )
+        self._recv_offsets = torch.zeros(
+            (self.world_size,), dtype=torch.int32, device=self.device
+        )
+        self._ep_valid_tokens = torch.zeros(
+            (1,), dtype=torch.int32, device=self.device
+        )
+        self._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self._default_live_table = torch.arange(
+            m_loc + 1, dtype=torch.int32, device=self.device
+        )
+
+        if self.layout.dispatch_codec == "mxfp8":
+            self._ep_values = torch.zeros(
+                (max_ep, hidden_size), dtype=torch.float8_e4m3fn, device=self.device
             )
-            self._ep_topk_weights = torch.zeros(
-                (max_ep, topk), dtype=torch.float32, device=self.device
+            self._ep_scales: Optional[torch.Tensor] = torch.zeros(
+                (max_ep, hidden_size // 32), dtype=torch.uint8, device=self.device
             )
-            self._dummy_scale = torch.empty((1,), dtype=torch.uint8, device=self.device)
+        else:
+            self._ep_values = torch.zeros(
+                (max_ep, hidden_size), dtype=torch.bfloat16, device=self.device
+            )
+            self._ep_scales = None
+
+        self._ep_topk_ids = torch.full(
+            (max_ep, topk), -1, dtype=torch.int32, device=self.device
+        )
+        self._ep_topk_weights = torch.zeros(
+            (max_ep, topk), dtype=torch.float32, device=self.device
+        )
+        self._dummy_scale = torch.zeros((1,), dtype=torch.uint8, device=self.device)
 
     @property
     def slab_bytes(self) -> int:
         return self.layout.total_slab_bytes
 
     def reset_state(self) -> None:
-        """Reset epoch counters, IPC flags, and scratch tensors to post-init state."""
+        """Reset epoch counters, IPC flags, and scratch tensors collectively across ranks.
+
+        Synchronizes the device and runs distributed barriers before and after
+        zeroing so in-flight BAR1 writes drain first and no peer can publish
+        ``gen=1`` before every rank's IPC slab is cleared.
+        """
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
-        self._epoch_state.fill_(1)
-        self._arrived.zero_()
-        self._send_counts.zero_()
-        self._send_tok_idx.zero_()
-        self._send_peer_slot.fill_(-1)
-        self._send_route_meta.zero_()
-        self._recv_counts.zero_()
-        self._recv_offsets.zero_()
-        self._ep_valid_tokens.zero_()
-        self._ep_topk_ids.fill_(-1)
-        self._ep_topk_weights.zero_()
-        if self._ipc is not None and self._shared_slab is not None:
-            self._ipc.cudaMemset(
-                self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
+        device = getattr(self, "device", torch.device("cpu"))
+        if device.type == "cuda" and _is_current_stream_capturing(device):
+            raise RuntimeError(
+                "PCIeEpAllToAll.reset_state() cannot be called during CUDA graph capture"
             )
+        group = getattr(self, "group", None)
+        if (
+            group is None
+            and getattr(self, "world_size", 1) > 1
+            and dist.is_initialized()
+        ):
+            group = dist.group.WORLD
+
+        def _barrier() -> None:
+            if group is None:
+                return
+            if device.type == "cuda":
+                dist.barrier(group=group, device_ids=[_resolve_device_index(device)])
+            else:
+                dist.barrier(group=group)
+
+        with _cuda_device_context(device):
+            if device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(device)
+            _barrier()
+
+            self._epoch_state.fill_(1)
+            self._arrived.zero_()
+            self._send_counts.zero_()
+            self._send_peer_slot.fill_(-1)
+            self._send_route_meta.zero_()
+            self._recv_counts.zero_()
+            self._recv_offsets.zero_()
+            self._ep_valid_tokens.zero_()
+            if hasattr(self, "_ep_overflow"):
+                self._ep_overflow.zero_()
+            self._ep_topk_ids.fill_(-1)
+            self._ep_topk_weights.zero_()
+            self._last_dispatch_m_loc = None
+            self._last_dispatch_max_ep = None
+            if self._ipc is not None and self._shared_slab is not None:
+                self._ipc.cudaMemset(
+                    self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
+                )
+
+            if device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(device)
+            _barrier()
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges of zero-initialized disposable scratch."""
         tensors = [
             self._arrived,
             self._send_counts,
-            self._send_tok_idx,
             self._send_route_meta,
             self._recv_counts,
             self._recv_offsets,
@@ -273,6 +385,8 @@ class PCIeEpAllToAll:
             self._ep_topk_weights,
             self._dummy_scale,
         ]
+        if hasattr(self, "_ep_overflow"):
+            tensors.append(self._ep_overflow)
         if self._ep_scales is not None:
             tensors.append(self._ep_scales)
         return tuple(
@@ -282,29 +396,30 @@ class PCIeEpAllToAll:
         )
 
     def _compile_all(self, *, has_addend: bool = False) -> None:
-        _get_compiled_route_plan(
-            world_size=self.world_size,
-            my_rank=self.rank,
-            local_experts=self.local_experts,
-            topk=self.layout.topk,
-            interleaved=self.interleaved,
-            device=self.device,
-        )
-        _get_compiled_dispatch_push(
-            layout=self.layout, my_rank=self.rank, device=self.device
-        )
-        _get_compiled_dispatch_wait(
-            layout=self.layout, my_rank=self.rank, device=self.device
-        )
-        _get_compiled_combine_push(
-            layout=self.layout, my_rank=self.rank, device=self.device
-        )
-        _get_compiled_combine_wait(
-            layout=self.layout,
-            my_rank=self.rank,
-            has_addend=has_addend,
-            device=self.device,
-        )
+        with _cuda_device_context(self.device):
+            _get_compiled_route_plan(
+                world_size=self.world_size,
+                my_rank=self.rank,
+                local_experts=self.local_experts,
+                topk=self.layout.topk,
+                interleaved=self.interleaved,
+                device=self.device,
+            )
+            _get_compiled_dispatch_push(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            _get_compiled_dispatch_wait(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            _get_compiled_combine_push(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            _get_compiled_combine_wait(
+                layout=self.layout,
+                my_rank=self.rank,
+                has_addend=has_addend,
+                device=self.device,
+            )
 
     def prime(self, *, has_addend: bool = False) -> None:
         """Compile all five SM120 CuTe kernels ahead of CUDA graph capture."""
@@ -332,20 +447,90 @@ class PCIeEpAllToAll:
             raise ValueError(f"max_ep_tokens {max_ep} out of range [0, {max_cap}]")
         return max_ep
 
+    def _validate_2d_tensor(
+        self,
+        tensor: torch.Tensor,
+        *,
+        name: str,
+        dtype: torch.dtype,
+        min_rows: int,
+        cols: int,
+        align: int,
+    ) -> None:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor)!r}")
+        if tensor.ndim != 2:
+            raise ValueError(f"{name} must be 2D, got shape {tuple(tensor.shape)}")
+        if tensor.dtype != dtype:
+            raise ValueError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+        if tensor.device != self.device:
+            raise ValueError(
+                f"{name} must be on device {self.device}, got {tensor.device}"
+            )
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        if int(tensor.shape[1]) != cols or int(tensor.shape[0]) < min_rows:
+            raise ValueError(
+                f"{name} must have shape (>={min_rows}, {cols}), got {tuple(tensor.shape)}"
+            )
+        if min_rows > 0 and tensor.data_ptr() % align != 0:
+            raise ValueError(
+                f"{name} data pointer must be {align}-byte aligned, got {hex(tensor.data_ptr())}"
+            )
+
+    def _validate_live_local_tokens(self, live_local_tokens: torch.Tensor) -> None:
+        if not isinstance(live_local_tokens, torch.Tensor):
+            raise TypeError(
+                f"live_local_tokens must be a torch.Tensor, got {type(live_local_tokens)!r}"
+            )
+        if live_local_tokens.dtype != torch.int32:
+            raise ValueError(
+                f"live_local_tokens must have dtype torch.int32, got {live_local_tokens.dtype}"
+            )
+        if live_local_tokens.device != self.device:
+            raise ValueError(
+                f"live_local_tokens must be on device {self.device}, got {live_local_tokens.device}"
+            )
+        if not live_local_tokens.is_contiguous():
+            raise ValueError("live_local_tokens must be contiguous")
+        if live_local_tokens.ndim > 1 or live_local_tokens.numel() != 1:
+            raise ValueError(
+                f"live_local_tokens must be a 1-element tensor, got shape {tuple(live_local_tokens.shape)}"
+            )
+        if live_local_tokens.data_ptr() % 4 != 0:
+            raise ValueError("live_local_tokens data pointer must be 4-byte aligned")
+
     def _resolve_live_local(
         self, m_loc: int, live_local_tokens: Optional[torch.Tensor]
     ) -> torch.Tensor:
         if live_local_tokens is not None:
+            self._validate_live_local_tokens(live_local_tokens)
             return live_local_tokens
-        cache = getattr(self, "_default_live_by_m", None)
-        if cache is None:
-            cache = {self.layout.max_local_tokens: self._default_live_local}
-            self._default_live_by_m = cache
-        cached = cache.get(m_loc)
-        if cached is None:
-            cached = torch.tensor([m_loc], dtype=torch.int32, device=self.device)
-            cache[m_loc] = cached
-        return cached
+        return self._default_live_table[m_loc : m_loc + 1]
+
+    def _infer_combine_m_loc(
+        self,
+        ep_out: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor],
+        addend: Optional[torch.Tensor],
+        max_local_tokens: Optional[int],
+    ) -> int:
+        if max_local_tokens is not None:
+            return self._resolve_m_loc(max_local_tokens)
+        if out is not None:
+            return self._resolve_m_loc(int(out.shape[0]))
+        if addend is not None:
+            return self._resolve_m_loc(int(addend.shape[0]))
+        last_m = getattr(self, "_last_dispatch_m_loc", None)
+        if last_m is not None:
+            return self._resolve_m_loc(last_m)
+        inferred = (
+            int(ep_out.shape[0]) // self.world_size
+            if int(ep_out.shape[0]) % self.world_size == 0
+            else self.layout.max_local_tokens
+        )
+        return self._resolve_m_loc(inferred)
 
     def dispatch_start(
         self,
@@ -360,54 +545,162 @@ class PCIeEpAllToAll:
         """Plan deduplicated routes and push local tokens to peers on ``stream``."""
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
-        compiled_route = _get_compiled_route_plan(
-            world_size=self.world_size,
-            my_rank=self.rank,
-            local_experts=self.local_experts,
-            topk=self.layout.topk,
-            interleaved=self.interleaved,
-            device=self.device,
-        )
-        compiled_dispatch_push = _get_compiled_dispatch_push(
-            layout=self.layout, my_rank=self.rank, device=self.device
-        )
+        if not isinstance(x, torch.Tensor) or x.ndim != 2:
+            raise ValueError(
+                f"x must be a 2D tensor, got {type(x)!r} with shape {getattr(x, 'shape', None)}"
+            )
         m_loc = self._resolve_m_loc(
             int(x.shape[0]) if max_local_tokens is None else max_local_tokens
         )
+        self._validate_2d_tensor(
+            x,
+            name="x",
+            dtype=torch.bfloat16,
+            min_rows=m_loc,
+            cols=self.layout.hidden_size,
+            align=16,
+        )
+        self._validate_2d_tensor(
+            topk_ids,
+            name="topk_ids",
+            dtype=torch.int32,
+            min_rows=m_loc,
+            cols=self.layout.topk,
+            align=4,
+        )
+        self._validate_2d_tensor(
+            topk_weights,
+            name="topk_weights",
+            dtype=torch.float32,
+            min_rows=m_loc,
+            cols=self.layout.topk,
+            align=4,
+        )
         live = self._resolve_live_local(m_loc, live_local_tokens)
-        cu_stream = current_cuda_stream() if stream is None else stream
-        compiled_route(
-            make_ptr(Int32, topk_ids.data_ptr(), assumed_align=16),
-            make_ptr(Float32, topk_weights.data_ptr(), assumed_align=16),
-            make_ptr(Int32, live.data_ptr(), assumed_align=4),
-            make_ptr(Int32, self._send_counts.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._send_tok_idx.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._send_peer_slot.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._ep_topk_ids.data_ptr(), assumed_align=16),
-            make_ptr(Float32, self._ep_topk_weights.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._send_route_meta.data_ptr(), assumed_align=16),
-            Int32(m_loc),
-            cu_stream,
-        )
-        scales_tensor = (
-            self._ep_scales if self._ep_scales is not None else self._dummy_scale
-        )
-        push_grid = min(self.push_ctas, max(16, m_loc))
-        compiled_dispatch_push(
-            make_ptr(BFloat16, x.data_ptr(), assumed_align=16),
-            make_ptr(Int32, live.data_ptr(), assumed_align=4),
-            make_ptr(Int32, self._send_counts.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._send_peer_slot.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._send_route_meta.data_ptr(), assumed_align=16),
-            make_ptr(Uint8, self._ep_values.data_ptr(), assumed_align=16),
-            make_ptr(Uint8, scales_tensor.data_ptr(), assumed_align=16),
-            make_ptr(Int64, self._peer_ptrs.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._epoch_state.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._arrived.data_ptr(), assumed_align=16),
-            Int32(m_loc),
-            Int32(push_grid),
-            cu_stream,
-        )
+        with _cuda_device_context(self.device):
+            compiled_route = _get_compiled_route_plan(
+                world_size=self.world_size,
+                my_rank=self.rank,
+                local_experts=self.local_experts,
+                topk=self.layout.topk,
+                interleaved=self.interleaved,
+                device=self.device,
+            )
+            compiled_dispatch_push = _get_compiled_dispatch_push(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            cu_stream = _resolve_cu_stream(stream)
+            compiled_route(
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Float32,
+                    topk_weights.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Int32, live.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Int32,
+                    self._send_counts.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._send_peer_slot.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._ep_topk_ids.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Float32,
+                    self._ep_topk_weights.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._send_route_meta.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                Int32(m_loc),
+                cu_stream,
+            )
+            scales_tensor = (
+                self._ep_scales if self._ep_scales is not None else self._dummy_scale
+            )
+            push_grid = min(self.push_ctas, max(16, m_loc))
+            compiled_dispatch_push(
+                make_ptr(
+                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                ),
+                make_ptr(
+                    Int32, live.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Int32,
+                    self._send_counts.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._send_peer_slot.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._send_route_meta.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint8,
+                    self._ep_values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint8,
+                    scales_tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int64,
+                    self._peer_ptrs.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._epoch_state.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._arrived.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                Int32(m_loc),
+                Int32(push_grid),
+                cu_stream,
+            )
+        self._last_dispatch_m_loc = m_loc
+        self._last_dispatch_max_ep = None
 
     def dispatch_wait(
         self,
@@ -426,40 +719,118 @@ class PCIeEpAllToAll:
         """
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
-        compiled_dispatch_wait = _get_compiled_dispatch_wait(
-            layout=self.layout, my_rank=self.rank, device=self.device
+        last_m = getattr(self, "_last_dispatch_m_loc", None)
+        m_loc = self._resolve_m_loc(
+            last_m
+            if max_local_tokens is None and last_m is not None
+            else max_local_tokens
         )
-        m_loc = self._resolve_m_loc(max_local_tokens)
         max_ep = self._resolve_max_ep(max_ep_tokens, m_loc)
-        live = self._resolve_live_local(m_loc, live_local_tokens)
-        cu_stream = current_cuda_stream() if stream is None else stream
-        scales_tensor = (
-            self._ep_scales if self._ep_scales is not None else self._dummy_scale
-        )
-        wait_grid = min(self.wait_ctas, max(16, max_ep))
-        require_min_compute_sms(
-            wait_grid,
-            device=self.device,
-            stream=cu_stream,
-            owner="PCIe ep_a2a.dispatch_wait",
-        )
-        compiled_dispatch_wait(
-            make_ptr(Uint8, self._local_slab_ptr_int, assumed_align=256),
-            make_ptr(Int32, live.data_ptr(), assumed_align=4),
-            make_ptr(Uint8, self._ep_values.data_ptr(), assumed_align=16),
-            make_ptr(Uint8, scales_tensor.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._ep_topk_ids.data_ptr(), assumed_align=16),
-            make_ptr(Float32, self._ep_topk_weights.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._recv_counts.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._recv_offsets.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._ep_valid_tokens.data_ptr(), assumed_align=4),
-            make_ptr(Uint32, self._epoch_state.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._arrived.data_ptr(), assumed_align=16),
-            Int32(m_loc),
-            Int32(max_ep),
-            Int32(wait_grid),
-            cu_stream,
-        )
+        if live_local_tokens is not None:
+            self._validate_live_local_tokens(live_local_tokens)
+        # Prefer the exact clamped local token count published by dispatch_start
+        # into _send_counts[rank] so split-overlap dispatch_start/dispatch_wait
+        # can never disagree on local token count.
+        if last_m is not None:
+            local_count = self._send_counts[self.rank : self.rank + 1]
+        elif live_local_tokens is not None:
+            local_count = live_local_tokens
+        else:
+            local_count = self._send_counts[self.rank : self.rank + 1]
+        with _cuda_device_context(self.device):
+            compiled_dispatch_wait = _get_compiled_dispatch_wait(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            cu_stream = _resolve_cu_stream(stream)
+            scales_tensor = (
+                self._ep_scales if self._ep_scales is not None else self._dummy_scale
+            )
+            wait_grid = min(self.wait_ctas, max(16, max_ep))
+            require_min_compute_sms(
+                wait_grid,
+                device=self.device,
+                stream=cu_stream,
+                owner="PCIe ep_a2a.dispatch_wait",
+            )
+            compiled_dispatch_wait(
+                make_ptr(
+                    Uint8,
+                    self._local_slab_ptr_int,
+                    cute.AddressSpace.gmem,
+                    assumed_align=256,
+                ),
+                make_ptr(
+                    Int32,
+                    local_count.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8,
+                    self._ep_values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint8,
+                    scales_tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._ep_topk_ids.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Float32,
+                    self._ep_topk_weights.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._recv_counts.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._recv_offsets.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._ep_valid_tokens.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Int32,
+                    self._ep_overflow.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._epoch_state.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._arrived.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                Int32(max_ep),
+                Int32(wait_grid),
+                cu_stream,
+            )
+        self._last_dispatch_m_loc = m_loc
+        self._last_dispatch_max_ep = max_ep
         return EpDispatchResult(
             values=self._ep_values[:max_ep],
             scales=None if self._ep_scales is None else self._ep_scales[:max_ep],
@@ -471,6 +842,7 @@ class PCIeEpAllToAll:
             send_counts=self._send_counts,
             send_peer_slot=self._send_peer_slot[:m_loc],
             dispatch_codec=self.layout.dispatch_codec,
+            overflow_tokens=self._ep_overflow,
         )
 
     def dispatch(
@@ -505,34 +877,75 @@ class PCIeEpAllToAll:
         self,
         ep_out: torch.Tensor,
         *,
-        max_local_tokens: Optional[int] = None,
         max_ep_tokens: Optional[int] = None,
         stream=None,
     ) -> None:
         """Push remote expert outputs back to their owning peers on ``stream``."""
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
-        compiled_combine_push = _get_compiled_combine_push(
-            layout=self.layout, my_rank=self.rank, device=self.device
-        )
-        del max_local_tokens
+        if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
+            raise ValueError(
+                f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
+            )
         max_ep = self._resolve_max_ep(
             int(ep_out.shape[0]) if max_ep_tokens is None else max_ep_tokens,
             self.layout.max_local_tokens,
         )
-        cu_stream = current_cuda_stream() if stream is None else stream
-        push_grid = min(self.push_ctas, max(16, max_ep))
-        compiled_combine_push(
-            make_ptr(BFloat16, ep_out.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._recv_counts.data_ptr(), assumed_align=16),
-            make_ptr(Int32, self._recv_offsets.data_ptr(), assumed_align=16),
-            make_ptr(Int64, self._peer_ptrs.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._epoch_state.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._arrived.data_ptr(), assumed_align=16),
-            Int32(max_ep),
-            Int32(push_grid),
-            cu_stream,
+        self._validate_2d_tensor(
+            ep_out,
+            name="ep_out",
+            dtype=torch.bfloat16,
+            min_rows=max_ep,
+            cols=self.layout.hidden_size,
+            align=16,
         )
+        with _cuda_device_context(self.device):
+            compiled_combine_push = _get_compiled_combine_push(
+                layout=self.layout, my_rank=self.rank, device=self.device
+            )
+            cu_stream = _resolve_cu_stream(stream)
+            push_grid = min(self.push_ctas, max(16, max_ep))
+            compiled_combine_push(
+                make_ptr(
+                    BFloat16,
+                    ep_out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._recv_counts.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int32,
+                    self._recv_offsets.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Int64,
+                    self._peer_ptrs.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._epoch_state.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._arrived.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                Int32(max_ep),
+                Int32(push_grid),
+                cu_stream,
+            )
 
     def combine_wait(
         self,
@@ -548,63 +961,125 @@ class PCIeEpAllToAll:
         """Wait for remote combine payloads and reduce local + remote (+ addend)."""
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
-        has_addend = addend is not None
-        compiled_combine_wait = _get_compiled_combine_wait(
-            layout=self.layout,
-            my_rank=self.rank,
-            has_addend=has_addend,
-            device=self.device,
-        )
-        inferred_m_loc = (
-            int(out.shape[0])
-            if out is not None
-            else (
-                int(addend.shape[0])
-                if addend is not None
-                else (
-                    int(ep_out.shape[0]) // self.world_size
-                    if int(ep_out.shape[0]) % self.world_size == 0
-                    else self.layout.max_local_tokens
-                )
+        if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
+            raise ValueError(
+                f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
             )
-        )
-        m_loc = self._resolve_m_loc(
-            inferred_m_loc if max_local_tokens is None else max_local_tokens
+        m_loc = self._infer_combine_m_loc(
+            ep_out, out=out, addend=addend, max_local_tokens=max_local_tokens
         )
         max_ep = self._resolve_max_ep(
             int(ep_out.shape[0]) if max_ep_tokens is None else max_ep_tokens,
             m_loc,
         )
-        if out is None:
-            out = torch.empty(
-                (m_loc, self.layout.hidden_size),
+        self._validate_2d_tensor(
+            ep_out,
+            name="ep_out",
+            dtype=torch.bfloat16,
+            min_rows=max_ep,
+            cols=self.layout.hidden_size,
+            align=16,
+        )
+        has_addend = addend is not None
+        if addend is not None:
+            self._validate_2d_tensor(
+                addend,
+                name="addend",
                 dtype=torch.bfloat16,
-                device=ep_out.device,
+                min_rows=m_loc,
+                cols=self.layout.hidden_size,
+                align=16,
             )
-        live = self._resolve_live_local(m_loc, live_local_tokens)
-        cu_stream = current_cuda_stream() if stream is None else stream
-        wait_grid = min(self.wait_ctas, max(16, m_loc))
-        require_min_compute_sms(
-            wait_grid,
-            device=self.device,
-            stream=cu_stream,
-            owner="PCIe ep_a2a.combine_wait",
-        )
-        add_tensor = addend if addend is not None else out
-        compiled_combine_wait(
-            make_ptr(Uint8, self._local_slab_ptr_int, assumed_align=256),
-            make_ptr(BFloat16, ep_out.data_ptr(), assumed_align=16),
-            make_ptr(BFloat16, add_tensor.data_ptr(), assumed_align=16),
-            make_ptr(BFloat16, out.data_ptr(), assumed_align=16),
-            make_ptr(Int32, live.data_ptr(), assumed_align=4),
-            make_ptr(Int32, self._send_peer_slot.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._epoch_state.data_ptr(), assumed_align=16),
-            make_ptr(Uint32, self._arrived.data_ptr(), assumed_align=16),
-            Int32(m_loc),
-            Int32(max_ep),
-            Int32(wait_grid),
-            cu_stream,
-        )
+        if live_local_tokens is not None:
+            self._validate_live_local_tokens(live_local_tokens)
+            live = live_local_tokens
+        elif getattr(self, "_last_dispatch_m_loc", None) is not None:
+            live = self._send_counts[self.rank : self.rank + 1]
+        else:
+            live = self._resolve_live_local(m_loc, None)
+        with _cuda_device_context(self.device):
+            if out is None:
+                if _is_current_stream_capturing(self.device):
+                    raise RuntimeError(
+                        "PCIeEpAllToAll.combine_wait CUDA graph capture requires a caller-owned `out` tensor"
+                    )
+                out = torch.empty(
+                    (m_loc, self.layout.hidden_size),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+            else:
+                self._validate_2d_tensor(
+                    out,
+                    name="out",
+                    dtype=torch.bfloat16,
+                    min_rows=m_loc,
+                    cols=self.layout.hidden_size,
+                    align=16,
+                )
+            compiled_combine_wait = _get_compiled_combine_wait(
+                layout=self.layout,
+                my_rank=self.rank,
+                has_addend=has_addend,
+                device=self.device,
+            )
+            cu_stream = _resolve_cu_stream(stream)
+            wait_grid = min(self.wait_ctas, max(16, m_loc))
+            require_min_compute_sms(
+                wait_grid,
+                device=self.device,
+                stream=cu_stream,
+                owner="PCIe ep_a2a.combine_wait",
+            )
+            add_tensor = addend if addend is not None else out
+            compiled_combine_wait(
+                make_ptr(
+                    Uint8,
+                    self._local_slab_ptr_int,
+                    cute.AddressSpace.gmem,
+                    assumed_align=256,
+                ),
+                make_ptr(
+                    BFloat16,
+                    ep_out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    BFloat16,
+                    add_tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                ),
+                make_ptr(
+                    Int32, live.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Int32,
+                    self._send_peer_slot.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._epoch_state.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    self._arrived.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                Int32(m_loc),
+                Int32(max_ep),
+                Int32(wait_grid),
+                cu_stream,
+            )
         return out
 
     def combine(
@@ -619,21 +1094,8 @@ class PCIeEpAllToAll:
         stream=None,
     ) -> torch.Tensor:
         """Push remote expert outputs back and reduce local + remote (+ addend)."""
-        inferred_m_loc = (
-            int(out.shape[0])
-            if out is not None
-            else (
-                int(addend.shape[0])
-                if addend is not None
-                else (
-                    int(ep_out.shape[0]) // self.world_size
-                    if int(ep_out.shape[0]) % self.world_size == 0
-                    else self.layout.max_local_tokens
-                )
-            )
-        )
-        m_loc = self._resolve_m_loc(
-            inferred_m_loc if max_local_tokens is None else max_local_tokens
+        m_loc = self._infer_combine_m_loc(
+            ep_out, out=out, addend=addend, max_local_tokens=max_local_tokens
         )
         max_ep = self._resolve_max_ep(
             int(ep_out.shape[0]) if max_ep_tokens is None else max_ep_tokens,
@@ -641,7 +1103,6 @@ class PCIeEpAllToAll:
         )
         self.combine_start(
             ep_out,
-            max_local_tokens=m_loc,
             max_ep_tokens=max_ep,
             stream=stream,
         )
@@ -796,18 +1257,18 @@ def _get_compiled_route_plan(
     interleaved: bool,
     device: torch.device,
 ):
-    dev_idx = device.index if device.index is not None else 0
-    key = (
+    dev_idx = _resolve_device_index(device)
+    disk_key = (
         "pcie_ep_route_plan",
         world_size,
         my_rank,
         local_experts,
         topk,
         interleaved,
-        dev_idx,
     )
+    cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
-        cached = _EP_A2A_CACHE.get(key)
+        cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_route_plan")
@@ -818,154 +1279,172 @@ def _get_compiled_route_plan(
         topk=topk,
         interleaved=interleaved,
     )
-    compiled = b12x_compile(
-        launcher,
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(1),
-        cuda.CUstream(0),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie_ep_route_plan", 2, key),
-    )
+    with _cuda_device_context(device):
+        compiled = b12x_compile(
+            launcher,
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(1),
+            cuda.CUstream(0),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie_ep_route_plan", 3, disk_key
+            ),
+        )
     with _EP_A2A_CACHE_LOCK:
-        _EP_A2A_CACHE[key] = compiled
+        _EP_A2A_CACHE[cache_key] = compiled
     return compiled
 
 
 def _get_compiled_dispatch_push(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
-    dev_idx = device.index if device.index is not None else 0
-    key = ("pcie_ep_dispatch_push", layout, my_rank, dev_idx)
+    dev_idx = _resolve_device_index(device)
+    disk_key = ("pcie_ep_dispatch_push", layout, my_rank)
+    cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
-        cached = _EP_A2A_CACHE.get(key)
+        cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_dispatch_push")
     launcher = _EpDispatchPushLaunch(layout=layout, my_rank=my_rank)
-    compiled = b12x_compile(
-        launcher,
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int64, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(layout.max_local_tokens),
-        Int32(_DEFAULT_PUSH_CTAS),
-        cuda.CUstream(0),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie_ep_dispatch_push", 3, key),
-    )
+    with _cuda_device_context(device):
+        compiled = b12x_compile(
+            launcher,
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int64, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(layout.max_local_tokens),
+            Int32(_DEFAULT_PUSH_CTAS),
+            cuda.CUstream(0),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie_ep_dispatch_push", 4, disk_key
+            ),
+        )
     with _EP_A2A_CACHE_LOCK:
-        _EP_A2A_CACHE[key] = compiled
+        _EP_A2A_CACHE[cache_key] = compiled
     return compiled
 
 
 def _get_compiled_dispatch_wait(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
-    dev_idx = device.index if device.index is not None else 0
-    key = ("pcie_ep_dispatch_wait", layout, my_rank, dev_idx)
+    dev_idx = _resolve_device_index(device)
+    disk_key = ("pcie_ep_dispatch_wait", layout, my_rank)
+    cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
-        cached = _EP_A2A_CACHE.get(key)
+        cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_dispatch_wait")
     launcher = _EpDispatchWaitUnpackLaunch(layout=layout, my_rank=my_rank)
-    compiled = b12x_compile(
-        launcher,
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(layout.max_local_tokens),
-        Int32(layout.world_size * layout.max_local_tokens),
-        Int32(_DEFAULT_WAIT_CTAS),
-        cuda.CUstream(0),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie_ep_dispatch_wait", 4, key),
-    )
+    with _cuda_device_context(device):
+        compiled = b12x_compile(
+            launcher,
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(layout.world_size * layout.max_local_tokens),
+            Int32(_DEFAULT_WAIT_CTAS),
+            cuda.CUstream(0),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie_ep_dispatch_wait", 5, disk_key
+            ),
+        )
     with _EP_A2A_CACHE_LOCK:
-        _EP_A2A_CACHE[key] = compiled
+        _EP_A2A_CACHE[cache_key] = compiled
     return compiled
 
 
 def _get_compiled_combine_push(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
-    dev_idx = device.index if device.index is not None else 0
-    key = ("pcie_ep_combine_push", layout, my_rank, dev_idx)
+    dev_idx = _resolve_device_index(device)
+    disk_key = ("pcie_ep_combine_push", layout, my_rank)
+    cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
-        cached = _EP_A2A_CACHE.get(key)
+        cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_combine_push")
     launcher = _EpCombinePushLaunch(layout=layout, my_rank=my_rank)
-    compiled = b12x_compile(
-        launcher,
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int64, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(layout.world_size * layout.max_local_tokens),
-        Int32(_DEFAULT_PUSH_CTAS),
-        cuda.CUstream(0),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie_ep_combine_push", 3, key),
-    )
+    with _cuda_device_context(device):
+        compiled = b12x_compile(
+            launcher,
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int64, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(layout.world_size * layout.max_local_tokens),
+            Int32(_DEFAULT_PUSH_CTAS),
+            cuda.CUstream(0),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie_ep_combine_push", 4, disk_key
+            ),
+        )
     with _EP_A2A_CACHE_LOCK:
-        _EP_A2A_CACHE[key] = compiled
+        _EP_A2A_CACHE[cache_key] = compiled
     return compiled
 
 
 def _get_compiled_combine_wait(
     *, layout: EpSlabLayout, my_rank: int, has_addend: bool, device: torch.device
 ):
-    dev_idx = device.index if device.index is not None else 0
-    key = ("pcie_ep_combine_wait", layout, my_rank, has_addend, dev_idx)
+    dev_idx = _resolve_device_index(device)
+    disk_key = ("pcie_ep_combine_wait", layout, my_rank, has_addend)
+    cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
-        cached = _EP_A2A_CACHE.get(key)
+        cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_combine_wait")
     launcher = _EpCombineWaitReduceLaunch(
         layout=layout, my_rank=my_rank, has_addend=has_addend
     )
-    compiled = b12x_compile(
-        launcher,
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256),
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(layout.max_local_tokens),
-        Int32(layout.world_size * layout.max_local_tokens),
-        Int32(_DEFAULT_WAIT_CTAS),
-        cuda.CUstream(0),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie_ep_combine_wait", 4, key),
-    )
+    with _cuda_device_context(device):
+        compiled = b12x_compile(
+            launcher,
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256),
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(layout.max_local_tokens),
+            Int32(layout.world_size * layout.max_local_tokens),
+            Int32(_DEFAULT_WAIT_CTAS),
+            cuda.CUstream(0),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie_ep_combine_wait", 5, disk_key
+            ),
+        )
     with _EP_A2A_CACHE_LOCK:
-        _EP_A2A_CACHE[key] = compiled
+        _EP_A2A_CACHE[cache_key] = compiled
     return compiled
 
 

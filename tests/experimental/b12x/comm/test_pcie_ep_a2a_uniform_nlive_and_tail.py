@@ -34,11 +34,14 @@ from b12x.comm.pcie._ep_a2a_cute import (
     _EpRoutePlanLaunch,
 )
 from b12x.comm.pcie.pcie_ep_a2a import (
+    _DEFAULT_PUSH_CTAS,
+    _DEFAULT_WAIT_CTAS,
     _get_compiled_combine_push,
     _get_compiled_combine_wait,
     _get_compiled_dispatch_push,
     _get_compiled_dispatch_wait,
     _get_compiled_route_plan,
+    _resolve_default_ctas,
 )
 
 
@@ -140,10 +143,9 @@ def test_ep_a2a_uniform_nlive_broadcast_ptx_and_zero_spills():
             _EpRoutePlanLaunch(
                 world_size=4, my_rank=rank, local_experts=8, topk=3, interleaved=True
             ),
-            p_i32,
+            p_i32_4,
             p_f32,
             p_i32_4,
-            p_i32,
             p_i32,
             p_i32,
             p_i32,
@@ -187,9 +189,9 @@ def test_ep_a2a_uniform_nlive_broadcast_ptx_and_zero_spills():
             p_i32,
             p_i32,
             p_i32_4,
+            p_i32_4,
             p_u32,
             p_u32,
-            Int32(448),
             Int32(1792),
             Int32(128),
             stream,
@@ -263,6 +265,8 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
     live_seq: tuple[list[int], ...],
 ):
     """4-rank simulated CUDA Graph replay masks all [ep_valid .. max_ep) rows to -1 / 0.0."""
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM120 required")
     device = torch.device("cuda")
     torch.manual_seed(1234 + topk)
     hidden = 5120
@@ -307,16 +311,13 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
                     [live_seq[0][r]], dtype=torch.int32, device=device
                 ),
                 "send_counts": torch.zeros((world,), dtype=torch.int32, device=device),
-                "send_tok_idx": torch.zeros(
-                    (world, max_local), dtype=torch.int32, device=device
-                ),
                 "send_peer_slot": torch.full(
                     (max_local, world), -1, dtype=torch.int32, device=device
                 ),
-                "ep_vals": torch.empty(
+                "ep_vals": torch.zeros(
                     (max_ep, hidden), dtype=torch.uint8, device=device
                 ),
-                "ep_sc": torch.empty(
+                "ep_sc": torch.zeros(
                     (max_ep, hidden // 32), dtype=torch.uint8, device=device
                 ),
                 "ep_ids": torch.full(
@@ -333,6 +334,7 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
                 "recv_counts": torch.zeros((world,), dtype=torch.int32, device=device),
                 "recv_offsets": torch.zeros((world,), dtype=torch.int32, device=device),
                 "ep_valid": torch.zeros((1,), dtype=torch.int32, device=device),
+                "ep_overflow": torch.zeros((1,), dtype=torch.int32, device=device),
                 "ep_out": torch.randn(
                     (max_ep, hidden), dtype=torch.bfloat16, device=device
                 ),
@@ -366,9 +368,11 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
             }
         )
 
-    push_grid = min(128, max(16, max_local))
-    wait_grid = min(128, max(16, max_ep))
-    comb_wait_grid = min(128, max(16, max_local))
+    push_cap = _resolve_default_ctas(device, None, _DEFAULT_PUSH_CTAS)
+    wait_cap = _resolve_default_ctas(device, None, _DEFAULT_WAIT_CTAS)
+    push_grid = min(push_cap, max(16, max_local))
+    wait_grid = min(wait_cap, max(16, max_ep))
+    comb_wait_grid = min(wait_cap, max(16, max_local))
 
     def run_step(cu_s: cuda.CUstream) -> None:
         for r in range(world):
@@ -377,29 +381,28 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
             st["ep_ids"].fill_(7)
             st["ep_ws"].fill_(0.5)
             st["c_route"](
-                make_ptr(Int32, st["ids"].data_ptr(), assumed_align=16),
-                make_ptr(Float32, st["ws"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["live"].data_ptr(), assumed_align=4),
-                make_ptr(Int32, st["send_counts"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["send_tok_idx"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["send_peer_slot"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["ep_ids"].data_ptr(), assumed_align=16),
-                make_ptr(Float32, st["ep_ws"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["rmeta"].data_ptr(), assumed_align=16),
+                make_ptr(Int32, st["ids"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Float32, st["ws"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Int32, st["live"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Int32, st["send_counts"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["send_peer_slot"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["ep_ids"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, st["ep_ws"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["rmeta"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 Int32(max_local),
                 cu_s,
             )
             st["c_dpush"](
-                make_ptr(BFloat16, st["x"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["live"].data_ptr(), assumed_align=4),
-                make_ptr(Int32, st["send_counts"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["send_peer_slot"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["rmeta"].data_ptr(), assumed_align=16),
-                make_ptr(Uint8, st["ep_vals"].data_ptr(), assumed_align=16),
-                make_ptr(Uint8, st["ep_sc"].data_ptr(), assumed_align=16),
-                make_ptr(Int64, peer_ptrs.data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["epoch"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["arrived"].data_ptr(), assumed_align=16),
+                make_ptr(BFloat16, st["x"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["live"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Int32, st["send_counts"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["send_peer_slot"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["rmeta"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, st["ep_vals"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, st["ep_sc"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int64, peer_ptrs.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["epoch"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["arrived"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 Int32(max_local),
                 Int32(push_grid),
                 cu_s,
@@ -407,29 +410,29 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
         for r in range(world):
             st = ranks[r]
             st["c_dwait"](
-                make_ptr(Uint8, slabs[r].data_ptr(), assumed_align=256),
-                make_ptr(Int32, st["live"].data_ptr(), assumed_align=4),
-                make_ptr(Uint8, st["ep_vals"].data_ptr(), assumed_align=16),
-                make_ptr(Uint8, st["ep_sc"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["ep_ids"].data_ptr(), assumed_align=16),
-                make_ptr(Float32, st["ep_ws"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["recv_counts"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["recv_offsets"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["ep_valid"].data_ptr(), assumed_align=4),
-                make_ptr(Uint32, st["epoch"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["arrived"].data_ptr(), assumed_align=16),
-                Int32(max_local),
+                make_ptr(Uint8, slabs[r].data_ptr(), cute.AddressSpace.gmem, assumed_align=256),
+                make_ptr(Int32, st["send_counts"][r : r + 1].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Uint8, st["ep_vals"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, st["ep_sc"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["ep_ids"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, st["ep_ws"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["recv_counts"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["recv_offsets"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["ep_valid"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Int32, st["ep_overflow"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Uint32, st["epoch"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["arrived"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 Int32(max_ep),
                 Int32(wait_grid),
                 cu_s,
             )
             st["c_cpush"](
-                make_ptr(BFloat16, st["ep_out"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["recv_counts"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["recv_offsets"].data_ptr(), assumed_align=16),
-                make_ptr(Int64, peer_ptrs.data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["epoch"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["arrived"].data_ptr(), assumed_align=16),
+                make_ptr(BFloat16, st["ep_out"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["recv_counts"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["recv_offsets"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int64, peer_ptrs.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["epoch"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["arrived"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 Int32(max_ep),
                 Int32(push_grid),
                 cu_s,
@@ -437,14 +440,14 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
         for r in range(world):
             st = ranks[r]
             st["c_cwait"](
-                make_ptr(Uint8, slabs[r].data_ptr(), assumed_align=256),
-                make_ptr(BFloat16, st["ep_out"].data_ptr(), assumed_align=16),
-                make_ptr(BFloat16, st["out"].data_ptr(), assumed_align=16),
-                make_ptr(BFloat16, st["out"].data_ptr(), assumed_align=16),
-                make_ptr(Int32, st["live"].data_ptr(), assumed_align=4),
-                make_ptr(Int32, st["send_peer_slot"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["epoch"].data_ptr(), assumed_align=16),
-                make_ptr(Uint32, st["arrived"].data_ptr(), assumed_align=16),
+                make_ptr(Uint8, slabs[r].data_ptr(), cute.AddressSpace.gmem, assumed_align=256),
+                make_ptr(BFloat16, st["ep_out"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(BFloat16, st["out"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(BFloat16, st["out"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Int32, st["live"].data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Int32, st["send_peer_slot"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["epoch"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, st["arrived"].data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 Int32(max_local),
                 Int32(max_ep),
                 Int32(comb_wait_grid),
@@ -475,6 +478,7 @@ def test_ep_a2a_coalesced_tail_masking_and_cuda_graph_replay(
             ev = int(st["ep_valid"].item())
             assert rc[r] == lives[r]
             assert ev == sum(rc)
+            assert int(st["ep_overflow"].item()) == 0
             assert 0 <= ev <= max_ep
             # Verify every tail row is cleanly masked to (-1, 0.0)
             if ev < max_ep:
