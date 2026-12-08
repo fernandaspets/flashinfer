@@ -671,7 +671,9 @@ def compile_programs(query, config, ordinal):
                     enable_fp_fusion=False,
                 )
             else:
-                route = compile_route_topk(asdict(_route_query(q)), ordinal)
+                route = compile_route_topk(
+                    ROUTE_TUNING.encode_query(_route_query(q)), ordinal
+                )
     return quant, clear, pack, task, gemms, sums, route
 
 
