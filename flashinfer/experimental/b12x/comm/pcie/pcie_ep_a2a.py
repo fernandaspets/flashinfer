@@ -290,9 +290,7 @@ class PCIeEpAllToAll:
         self._recv_offsets = torch.zeros(
             (self.world_size,), dtype=torch.int32, device=self.device
         )
-        self._ep_valid_tokens = torch.zeros(
-            (1,), dtype=torch.int32, device=self.device
-        )
+        self._ep_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self._default_live_table = torch.arange(
             m_loc + 1, dtype=torch.int32, device=self.device

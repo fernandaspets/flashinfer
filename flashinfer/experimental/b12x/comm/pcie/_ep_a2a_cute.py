@@ -529,9 +529,7 @@ class _EpRoutePlanLaunch:
                 f"my_rank={my_rank} out of range for world_size={world_size}"
             )
         if not 1 <= local_experts <= 32768:
-            raise ValueError(
-                f"local_experts must be in 1..32768, got {local_experts}"
-            )
+            raise ValueError(f"local_experts must be in 1..32768, got {local_experts}")
         if threads != 256:
             raise ValueError("_EpRoutePlanLaunch requires threads == 256")
         self._world = int(world_size)
