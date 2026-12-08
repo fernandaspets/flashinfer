@@ -196,6 +196,183 @@ def test_invalid_cached_grid_choices_fail_before_binding(
     assert validated == []
 
 
+@pytest.mark.parametrize("blocked", [(1, 1), (2, 1)], ids=["winner", "shortlist"])
+def test_collective_selection_must_fit_both_ranks(tmp_path, host_races, blocked):
+    import torch
+    from contextlib import ExitStack
+    from b12x._lib.scratch import ScratchBufferSpec
+    from b12x.preparation import MemoryRequirements
+
+    def memory(config, device):
+        size = {blocked: 512, (4, 2): 768}.get((config.width, config.blocks), 256)
+        return MemoryRequirements(
+            scratch=(
+                ScratchBufferSpec(
+                    name="ws",
+                    shape=(size,),
+                    dtype=torch.uint8,
+                    device=torch.device("cpu"),
+                ),
+            )
+        )
+
+    def prepare(rank_one_limit, *, cache_only):
+        validated = []
+        with ExitStack() as stack:
+            jobs = []
+            for rank in range(2):
+                engine = stack.enter_context(
+                    session(tmp_path / str(rank), prime=False, cache_only=cache_only)
+                )
+                engine.configure_scratch_limit(rank_one_limit if rank else 1024)
+                (item,) = grid_declarations((16,), validated)
+                plan = replace(item.plan, _memory_requirements=memory)
+                jobs.append(engine.begin((replace(item, plan=plan),)))
+            states = [job.advance() for job in jobs]
+            while not all(s.done for s in states):
+                tuning = tuple(s.ready_collective_tuning for s in states)
+                if all(tuning):
+                    args = dict(collective_tuning=tuning)
+                elif all(s.ready_collectives for s in states):
+                    args = dict(collective_key=states[0].ready_collectives[0].key)
+                else:
+                    args = {}
+                states = [
+                    state if state.done else job.advance(**args)
+                    for state, job in zip(states, jobs, strict=True)
+                ]
+            return [
+                job.result().selections["rows-16"].source for job in jobs
+            ], validated
+
+    assert prepare(1024, cache_only=False)[0] == ["tuned"] * 2
+    # A different execution catalog on just one rank, but the whole recorded
+    # shortlist fits on both. Cache-only must succeed without a trial.
+    assert prepare(512, cache_only=True) == (["cached"] * 2, [])
+    with pytest.raises(LookupError, match="no completed collective selection"):
+        prepare(256, cache_only=True)
+    sources, validated = prepare(256, cache_only=False)
+    assert sources == ["tuned"] * 2
+    assert {pair for _, pair, _ in validated} == (
+        {(w, b) for w in (1, 2, 4) for b in (1, 2)} - {blocked, (4, 2)}
+    )
+
+
+def test_reused_parent_pruned_by_efficiency_still_needs_scratch(tmp_path, host_races):
+    import torch
+    from b12x._lib.scratch import ScratchBufferSpec
+    from b12x.preparation import MemoryRequirements
+
+    validated = []
+    items = grid_declarations((17, 19), validated)
+    tuning = items[0].plan.contract
+
+    def parameters(query, device):
+        space = tuning.parameters(query, device)
+        if query.rows == 17:
+            return replace(
+                space,
+                efficiency_predicates=(lambda a: (a["width"], a["blocks"]) != (2, 2),),
+            )
+        return space
+
+    adjusted = replace(tuning, parameters=parameters)
+    bound = []
+    for item in items:
+
+        def memory(config, device, row=item.plan.query.rows):
+            size = 512 if row == 17 and config == LaunchConfig(2, 2) else 256
+            return MemoryRequirements(
+                scratch=(
+                    ScratchBufferSpec(
+                        name="ws",
+                        shape=(size,),
+                        dtype=torch.uint8,
+                        device=torch.device("cpu"),
+                    ),
+                )
+            )
+
+        bound.append(
+            replace(
+                item,
+                plan=replace(item.plan, contract=adjusted, _memory_requirements=memory),
+            )
+        )
+    with session(tmp_path, prime=False) as engine:
+        engine.configure_scratch_limit(256)
+        result = engine.prepare(bound, coordinator=coordinate)
+    assert result.selections["rows-19"].config == LaunchConfig(2, 2)
+    assert result.coverage["rows-17"]["measured_count"] == 5
+    assert all((row, pair) != (17, (2, 2)) for row, pair, _ in validated)
+
+
+def test_mixed_legacy_grid_records_promote_without_losing_parent_lineage(
+    tmp_path, host_races
+):
+    import json
+    from b12x.preparation._cache import digest
+
+    rows = (16, 17, 19, 24)
+    catalogs = {}
+
+    def observe(progress):
+        value = progress.ready_collective_tuning
+        if value is not None and value.step == "catalog":
+            catalogs[value.key] = value.payload
+        return coordinate(progress)
+
+    with session(tmp_path, prime=False) as engine:
+        items = grid_declarations(rows, [])
+        result = engine.prepare(items, coordinator=observe)
+        path = engine._cache.path
+        stored = json.loads(path.read_text())
+        # Keep only the anchor's new record and rewrite every other record into
+        # the legacy UUID-keyed format (dropping shape aliases so promotion is
+        # exercised end to end).
+        anchor_key = result.plans["rows-16"].prepared.collective_tuning.key
+        legacy_store = {anchor_key: stored["records"][anchor_key]}
+        legacy_keys = {}
+        for group, payload in catalogs.items():  # Parents come first.
+            row = int(group.split("/")[1])
+            name = f"rows-{row}"
+            grid = payload["grid"]
+            legacy_keys[group] = digest(
+                dict(
+                    measurement=_collective.COLLECTIVE_MEASUREMENT,
+                    repetitions={"reduction_token_target": 100, "default": 1},
+                    rounds=engine.rounds,
+                    samples=engine.samples,
+                    members=[(payload["device"], payload["local_key"])] * 2,
+                    collective_bucket=(2, payload["bucket"].to_dict()),
+                    bucket_calibration=None,
+                    collective_grid=(
+                        1,
+                        grid["role"],
+                        [
+                            (
+                                legacy_keys[parent],
+                                result.coverage[f"rows-{parent.split('/')[1]}"][
+                                    "bucket_choices"
+                                ],
+                            )
+                            for parent in grid["parents"]
+                        ],
+                    ),
+                )
+            )
+            if row != 16:
+                key = result.plans[name].prepared.collective_tuning.key
+                legacy_store[legacy_keys[group]] = stored["records"][key]
+        stored["records"] = legacy_store
+    path.write_text(json.dumps(stored))
+    for board in (None, "a-new-board"):
+        with session(tmp_path, prime=False, cache_only=True) as engine:
+            engine.device = replace(engine.device, uuid=board)
+            replay = engine.prepare(grid_declarations(rows, []), coordinator=coordinate)
+            assert replay.cache_hits == len(rows)
+
+
 def test_plain_buckets_follow_bytes_and_preserve_collective_semantics():
     from b12x.comm.pcie._collective_tuning import _bucket
 

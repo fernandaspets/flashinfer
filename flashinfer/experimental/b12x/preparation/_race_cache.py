@@ -26,8 +26,12 @@ class RaceCheckpoint:
 class RaceCache:
     """Commit one rank's completed batches without a tuning collective."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, donor_paths: tuple[str | Path, ...] = ()):
         self.path = Path(path)
+        self._donor_paths = tuple(
+            Path(donor) for donor in donor_paths if Path(donor) != self.path
+        )
+        self._donor_connections = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
@@ -141,15 +145,55 @@ class RaceCache:
             ],
         )
 
+    def _donors(self):
+        if self._donor_connections is None:
+            connections = []
+            for donor_path in self._donor_paths:
+                if not donor_path.is_file():
+                    continue
+                try:
+                    conn = sqlite3.connect(
+                        donor_path.as_uri() + "?mode=ro",
+                        uri=True,
+                        timeout=5,
+                        isolation_level=None,
+                    )
+                except sqlite3.Error:
+                    continue
+                connections.append(conn)
+            self._donor_connections = tuple(connections)
+        return self._donor_connections
+
     def restore_candidates(self, identity):
         """Restore rows of one timing context: config -> [(programs, latency, id)]."""
         result = {}
+        seen = set()
         for config, programs, latency, ledger_id in self.connection.execute(
             "SELECT config, programs, latency_us, ledger_id FROM restore_v1 "
             "WHERE identity = ?",
             (identity,),
         ):
             result.setdefault(config, []).append((programs, latency, ledger_id))
+            seen.add((config, programs))
+        # Read-only donor progress DBs from compatible sibling namespaces:
+        # primary rows always win (higher ledger_id, exact-program precedence).
+        for donor_index, conn in enumerate(self._donors(), start=1):
+            offset = donor_index * 1_000_000_000
+            try:
+                rows = conn.execute(
+                    "SELECT config, programs, latency_us, ledger_id FROM restore_v1 "
+                    "WHERE identity = ?",
+                    (identity,),
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            for config, programs, latency, ledger_id in rows:
+                if (config, programs) in seen:
+                    continue
+                seen.add((config, programs))
+                result.setdefault(config, []).append(
+                    (programs, latency, -(offset + int(ledger_id)))
+                )
         return result
 
     def artifact_digests(self, programs):
@@ -166,6 +210,27 @@ class RaceCache:
                     chunk,
                 ).fetchall()
             )
+        missing = [program for program in programs if program not in result]
+        if missing:
+            for conn in self._donors():
+                if not missing:
+                    break
+                found = {}
+                for start in range(0, len(missing), 500):
+                    chunk = missing[start : start + 500]
+                    try:
+                        found.update(
+                            conn.execute(
+                                "SELECT program, digest FROM artifacts_v1 "
+                                "WHERE program IN (" + ",".join("?" * len(chunk)) + ")",
+                                chunk,
+                            ).fetchall()
+                        )
+                    except sqlite3.Error:
+                        break
+                if found:
+                    result.update(found)
+                    missing = [program for program in missing if program not in result]
         return result
 
     def save_artifact_digests(self, digests):
@@ -215,7 +280,18 @@ class RaceCache:
         row = self.connection.execute(
             "SELECT payload FROM discoveries_v1 WHERE key = ?", (key,)
         ).fetchone()
-        return None if row is None else json.loads(row[0])
+        if row is not None:
+            return json.loads(row[0])
+        for conn in self._donors():
+            try:
+                donor_row = conn.execute(
+                    "SELECT payload FROM discoveries_v1 WHERE key = ?", (key,)
+                ).fetchone()
+            except sqlite3.Error:
+                continue
+            if donor_row is not None:
+                return json.loads(donor_row[0])
+        return None
 
     def save_discovery(self, key: str, record):
         self.connection.execute(
@@ -283,4 +359,13 @@ class RaceCache:
         ]
 
     def close(self):
-        self.connection.close()
+        try:
+            self.connection.close()
+        finally:
+            if self._donor_connections is not None:
+                for conn in self._donor_connections:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                self._donor_connections = None

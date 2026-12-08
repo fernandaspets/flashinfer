@@ -106,17 +106,18 @@ def candidate_identity(config, programs):
 
 
 def program_digests(programs, digest_of):
-    """Sorted artifact digests of a program list, or ``None`` unless all exist.
+    """Sorted artifact identities of a program list, or ``None`` unless all exist.
 
     ``programs`` is a ``program_list`` text; ``digest_of(key)`` returns a CuTe
-    program's artifact digest or ``None``. Other dialects have no digest.
+    program's artifact digest or ``None``. A Triton key is Triton's own cache
+    key of the compiled content, so it stands for itself.
     """
     digests = []
     for dialect, key in json.loads(programs):
-        value = digest_of(key) if dialect == "cute" else None
+        value = digest_of(key) if dialect == "cute" else key
         if value is None:
             return None
-        digests.append(value)
+        digests.append((dialect, value))
     return tuple(sorted(digests))
 
 

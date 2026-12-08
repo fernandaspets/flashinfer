@@ -1,4 +1,13 @@
-"""Group-coordinated candidate races using the preparation sampler."""
+"""Group-coordinated candidate races using the preparation sampler.
+
+Completed choices depend on the ordered rank queries, hardware, program
+catalogs and calibration parents. A different board UUID or scratch budget is
+not itself a miss: the winner and any exported shortlist must fit every rank.
+Measurement restore still requires the original placement. Older, opaque
+selection keys can be promoted at their exact placement when the old catalog
+digest matches the complete current catalog; there is no cross-placement
+migration from those hashes alone.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +24,7 @@ from ._measurement import capture_benchmark_call, no_compilation
 from ._restore import best_restored, normalize_batch_latencies
 from .tuning import CollectiveBucket
 from .types import (
+    CandidateResourceIneligibleError,
     CollectiveTuningRequirement,
     FrozenMapping,
     call_scope,
@@ -44,6 +54,8 @@ class _CollectiveCalibrationRecord:
     coverage: FrozenMapping
     role: Literal["full", "refined", "reused"]
     parents: tuple[tuple[str, tuple[FrozenMapping, ...]], ...]
+    admission: tuple
+    legacy_key: str | None
 
 
 def _parent_records(calibration):
@@ -85,19 +97,14 @@ def _bucket_eligible(obligation):
 
     Size-varying efficiency pruning and equivalence deduplication change the
     enumerated candidate list across payload sizes without changing which
-    configurations are structurally legal. Keying buckets on legal assignments
-    preserves safety separation when predicates or scratch limits differ while
-    allowing nearby payload sizes to share full anchors.
+    configurations are structurally legal. Scratch is checked separately, on
+    every rank, before using a cached selection or its shortlist.
     """
-    if obligation.coverage.get("scratch_ineligible_count", 0):
-        return tuple(
-            sorted((assignment for assignment, _ in obligation.candidates), key=digest)
-        )
     space = obligation.configuration.space
     contract = obligation.request.plan.contract
     if not space.efficiency_predicates and contract.equivalence_key is None:
         return tuple(
-            sorted((assignment for assignment, _ in obligation.candidates), key=digest)
+            sorted((assignment for assignment, _ in obligation.catalog), key=digest)
         )
     query = obligation.configuration.query
     device = obligation.configuration.device
@@ -132,13 +139,15 @@ def tuning_bucket(obligation):
     if obligation.ready:
         record = obligation.collective_record
         return None if record is None else record.bucket
+    if obligation.collective_bucket is not None:
+        return obligation.collective_bucket
     bucket = callback(request.plan.query)
     if bucket is None:
         return None
     if not isinstance(bucket, CollectiveBucket):
         raise TypeError("collective_bucket must return a CollectiveBucket or None")
     eligible = _bucket_eligible(obligation)
-    return replace(
+    obligation.collective_bucket = replace(
         bucket,
         identity=FrozenMapping(
             dict(
@@ -158,6 +167,7 @@ def tuning_bucket(obligation):
             )
         ),
     )
+    return obligation.collective_bucket
 
 
 def calibration_order(obligations):
@@ -265,7 +275,7 @@ def _load(job, obligation, record, *, allow_efficiency_bypass: bool = False):
     config = contract._lower(configuration.query, configuration.device, assignment)
     if contract.config_payload(config) != record["config"]:
         raise ValueError("collective cached assignment differs from its configuration")
-    obligation.coverage = dict(record["coverage"])
+    obligation.coverage = record["coverage"].to_dict()
     job._cache_hits += 1
     return job._selection(obligation, config, "cached", assignment)
 
@@ -287,6 +297,55 @@ def _validate_bucket_choices(bucket, choices, assignment, parent_choices):
         raise ValueError("cached collective grid winner differs from its first choice")
     if parent_choices is not None and not unique.issubset(parent_choices):
         raise ValueError("cached collective choices differ from its grid parents")
+
+
+def _hardware(device):
+    silicon = device.identity
+    if silicon is None:
+        return None
+    return (
+        silicon.vendor,
+        silicon.compute_capability,
+        silicon.sm_count,
+        device.max_shared_memory_per_block,
+        device.max_shared_memory_per_multiprocessor,
+    )
+
+
+def _parents_fit(job, obligation, grid):
+    if grid is None or not grid.parents or job.session.scratch_limit is None:
+        return True
+    admitted = {assignment for assignment, _ in obligation.candidates}
+    configuration = obligation.configuration
+    for parent in grid.parents:
+        if parent.selection.source == "default":
+            continue
+        choices = parent.coverage["bucket_choices"]
+        if grid.role == "reused":
+            choices = choices[:1]
+        for choice in choices:
+            assignment = FrozenMapping(choice)
+            if assignment not in admitted:
+                # Equivalence/efficiency pruning can omit a legal parent choice
+                # from this size's catalog. Check its own allocation, not the
+                # allocation of its equivalent representative.
+                config = configuration.contract._lower(
+                    configuration.query, configuration.device, assignment
+                )
+                try:
+                    job.session._candidate_memory(obligation.memory_requests, config)
+                except CandidateResourceIneligibleError:
+                    return False
+                admitted.add(assignment)
+    return True
+
+
+_HIT_PRIORITY = {
+    "exact": 0,
+    "full_dominates": 1,
+    "legacy": 2,
+    "shape_alias": 3,
+}
 
 
 def select(job, obligation, selections):
@@ -318,7 +377,13 @@ def select(job, obligation, selections):
     )
     candidates = tuple(
         (assignment.to_dict(), contract.config_payload(config).to_dict())
-        for assignment, config in obligation.candidates
+        for assignment, config in obligation.catalog
+    )
+    restricted = len(obligation.admitted) != len(candidates)
+    admission_family = (
+        digest(sorted(digest(a) for a, _ in obligation.candidates))
+        if bucket is not None and restricted
+        else None
     )
     peers = yield from exchange(
         requirement,
@@ -326,6 +391,12 @@ def select(job, obligation, selections):
         candidates=candidates,
         signature=contract.collective_signature(obligation.request.plan.query),
         local_key=job._choice_key(obligation, selections),
+        admitted=obligation.admitted if restricted else None,
+        admission_family=admission_family,
+        parents_fit=_parents_fit(job, obligation, grid),
+        has_scratch_limit=job.session.scratch_limit is not None,
+        hardware=_hardware(job.session.device),
+        cache_policy=job.session.cache_policy,
         device=job.session.device.uuid,
         cache_only=job.session.cache_only,
         rounds=job.session.rounds,
@@ -338,6 +409,7 @@ def select(job, obligation, selections):
         "signature",
         "candidates",
         "cache_only",
+        "cache_policy",
         "rounds",
         "samples",
         "bucket",
@@ -346,6 +418,20 @@ def select(job, obligation, selections):
         _same(peers, field)
     if any(peer["cancel"] for peer in peers):
         return job._selection(obligation, obligation.configuration.default, "default")
+    # Catalog order is agreed; admissibility is rank-local. Race only the
+    # common indices in that order. The same intersection gates cache hits.
+    limits = [peer["admitted"] for peer in peers if peer["admitted"] is not None]
+    if limits:
+        common = set(limits[0]).intersection(*limits[1:])
+        obligation.candidates = [
+            pair for i, pair in enumerate(obligation.catalog) if i in common
+        ]
+        if not obligation.candidates:
+            raise CandidateResourceIneligibleError(
+                "no collective configuration fits the scratch limit on every rank"
+            )
+        obligation.coverage["scratch_ineligible_count"] = len(candidates) - len(common)
+    admission = tuple(peer["admission_family"] for peer in peers)
     grid_parents = ()
     grid_choices = None
     if grid is not None:
@@ -353,6 +439,13 @@ def select(job, obligation, selections):
             return job._selection(
                 obligation, obligation.configuration.default, "default"
             )
+        if not all(peer["parents_fit"] for peer in peers) or any(
+            parent.collective_record.admission != admission for parent in grid.parents
+        ):
+            # Don't apply a calibration over a different execution family, or
+            # lower an oversize parent option just because it is structurally legal.
+            grid = _CollectiveCalibration("full")
+            obligation.collective_calibration = grid
         grid_parents = tuple(
             (key, tuple(choice.to_dict() for choice in choices))
             for key, choices in _parent_records(grid)
@@ -376,46 +469,149 @@ def select(job, obligation, selections):
     obligation.restore_identity = job._restore_identity(
         obligation, "collective", obligation.restore_members
     )
-    cache_identity = {
+    base_identity = {
         "measurement": COLLECTIVE_MEASUREMENT,
         "repetitions": {"reduction_token_target": 100, "default": 1},
         "rounds": job.session.rounds,
         "samples": job.session.samples,
-        "members": tuple((peer["device"], peer["local_key"]) for peer in peers),
+        "members": tuple((peer["hardware"], peer["local_key"]) for peer in peers),
+        "ranks": requirement.ranks,
+        "cache_policy": job.session.cache_policy,
     }
+    full_key = None
+    shape_key = None
     if bucket is not None:
-        cache_identity["collective_bucket"] = (2, bucket_payload)
-        # Version 2 bucket keys reserve this field.
-        cache_identity["bucket_calibration"] = None
-        cache_identity["collective_grid"] = (1, grid.role, grid_parents)
-    obligation.key = digest(cache_identity)
+        base_identity["collective_bucket"] = (2, bucket_payload)
+        base_identity["bucket_calibration"] = None
+        identity = {
+            **base_identity,
+            "collective_grid": (1, grid.role, grid_parents),
+        }
+        full_key = digest({**base_identity, "collective_grid": (1, "full", ())})
+        shape_key = digest({**base_identity, "collective_grid": (2, "shape")})
+    else:
+        identity = base_identity
+    # This key is only for completed selections, never measurement restore.
+    completed_key = digest(identity)
+    obligation.key = completed_key
     cache = job.session._selection_cache()
-    peers = yield from exchange(
+    record = cache.get(completed_key)
+    hit_kind = "exact" if record is not None else None
+    if record is None and bucket is not None:
+        if grid.role != "full":
+            record = cache.get(full_key)
+            if record is not None:
+                hit_kind = "full_dominates"
+        if record is None and (grid.role == "full" or job.session.cache_only):
+            record = cache.get(shape_key)
+            if record is not None:
+                hit_kind = "shape_alias"
+    legacy_key = None
+    if record is None or (grid is not None and grid.role != "reused"):
+        # Legacy keys are opaque. Probe only the exact old placement and full
+        # catalog; a pruned old digest cannot certify the omitted programs.
+        legacy = dict(
+            identity, members=tuple((p["device"], p["local_key"]) for p in peers)
+        )
+        del legacy["cache_policy"], legacy["ranks"]
+        if grid is not None:
+            legacy["collective_grid"] = (
+                1,
+                grid.role,
+                tuple(
+                    (parent.collective_record.legacy_key, choices)
+                    for parent, (_, choices) in zip(
+                        grid.parents, grid_parents, strict=True
+                    )
+                ),
+            )
+        legacy_key = digest(legacy)
+        if record is None:
+            record = cache.get(legacy_key)
+            if record is not None:
+                hit_kind = "legacy"
+    records = yield from exchange(
         requirement,
         "cache",
-        record=cache.get(obligation.key),
+        record=record,
+        hit_kind=hit_kind,
         grid_parents=grid_parents,
     )
-    _same(peers, "grid_parents")
-    record = next(
-        (peer["record"] for peer in peers if peer["record"] is not None), None
+    _same(records, "grid_parents")
+    any_scratch_limit = any(peer["has_scratch_limit"] for peer in peers)
+    admitted_set = None
+    ranked_records = sorted(
+        (source for source in records if source["record"] is not None),
+        key=lambda source: _HIT_PRIORITY.get(source["hit_kind"], 99),
     )
-    if record is not None:
-        allow_efficiency_bypass = False
+    matched_kind = None
+    record = None
+    for source in ranked_records:
+        candidate_record = source["record"]
+        source_kind = source["hit_kind"]
+        choices = (
+            (candidate_record["assignment"],)
+            if bucket is None
+            else candidate_record["coverage"].get("bucket_choices")
+        )
         if bucket is not None:
+            expected_parent_choices = (
+                grid_choices if source_kind in ("exact", "legacy") else None
+            )
             _validate_bucket_choices(
                 bucket,
-                record["coverage"].get("bucket_choices"),
-                record["assignment"],
-                grid_choices,
+                choices,
+                candidate_record["assignment"],
+                expected_parent_choices,
             )
-            allow_efficiency_bypass = grid.role == "reused" or (
-                grid.role == "refined"
-                and not any(
-                    obligation.configuration.space._passes_efficiency(choice)
-                    for choice in grid_choices
+        if any_scratch_limit and not (
+            source_kind in ("exact", "legacy") and grid_choices is not None
+        ):
+            if admitted_set is None:
+                admitted_set = {assignment for assignment, _ in obligation.candidates}
+            if any(FrozenMapping(choice) not in admitted_set for choice in choices):
+                continue
+        record = candidate_record
+        matched_kind = source_kind
+        break
+    if record is not None:
+        alias = shape_key if grid is not None and grid.role != "full" else None
+        if matched_kind == "legacy":
+            save_keys = tuple(k for k in (completed_key, alias) if k is not None)
+        elif not job.session.cache_only:
+            if matched_kind == "exact":
+                save_keys = tuple(
+                    k
+                    for k in (completed_key, alias)
+                    if k is not None and not cache.has_own(k)
+                )
+            elif matched_kind == "full_dominates":
+                save_keys = () if cache.has_own(full_key) else (full_key,)
+            elif matched_kind == "shape_alias":
+                save_keys = () if cache.has_own(shape_key) else (shape_key,)
+            else:
+                save_keys = ()
+        else:
+            save_keys = ()
+        if save_keys:
+            obligation.cache_pending = True
+            obligation.cache_save_keys = save_keys
+        allow_efficiency_bypass = bucket is not None and (
+            matched_kind == "shape_alias"
+            or (
+                matched_kind in ("exact", "legacy")
+                and (
+                    grid.role == "reused"
+                    or (
+                        grid.role == "refined"
+                        and not any(
+                            obligation.configuration.space._passes_efficiency(choice)
+                            for choice in grid_choices
+                        )
+                    )
                 )
             )
+        )
         selection = _load(
             job,
             obligation,
@@ -482,6 +678,15 @@ def select(job, obligation, selections):
             obligation.coverage["bucket_pruned_count"] = max(
                 0, before - len(obligation.candidates)
             )
+        # Ledger entries describe actual timings, including placement and
+        # admission. The restore reader also requires exact member UUIDs.
+        obligation.key = digest(
+            (
+                completed_key,
+                obligation.restore_members,
+                tuple(p["admitted"] for p in peers),
+            )
+        )
         try:
             if grid is not None and grid.role == "reused":
                 selection = yield from _reuse_calibration(
@@ -493,6 +698,14 @@ def select(job, obligation, selections):
             return job._selection(
                 obligation, obligation.configuration.default, "default"
             )
+    obligation.key = completed_key
+    if (
+        obligation.cache_pending
+        and not obligation.cache_save_keys
+        and grid is not None
+        and grid.role != "full"
+    ):
+        obligation.cache_save_keys = (completed_key, shape_key)
     if grid is not None:
         obligation.collective_record = _CollectiveCalibrationRecord(
             bucket,
@@ -501,6 +714,8 @@ def select(job, obligation, selections):
             FrozenMapping(obligation.coverage),
             grid.role,
             _parent_records(grid),
+            admission,
+            legacy_key,
         )
     return selection
 
@@ -659,10 +874,17 @@ def _restored(job, obligation):
     """
     local = {}
     if obligation.key is not None:
-        local = job._restored_measurements(
-            obligation,
-            job.session._race_progress_cache(),
-            range(len(obligation.candidates)),
+        cache = job.session._race_progress_cache()
+        indices = range(len(obligation.candidates))
+        local = job._restored_measurements(obligation, cache, indices)
+        local.update(
+            (
+                yield from job._restore_after_publish(
+                    obligation,
+                    cache,
+                    [index for index in indices if index not in local],
+                )
+            )
         )
     peers = yield from exchange(
         obligation.request.collective,

@@ -233,9 +233,14 @@ def test_match_latency_prefers_exact_programs_then_artifact_digests():
     tombstoned = newer + [(a2, None, 5)]
     assert _restore.match_latency(tombstoned, a3, lookup) is None
     assert _restore.match_latency(tombstoned, a1, lookup) is None
-    # Programs without digests (other dialects, missing objects) never match.
-    triton = _restore.program_list([("triton", "a1"), ("cute", "a2")])
-    assert _restore.match_latency(rows, triton, lookup) is None
+    # Other dialects' keys must be equal themselves; CuTe ones by digest.
+    mixed = _restore.program_list([("triton", "t1"), ("cute", "a1")])
+    rows_mixed = rows + [(mixed, 3.0, 6)]
+    rekeyed = _restore.program_list([("triton", "t1"), ("cute", "a2")])
+    assert _restore.match_latency(rows_mixed, rekeyed, lookup) == 3.0
+    other = _restore.program_list([("triton", "t2"), ("cute", "a2")])
+    assert _restore.match_latency(rows_mixed, other, lookup) is None
+    # Missing objects never match.
     del digests["a1"], digests["a3"]
     assert _restore.match_latency(rows, a2, lookup) is None
 
@@ -667,6 +672,105 @@ def test_race_restores_rekeyed_programs_with_equal_artifacts(tmp_path, monkeypat
     assert attempted == [6, 24]
     # Recorded digests are not recomputed.
     assert not {"w1-v1", "w2-v1", "w4-v1", "w8-v1"} & set(reads)
+
+
+def _publish_on_compile(monkeypatch, changed=()):
+    """CuTe objects exist only once compiled; ``changed`` keys rebuild new code."""
+    published = set()
+    compile_ = PreparationJob._compile
+
+    def compile(job, obligation, config, *, required):
+        programs = yield from compile_(job, obligation, config, required=required)
+        published.update(program.key for program in programs)
+        return programs
+
+    def file_digest(path):
+        key = Path(path).stem
+        if key not in published:
+            return None
+        return "changed" if key in changed else key.split("-v")[0]
+
+    monkeypatch.setattr(PreparationJob, "_compile", compile)
+    monkeypatch.setattr(
+        PreparationJob,
+        "_programs_available",
+        lambda job, programs: {program.key for program in programs} <= published,
+    )
+    monkeypatch.setattr(session_module, "file_digest", file_digest)
+
+
+def test_race_restores_rekeyed_programs_once_their_objects_are_published(
+    tmp_path, monkeypatch
+):
+    # Every program key changes, as after a compiler or key-code bump, so no
+    # rebuilt object exists when the race looks up its restore rows.
+    batches, versions = [], {}
+    _deterministic_timer(monkeypatch, batches=batches)
+    _fake_programs(monkeypatch, versions, dialect="cute")
+    _publish_on_compile(monkeypatch, changed={"w8-v2"})
+    with session(tmp_path, race_batch=2) as engine:
+        assert engine.prepare((_race_request([]),)).benchmarked_candidates == 4
+    versions.update({1: 2, 2: 2, 4: 2, 8: 2})
+    batches.clear()
+    attempted = []
+    with session(tmp_path, race_batch=2) as engine:
+        result = engine.prepare((_race_request(attempted),))
+        assert result.selections["race"].source == "tuned"
+        assert result.selections["race"].config.width == 2
+        assert result.restored_candidates == 3
+        assert result.benchmarked_candidates == 1
+        records = engine._race_progress_cache().ledger_records()
+    # Only width 8, whose rebuilt object differs, races the restored champion.
+    assert batches == [(6, 24)]
+    assert attempted == [6, 24]
+    restored = {c["index"]: c["restored"] for c in records[-1]["record"]["candidates"]}
+    assert restored == {0: True, 1: True, 2: True, 3: False}
+
+
+def test_collective_race_restores_rekeyed_programs_once_published(
+    tmp_path, monkeypatch
+):
+    batches, versions = [], {}
+    _deterministic_timer(monkeypatch, batches=batches)
+    _fake_programs(monkeypatch, versions, dialect="cute")
+    _publish_on_compile(monkeypatch, changed={"w8-v2"})
+    monkeypatch.setattr(
+        _collective, "capture_benchmark_call", lambda call, **kwargs: call
+    )
+
+    def requests(attempted):
+        tuning = replace(
+            contract(values=(1, 2, 4, 8)), collective_signature=lambda q: q.rows
+        )
+        return (
+            _race_request(
+                attempted,
+                tuning=tuning,
+                collective=CollectiveRequirement("group/publish", (0, 1)),
+            ),
+        )
+
+    def coordinate(progress):
+        if progress.ready_collective_tuning is not None:
+            exchange = progress.ready_collective_tuning
+            return (exchange, exchange)
+        if progress.ready_collectives:
+            return progress.ready_collectives[0].key
+        return None
+
+    with session(tmp_path) as engine:
+        result = engine.prepare(requests([]), coordinator=coordinate)
+        assert result.benchmarked_candidates == 4
+    versions.update({1: 2, 2: 2, 4: 2, 8: 2})
+    batches.clear()
+    attempted = []
+    with session(tmp_path) as engine:
+        result = engine.prepare(requests(attempted), coordinator=coordinate)
+        assert result.selections["race"].config.width == 2
+        assert result.restored_candidates == 3
+        assert result.benchmarked_candidates == 1
+    assert batches == [(6, 24)]
+    assert attempted == [6, 24]
 
 
 def test_rejected_restored_champion_disables_restore_for_the_race(
