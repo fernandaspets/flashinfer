@@ -29,6 +29,14 @@ def _is_ep_world_size(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 1
 
 
+def _is_valid_single_rank_ep(world_size: object, layout: object) -> bool:
+    return (
+        type(world_size) is int
+        and world_size == 1
+        and layout in ("interleaved", "contiguous")
+    )
+
+
 @dataclass(frozen=True)
 class MoeDecodeQuery:
     """Numerical and lowering contract for a planned token capacity."""
@@ -1436,7 +1444,7 @@ class MoeRouteQuery:
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
-        if not _is_ep_world_size(self.ep_world_size):
+        if _is_valid_single_rank_ep(self.ep_world_size, self.ep_layout):
             payload.pop("ep_world_size", None)
             payload.pop("ep_layout", None)
         return payload

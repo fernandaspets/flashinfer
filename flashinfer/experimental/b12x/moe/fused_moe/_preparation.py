@@ -43,6 +43,7 @@ from ._tuning import (
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
     _is_ep_world_size,
+    _is_valid_single_rank_ep,
     route_contract_for_query,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
@@ -108,8 +109,7 @@ class RouteTopKInvocation:
             ep_world_size=self.ep_world_size,
             ep_layout=(
                 "interleaved"
-                if not _is_ep_world_size(self.ep_world_size)
-                and self.ep_layout in ("interleaved", "contiguous")
+                if _is_valid_single_rank_ep(self.ep_world_size, self.ep_layout)
                 else self.ep_layout
             ),
         )
@@ -3058,71 +3058,48 @@ def compile_route_topk(query_payload, ordinal):
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     use_pdl = get_sm_version(ordinal) >= 120
+    base_args = (
+        getattr(torch, query.logits_dtype),
+        torch.float32,
+        torch.int32,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.bool if query.has_image_mask else torch.float32,
+        query.logits_row_stride,
+        query.topk_row_stride,
+        query.ids_row_stride,
+        query.weights_row_stride,
+        1 if query.has_correction_bias else 0,
+        1 if query.has_image_correction_bias else 0,
+        1 if query.has_image_mask else 0,
+        query.routed_scaling_factor,
+        query.num_experts,
+        torch.int32,
+    )
+    warmup_kwargs = {
+        "BLOCK_E": block_e,
+        "TOP_K": query.top_k,
+        "TOPK_BLOCK": topk_block,
+        "RENORMALIZE": query.renormalize,
+        "SCORE_FUNC": query.score_func,
+        "HAS_CORRECTION_BIAS": query.has_correction_bias,
+        "HAS_IMAGE_BIAS": query.has_image_correction_bias,
+        "HAS_VALID_TOKENS": query.has_valid_tokens,
+        "USE_PDL": use_pdl,
+        "num_warps": 4 if block_e <= 512 else 8,
+        "grid": (query.num_tokens,),
+    }
     with torch.cuda.device(ordinal):
-        if query.ep_world_size > 1:
+        if _is_ep_world_size(query.ep_world_size):
             return _route_topk_ep_local_kernel.warmup(
-                getattr(torch, query.logits_dtype),
-                torch.float32,
+                *base_args,
                 torch.int32,
-                torch.float32,
-                torch.float32,
-                torch.float32,
-                torch.bool if query.has_image_mask else torch.float32,
-                query.logits_row_stride,
-                query.topk_row_stride,
-                query.ids_row_stride,
-                query.weights_row_stride,
-                1 if query.has_correction_bias else 0,
-                1 if query.has_image_correction_bias else 0,
-                1 if query.has_image_mask else 0,
-                query.routed_scaling_factor,
-                query.num_experts,
-                torch.int32,
-                torch.int32,
-                BLOCK_E=block_e,
-                TOP_K=query.top_k,
-                TOPK_BLOCK=topk_block,
-                RENORMALIZE=query.renormalize,
-                SCORE_FUNC=query.score_func,
-                HAS_CORRECTION_BIAS=query.has_correction_bias,
-                HAS_IMAGE_BIAS=query.has_image_correction_bias,
-                HAS_VALID_TOKENS=query.has_valid_tokens,
                 EP_WORLD_SIZE=query.ep_world_size,
                 EP_CONTIGUOUS=(query.ep_layout == "contiguous"),
-                USE_PDL=use_pdl,
-                num_warps=4 if block_e <= 512 else 8,
-                grid=(query.num_tokens,),
+                **warmup_kwargs,
             )
-        return _route_topk_kernel.warmup(
-            getattr(torch, query.logits_dtype),
-            torch.float32,
-            torch.int32,
-            torch.float32,
-            torch.float32,
-            torch.float32,
-            torch.bool if query.has_image_mask else torch.float32,
-            query.logits_row_stride,
-            query.topk_row_stride,
-            query.ids_row_stride,
-            query.weights_row_stride,
-            1 if query.has_correction_bias else 0,
-            1 if query.has_image_correction_bias else 0,
-            1 if query.has_image_mask else 0,
-            query.routed_scaling_factor,
-            query.num_experts,
-            torch.int32,
-            BLOCK_E=block_e,
-            TOP_K=query.top_k,
-            TOPK_BLOCK=topk_block,
-            RENORMALIZE=query.renormalize,
-            SCORE_FUNC=query.score_func,
-            HAS_CORRECTION_BIAS=query.has_correction_bias,
-            HAS_IMAGE_BIAS=query.has_image_correction_bias,
-            HAS_VALID_TOKENS=query.has_valid_tokens,
-            USE_PDL=use_pdl,
-            num_warps=4 if block_e <= 512 else 8,
-            grid=(query.num_tokens,),
-        )
+        return _route_topk_kernel.warmup(*base_args, **warmup_kwargs)
 
 
 @dataclass(frozen=True)
@@ -3176,7 +3153,7 @@ class _RouteTopKState:
             raise ValueError(
                 "image routing controls differ from the prepared route invocation"
             )
-        if (ep_rank is not None) != (self.query.ep_world_size > 1):
+        if (ep_rank is not None) != _is_ep_world_size(self.query.ep_world_size):
             raise ValueError(
                 "EP rank tensor presence differs from the prepared route invocation"
             )

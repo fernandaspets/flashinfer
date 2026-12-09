@@ -25,6 +25,7 @@ from b12x.moe.fused_moe._tuning import (
     route_contract_for_query,
 )
 from b12x.preparation import PreparationSession, PreparedCall
+from b12x.preparation.session import _declaration_key
 
 _CUDA_REQUIRED = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA device required"
@@ -132,6 +133,10 @@ def test_route_tuning_contract_v23_invariance_and_v24_ep_local():
     c_default.validate_query(q_default, None)
 
     for layout in ("interleaved", "contiguous"):
+        q_single = _sample_query(ep_world_size=1, ep_layout=layout)
+        assert route_contract_for_query(q_single).encode_query(q_single) == encoded
+
+    for layout in ("interleaved", "contiguous"):
         q_ep = _sample_query(ep_world_size=4, ep_layout=layout)
         c_ep = route_contract_for_query(q_ep)
         assert c_ep is not ROUTE_TUNING
@@ -178,7 +183,20 @@ def test_route_topk_invocation_and_plan_contract_selection():
     assert plan_ep.query.ep_layout == "contiguous"
 
 
-def test_route_topk_invocation_preserves_invalid_layout_when_single_rank():
+def test_route_topk_invocation_preserves_invalid_layout_when_single_rank(monkeypatch):
+    stub_kernel = SimpleNamespace(warmup=lambda *args, **kwargs: "compiled")
+    monkeypatch.setattr(routing, "_route_topk_kernel", stub_kernel)
+    monkeypatch.setattr(_preparation, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    inv_valid = RouteTopKInvocation(
+        num_tokens=32,
+        num_experts=384,
+        top_k=6,
+        logits_dtype="bfloat16",
+        score_func="sqrtsoftplus",
+        ep_world_size=1,
+        ep_layout="interleaved",
+    )
     inv_bad = RouteTopKInvocation(
         num_tokens=32,
         num_experts=384,
@@ -190,12 +208,36 @@ def test_route_topk_invocation_preserves_invalid_layout_when_single_rank():
     )
     q_bad = inv_bad.query()
     assert q_bad.ep_layout == "striped"
+    encoded = q_bad.to_dict()
+    assert encoded["ep_world_size"] == 1
+    assert encoded["ep_layout"] == "striped"
+    assert _declaration_key(plan_route_topk(inv_bad)) != _declaration_key(
+        plan_route_topk(inv_valid)
+    )
+    contract = route_contract_for_query(q_bad)
     with pytest.raises(ValueError, match="ep_layout"):
-        route_contract_for_query(q_bad).validate_query(q_bad, None)
+        contract.validate_query(q_bad, None)
+    with pytest.raises(ValueError, match="ep_layout"):
+        compile_route_topk(contract.encode_query(q_bad), 0)
 
 
-@pytest.mark.parametrize("bad_world_size", [None, "4", True, 1.5])
-def test_non_int_ep_world_size_reaches_value_error_validation(bad_world_size):
+@pytest.mark.parametrize("bad_world_size", [0, -2, True, False, None, "4", 1.0, 1.5])
+def test_non_int_ep_world_size_reaches_value_error_validation(
+    monkeypatch, bad_world_size
+):
+    stub_kernel = SimpleNamespace(warmup=lambda *args, **kwargs: "compiled")
+    monkeypatch.setattr(routing, "_route_topk_kernel", stub_kernel)
+    monkeypatch.setattr(_preparation, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    inv_valid = RouteTopKInvocation(
+        num_tokens=32,
+        num_experts=384,
+        top_k=6,
+        logits_dtype="bfloat16",
+        score_func="sqrtsoftplus",
+        ep_world_size=1,
+        ep_layout="interleaved",
+    )
     inv = RouteTopKInvocation(
         num_tokens=32,
         num_experts=384,
@@ -207,17 +249,22 @@ def test_non_int_ep_world_size_reaches_value_error_validation(bad_world_size):
     )
     q_inv = inv.query()
     assert q_inv.ep_world_size == bad_world_size
+    assert type(q_inv.ep_world_size) is type(bad_world_size)
+    assert q_inv.ep_layout == "contiguous"
     encoded = q_inv.to_dict()
-    assert "ep_world_size" not in encoded
-    assert "ep_layout" not in encoded
+    assert "ep_world_size" in encoded
+    assert encoded["ep_world_size"] == bad_world_size
+    assert type(encoded["ep_world_size"]) is type(bad_world_size)
+    assert encoded["ep_layout"] == "contiguous"
+    assert _declaration_key(plan_route_topk(inv)) != _declaration_key(
+        plan_route_topk(inv_valid)
+    )
     contract = route_contract_for_query(q_inv)
     assert contract is ROUTE_TUNING
     with pytest.raises(ValueError, match="ep_world_size"):
         contract.validate_query(q_inv, None)
-
-    raw_payload = asdict(_sample_query(ep_world_size=bad_world_size))
     with pytest.raises(ValueError, match="ep_world_size"):
-        compile_route_topk(raw_payload, 0)
+        compile_route_topk(contract.encode_query(q_inv), 0)
 
 
 @pytest.mark.parametrize(
@@ -439,6 +486,31 @@ def test_compile_route_topk_ep_local_warmup_abi(monkeypatch):
     assert kwargs["USE_PDL"] is True
 
 
+def test_compile_route_topk_default_warmup_abi(monkeypatch):
+    warmup_calls = []
+    arg_names = list(routing._route_topk_kernel.arg_names)
+    stub_kernel = SimpleNamespace(
+        warmup=lambda *args, **kwargs: warmup_calls.append((args, kwargs)) or "compiled"
+    )
+    monkeypatch.setattr(routing, "_route_topk_kernel", stub_kernel)
+    monkeypatch.setattr(_preparation, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    query = _sample_query(num_tokens=17, ep_world_size=1, ep_layout="interleaved")
+    payload = route_contract_for_query(query).encode_query(query)
+    fn = getattr(compile_route_topk, "__wrapped__", compile_route_topk)
+    assert fn(payload, 0) == "compiled"
+    assert len(warmup_calls) == 1
+    pos_args, kwargs = warmup_calls[0]
+    assert len(pos_args) == 17
+    assert kwargs["grid"] == (17,)
+    assert kwargs["num_warps"] == 4
+    constexpr_keys = set(kwargs) - {"grid", "num_warps"}
+    assert set(arg_names[17:]) == constexpr_keys
+    assert "EP_WORLD_SIZE" not in kwargs
+    assert "EP_CONTIGUOUS" not in kwargs
+    assert kwargs["USE_PDL"] is True
+
+
 def test_token_outer_compile_programs_uses_v23_encoded_route_query(monkeypatch):
     route_payloads = []
     stub_kernel = SimpleNamespace(warmup=lambda *args, **kwargs: "k")
@@ -522,6 +594,34 @@ def test_route_topk_state_rejects_mismatched_ep_rank_presence():
     )
     with pytest.raises(ValueError, match="EP rank tensor presence"):
         state_plain.run(logits, topk_logits, topk_ids, topk_weights, ep_rank=ep_rank)
+
+
+@pytest.mark.parametrize("bad_world_size", [0, -2, True, False, None, "4", 1.0, 1.5])
+@pytest.mark.parametrize("provide_rank", [False, True])
+def test_route_topk_state_rejects_invalid_ep_world_size_with_value_error(
+    bad_world_size, provide_rank
+):
+    logits = torch.zeros((4, 32), dtype=torch.bfloat16)
+    topk_logits = torch.zeros((4, 4), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 4), dtype=torch.int32)
+    topk_weights = torch.zeros((4, 4), dtype=torch.float32)
+    ep_rank = torch.tensor([0], dtype=torch.int32) if provide_rank else None
+    state_bad = _RouteTopKState(
+        _sample_query(
+            num_tokens=4,
+            num_experts=32,
+            top_k=4,
+            has_correction_bias=False,
+            logits_row_stride=32,
+            topk_row_stride=4,
+            ids_row_stride=4,
+            weights_row_stride=4,
+            ep_world_size=bad_world_size,
+        ),
+        launcher=None,
+    )
+    with pytest.raises(ValueError):
+        state_bad.run(logits, topk_logits, topk_ids, topk_weights, ep_rank=ep_rank)
 
 
 def test_route_topk_custom_op_fake_tracing_accepts_optional_ep_rank():
