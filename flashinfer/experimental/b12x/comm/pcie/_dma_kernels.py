@@ -1328,16 +1328,20 @@ def _compile(
 
 
 @program_cache
-def _compiled_flag(mode: bool | str) -> Callable:
-    norm = ("wait" if mode else "set") if isinstance(mode, bool) else str(mode)
-    launch = _FlagLaunch(norm)
+def _compiled_flag_cached(mode: str) -> Callable:
+    launch = _FlagLaunch(mode)
     return _compile(
         "comm.pcie_dma.flag",
-        (norm,),
+        (mode,),
         launch,
         _fake_ptr(Uint32, 4),
         _fake_ptr(Uint32, 4),
     )
+
+
+def _compiled_flag(mode: bool | str) -> Callable:
+    norm = ("wait" if mode else "set") if isinstance(mode, bool) else str(mode)
+    return _compiled_flag_cached(norm)
 
 
 @program_cache
@@ -1558,10 +1562,16 @@ class DmaKernels:
         raw = self._require_launchers().wait_prev_flag
         if raw is None:
             raise RuntimeError("DMA wait_prev_flag launcher was not prepared")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            1,
+            stream=launch_stream,
+            owner="PCIe DMA wait_prev_flag",
+        )
         raw(
             _ptr(Uint32, flag_ptr, 4),
             _ptr(Uint32, counter_ptr, 4),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     def dma_add(

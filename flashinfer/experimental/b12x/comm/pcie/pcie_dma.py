@@ -218,7 +218,12 @@ class PCIeDmaAllReduce:
 
     A channel is a single ordered stream context; concurrent use from
     multiple CUDA streams needs separate channels (same contract as the
-    oneshot runtime).
+    oneshot runtime). Because ring collectives defer waiting on the previous
+    call's trailing done flag until the next call's entry, after a ring call
+    returns (even after rank-local ``torch.cuda.synchronize(self.device)``) a
+    neighbor's trailing ``dma_set_flag`` targeting ``self._flags_base[rank]``
+    may still be in flight; custom IPC/VMM owners must perform a cross-rank
+    barrier (or call :meth:`close`) before zeroing or unmapping ``_slab``.
     """
 
     def __init__(
@@ -1870,8 +1875,8 @@ class PCIeDmaAllReduce:
         All-peer entry (ready) and exit (done) handshakes on the shared A2A
         barrier slots keep scratch buffers and monotonic flag slots race-free
         when interleaved on the same channel with ring collectives (whose
-        neighbor-only exit handshake does not synchronize non-neighbor peers)
-        or with differently chunked compressed all-reduce calls.
+        deferred neighbor-only trailing done flag does not synchronize peers
+        before return) or with differently chunked compressed all-reduce calls.
         """
 
         kernels = self._kernels
