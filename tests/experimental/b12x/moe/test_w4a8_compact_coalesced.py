@@ -753,7 +753,11 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
         assert plan_mx._prepared.state.config.backend == "micro"
     else:
         assert plan_mx._prepared.state.config.backend == "dynamic"
-        expected_tm = 64 if torch.cuda.get_device_capability(device) == (12, 0) else 16
+        expected_tm = (
+            (128 if num_tokens * top_k >= 24 * e else 64)
+            if torch.cuda.get_device_capability(device) == (12, 0)
+            else 16
+        )
         assert plan_mx._prepared.state.config.dynamic_tile_m == expected_tm
 
     sc_bf16 = torch.zeros(

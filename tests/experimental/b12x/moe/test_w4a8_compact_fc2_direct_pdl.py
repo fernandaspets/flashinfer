@@ -24,6 +24,10 @@ from b12x.moe._shared.kernels.w4a8_compact_projection import (
 
 def _fake_sm120_attr(attr, device_id=0):
     name = str(attr)
+    if "COMPUTE_CAPABILITY_MAJOR" in name:
+        return 12
+    if "COMPUTE_CAPABILITY_MINOR" in name:
+        return 0
     if "SHARED_MEMORY" in name or "OPTIN" in name:
         return 101376
     if "REGISTERS_PER_MULTIPROCESSOR" in name:
