@@ -29,6 +29,7 @@ only) compares dependency names and collective ranks instead, on both sides.
 from __future__ import annotations
 
 import json
+import math
 
 from ._cache import _json, digest
 from ._ledger import LEDGER_VERSION
@@ -39,10 +40,25 @@ NAMES = "names"
 DEPENDENCY_POLICIES = (STRICT, NAMES)
 
 
+_VERSION_FIELDS = (
+    "query_schema_version",
+    "config_schema_version",
+    "semantic_version",
+)
+
+
+def _normalize_protocol(protocol):
+    """Drop execution-concurrency metadata that does not affect timing context."""
+    return {key: value for key, value in protocol.items() if key != "compile_workers"}
+
+
 def restore_identity(
     *,
     kind,
     component_id,
+    query_schema_version,
+    config_schema_version,
+    semantic_version,
     query,
     invocation,
     pin,
@@ -58,11 +74,14 @@ def restore_identity(
             "restore": RESTORE_VERSION,
             "kind": kind,
             "component": component_id,
+            "query_schema_version": query_schema_version,
+            "config_schema_version": config_schema_version,
+            "semantic_version": semantic_version,
             "query": query,
             "invocation": invocation,
             "pin": pin,
             "dependencies": dependencies,
-            "protocol": protocol,
+            "protocol": _normalize_protocol(protocol),
             "members": members,
         }
     )
@@ -104,21 +123,27 @@ def program_digests(programs, digest_of):
 def match_latency(rows, programs, digests=None):
     """The restored latency of one candidate among same-config restore rows.
 
-    ``rows`` are ``(program list, latency or None, ledger id)``. An equal
-    program list decides, including a rejection (``None``). Otherwise the
-    latest live row whose artifact digests equal the candidate's matches;
-    ``digests(program list)`` returns them or ``None``.
+    ``rows`` are ``(program list, latency or None, ledger id)``. Exact program
+    list matches and equal sorted artifact-digest matches are evaluated jointly
+    by descending ``ledger_id`` so the newest observation (including a ``None``
+    rejection tombstone) governs. Ties on ``ledger_id`` prefer an exact match.
     """
-    for row_programs, latency, _ in rows:
+    ordered = sorted(
+        rows,
+        key=lambda row: (row[2], row[0] == programs),
+        reverse=True,
+    )
+    wanted = None
+    wanted_computed = False
+    for row_programs, latency, _ in ordered:
         if row_programs == programs:
             return latency
-    if digests is None:
-        return None
-    wanted = digests(programs)
-    if wanted is None:
-        return None
-    for row_programs, latency, _ in sorted(rows, key=lambda row: -row[2]):
-        if latency is not None and digests(row_programs) == wanted:
+        if digests is None:
+            continue
+        if not wanted_computed:
+            wanted = digests(programs)
+            wanted_computed = True
+        if wanted is not None and digests(row_programs) == wanted:
             return latency
     return None
 
@@ -127,6 +152,7 @@ def record_identity(record, *, dependency_policy=STRICT):
     """The restore identity of a ledger record under a dependency policy."""
     if record.get("ledger_version") != LEDGER_VERSION:
         return None
+    versions = {field: record.get(field) for field in _VERSION_FIELDS}
     names = list(record.get("dependencies") or ())
     members = record.get("members")
     if dependency_policy == NAMES:
@@ -134,6 +160,8 @@ def record_identity(record, *, dependency_policy=STRICT):
         if record["kind"] == "collective":
             members = {"ranks": list(record["shard"]["ranks"])}
     elif dependency_policy == STRICT:
+        if any(value is None for value in versions.values()):
+            return None
         dependencies = record.get("dependency_selections")
         if dependencies is None and not names:
             dependencies = []
@@ -142,6 +170,7 @@ def record_identity(record, *, dependency_policy=STRICT):
     return restore_identity(
         kind=record["kind"],
         component_id=record["component_id"],
+        **versions,
         query=record["query"],
         invocation=record["invocation"],
         pin=record["pin"],
@@ -189,3 +218,35 @@ def restore_rows(record):
 def best_restored(measurements):
     """The restored champion: lowest latency, enumeration order breaking ties."""
     return min(measurements, key=lambda index: (measurements[index], index))
+
+
+def normalize_batch_latencies(trials, latencies_us, measurements, champion):
+    """Scale paired batch latencies onto the carried champion's prior baseline.
+
+    Retains relative ordering inside the batch while keeping restored losers,
+    re-measured candidates, sharded exports, and bucket rankings on a single
+    clock scale across thermal or frequency drift.
+    """
+    raw = [float(latency) for latency in latencies_us]
+    if champion is None or not trials:
+        return raw
+    old_latency = measurements.get(champion.index)
+    if old_latency is None or not math.isfinite(old_latency) or old_latency <= 0.0:
+        return raw
+    champ_pos = next(
+        (pos for pos, trial in enumerate(trials) if trial.index == champion.index),
+        None,
+    )
+    if champ_pos is None:
+        return raw
+    new_latency = raw[champ_pos]
+    if not math.isfinite(new_latency) or new_latency <= 0.0:
+        return raw
+    scale = old_latency / new_latency
+    if not math.isfinite(scale) or scale <= 0.0:
+        return raw
+    scaled = [
+        float(old_latency) if latency == new_latency else latency * scale
+        for latency in raw
+    ]
+    return scaled if all(math.isfinite(value) for value in scaled) else raw

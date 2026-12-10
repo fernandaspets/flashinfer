@@ -62,6 +62,7 @@ from ._restore import (
     best_restored,
     config_identity,
     match_latency,
+    normalize_batch_latencies,
     program_digests,
     program_list,
     restore_identity,
@@ -1840,6 +1841,9 @@ class PreparationJob:
         return restore_identity(
             kind=kind,
             component_id=plan.component_id,
+            query_schema_version=contract.query_schema_version,
+            config_schema_version=contract.config_schema_version,
+            semantic_version=contract.semantic_version,
             query=configuration.encoded_query.to_dict(),
             invocation=plan.invocation.to_dict(),
             pin=None
@@ -3083,6 +3087,7 @@ class PreparationJob:
                 checkpoint_key,
                 [index for index, _ in local_candidates],
             )
+        normalize_to_baseline = checkpoint is not None
         measurements = {} if checkpoint is None else dict(checkpoint.measurements)
         if not set(measurements).issubset(index for index, _ in local_candidates):
             raise ValueError("race checkpoint contains candidates outside its shard")
@@ -3388,11 +3393,16 @@ class PreparationJob:
                     ),
                 )
                 best_index = trials[best].index
-                measurements.update(
-                    (trial.index, float(latency))
-                    for trial, latency in zip(
-                        trials, measurement.latencies_us, strict=True
+                batch_latencies = (
+                    normalize_batch_latencies(
+                        trials, measurement.latencies_us, measurements, champion
                     )
+                    if normalize_to_baseline
+                    else [float(latency) for latency in measurement.latencies_us]
+                )
+                measurements.update(
+                    (trial.index, latency)
+                    for trial, latency in zip(trials, batch_latencies, strict=True)
                 )
                 ledger.batch(
                     self._batch_index,
@@ -3415,7 +3425,7 @@ class PreparationJob:
                             trial.close()
                             live.remove(trial)
                 champion = trials[best]
-                champion.latency_us = float(measurement.latencies_us[best])
+                champion.latency_us = batch_latencies[best]
                 with self._timing.span("trial_reclamation"):
                     self._program_cache.clear()
                     if self.session.reclaim_programs_enabled:

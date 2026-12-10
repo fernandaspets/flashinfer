@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import struct
 
+import pytest
+
 from b12x._lib.compile_plan import ProgramKey
 from b12x.preparation import CollectiveRequirement, PreparedCall
 from b12x.preparation import _artifact, _collective, _race_cache, _restore
@@ -37,6 +39,9 @@ def _context(**changes):
     context = dict(
         kind="local",
         component_id="test.arithmetic",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
         query={"rows": 3},
         invocation={"mode": "a"},
         pin=None,
@@ -63,6 +68,9 @@ def _record(
         "kind": base["kind"],
         "key": fingerprint,
         "component_id": base["component_id"],
+        "query_schema_version": base["query_schema_version"],
+        "config_schema_version": base["config_schema_version"],
+        "semantic_version": base["semantic_version"],
         "query": base["query"],
         "invocation": base["invocation"],
         "pin": base["pin"],
@@ -108,6 +116,9 @@ def test_restore_identity_ignores_contract_and_tracks_timing_context():
         == identity
     )
     changes = (
+        {"query_schema_version": 2},
+        {"config_schema_version": 2},
+        {"semantic_version": 2},
         {"query": {"rows": 4}},
         {"invocation": {"mode": "b"}},
         {"pin": {"width": 2}},
@@ -118,6 +129,28 @@ def test_restore_identity_ignores_contract_and_tracks_timing_context():
     )
     for change in changes:
         assert _restore.restore_identity(**_context(**change)) != identity
+    # compile_workers does not perturb restore identity for either current or legacy rows.
+    assert (
+        _restore.restore_identity(
+            **_context(protocol={**PROTOCOL, "compile_workers": 8})
+        )
+        == identity
+    )
+    assert (
+        _restore.record_identity(
+            _record([], protocol={**PROTOCOL, "compile_workers": 4})
+        )
+        == identity
+    )
+    # Missing contract version fields fail closed under STRICT but remain readable under NAMES.
+    for field in ("query_schema_version", "config_schema_version", "semantic_version"):
+        unversioned = dict(record)
+        del unversioned[field]
+        assert _restore.record_identity(unversioned) is None
+        assert (
+            _restore.record_identity(unversioned, dependency_policy=_restore.NAMES)
+            is not None
+        )
     dependency = [{"component": "x", "config": {"width": 1}}]
     assert _restore.restore_identity(
         **_context(dependencies=dependency)
@@ -189,11 +222,17 @@ def test_match_latency_prefers_exact_programs_then_artifact_digests():
         return _restore.program_digests(programs, digests.get)
 
     assert _restore.match_latency(rows, a2, lookup) == 4.0
-    # The newest live row with equal digests wins; an exact tombstone decides.
+    # Exact and artifact-digest matches share descending ledger_id precedence,
+    # including None rejection tombstones.
     assert _restore.match_latency(rows + [(a2, None, 5)], a2, lookup) is None
-    newer = rows + [(_restore.program_list([("cute", "a3")]), 2.0, 4)]
+    a3 = _restore.program_list([("cute", "a3")])
     digests["a3"] = "x"
+    newer = rows + [(a3, 2.0, 4)]
     assert _restore.match_latency(newer, a2, lookup) == 2.0
+    assert _restore.match_latency(newer, a1, lookup) == 2.0
+    tombstoned = newer + [(a2, None, 5)]
+    assert _restore.match_latency(tombstoned, a3, lookup) is None
+    assert _restore.match_latency(tombstoned, a1, lookup) is None
     # Programs without digests (other dialects, missing objects) never match.
     triton = _restore.program_list([("triton", "a1"), ("cute", "a2")])
     assert _restore.match_latency(rows, triton, lookup) is None
@@ -204,38 +243,64 @@ def test_match_latency_prefers_exact_programs_then_artifact_digests():
 def _section_headers(sections, names_offset):
     return b"".join(
         struct.pack(
-            "<IIQQQQIIQQ", name, kind, flags, 0, offset, len(body), 0, info, 1, 0
+            "<IIQQQQIIQQ",
+            name,
+            kind,
+            flags,
+            0,
+            offset,
+            len(body),
+            link,
+            info,
+            1,
+            entsize,
         )
-        for (name, kind, flags, info, body), offset in sections
+        for (name, kind, flags, link, info, entsize, body), offset in sections
     )
 
 
-def _elf(machine, sections):
-    """Little-endian ELF64 with ``sections`` as (name, type, flags, info, body)."""
+def _elf(machine, sections, *, e_flags=0):
+    """Little-endian ELF64 with ``sections`` tuples of 5 or 7 header fields."""
     names = b"\0"
     named = []
-    for name, kind, flags, info, body in sections:
-        named.append((len(names), kind, flags, info, body))
+    for section in sections:
+        if len(section) == 5:
+            name, kind, flags, info, body = section
+            link = entsize = 0
+        else:
+            name, kind, flags, link, info, entsize, body = section
+        named.append((len(names), kind, flags, link, info, entsize, body))
         names += name.encode() + b"\0"
-    named.append((len(names), 3, 0, 0, names + b".shstrtab\0"))
-    entries = [(0, 0, 0, 0, b"")] + named
+    named.append((len(names), 3, 0, 0, 0, 0, names + b".shstrtab\0"))
+    entries = [(0, 0, 0, 0, 0, 0, b"")] + named
     data = bytearray(64)
     placed = []
     for entry in entries:
         placed.append((entry, len(data)))
-        data += entry[4]
+        data += entry[6]
     shoff = len(data)
     data += _section_headers(placed, 0)
     header = bytearray(64)
     header[0:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<HH", header, 16, 1, machine)
     struct.pack_into("<Q", header, 40, shoff)
+    struct.pack_into("<I", header, 48, e_flags)
     struct.pack_into("<HHH", header, 58, 64, len(entries), len(entries) - 1)
     data[0:64] = header
     return bytes(data)
 
 
-def _cubin(key, code=b"\x01\x02", registers=32, shared=1024):
+def _cubin(
+    key,
+    code=b"\x01\x02",
+    registers=32,
+    shared=1024,
+    *,
+    e_flags=0,
+    const_bank="constant2",
+    const_data=b"\xaa\xbb",
+    extra_sections=(),
+):
     return _elf(
         _artifact.EM_CUDA,
         [
@@ -243,41 +308,95 @@ def _cubin(key, code=b"\x01\x02", registers=32, shared=1024):
             (f".nv.info.b12x_cute_{key}_kernel", 0x70000000, 0, 0, b"\x04\x11"),
             (f".nv.shared.b12x_cute_{key}_kernel", 8, 3, 0, b"\0" * shared),
             (f".nv.constant0.b12x_cute_{key}_kernel", 1, 2, 0, b"\0" * 64),
+            (f".nv.{const_bank}.b12x_cute_{key}_kernel", 1, 2, 0, const_data),
             (".strtab", 3, 0, 0, f"b12x_cute_{key}_kernel\0".encode()),
+            *extra_sections,
         ],
+        e_flags=e_flags,
     )
 
 
-def _host_object(key, cubin):
-    """A host relocatable embedding ``cubin`` as ``<prefix>_cubin`` data."""
+def _symtab(symbols):
+    """Build (.strtab, .symtab) bytes for ``symbols`` as iterable of names."""
+    strtab = bytearray(b"\0")
+    symtab = bytearray(24)
+    for name in symbols:
+        offset = len(strtab)
+        strtab.extend(name.encode() + b"\0")
+        symtab.extend(struct.pack("<IBBHQQ", offset, 0x12, 0, 1, 0, 8))
+    return bytes(strtab), bytes(symtab)
+
+
+def _host_object(
+    key,
+    cubin,
+    *,
+    host_text=None,
+    rodata_tail=b"tail",
+    data_bytes=b"\x10\x20",
+    reloc_symbol=None,
+    reloc_addend=0,
+    extra_symbols=(),
+):
+    """A host relocatable embedding ``cubin`` alongside launch stub sections."""
+    target = f"b12x_cute_{key}_kernel" if reloc_symbol is None else reloc_symbol
+    symbols = (*extra_symbols, target)
+    sym_index = len(symbols)
+    strtab, symtab = _symtab(symbols)
+    rela = struct.pack("<QQq", 4, (sym_index << 32) | 2, reloc_addend)
+    text = f"host launch b12x_cute_{key}".encode() if host_text is None else host_text
     return _elf(
         62,
         [
-            (".text", 1, 6, 0, f"host launch b12x_cute_{key}".encode()),
-            (".rodata", 1, 2, 0, b"pad" + cubin + b"tail"),
-            (".strtab", 3, 0, 0, f"b12x_cute_{key}_cubin\0".encode()),
+            (".text", 1, 6, 0, text),
+            (".rodata", 1, 2, 0, b"pad" + cubin + rodata_tail),
+            (".data", 1, 3, 0, data_bytes),
+            (".strtab", 3, 0, 0, strtab),
+            (".symtab", 2, 0, 4, 1, 24, symtab),
+            (".rela.text", 4, 0, 5, 1, 24, rela),
         ],
     )
 
 
 def test_artifact_digest_ignores_names_and_tracks_code(tmp_path):
-    digest = _artifact.artifact_digest(_host_object("a" * 64, _cubin("a" * 64)))
+    key_a, key_b, key_c = "a" * 64, "b" * 64, "c" * 64
+    digest = _artifact.artifact_digest(_host_object(key_a, _cubin(key_a)), key_a)
     assert digest is not None
-    assert digest == _artifact.artifact_digest(_host_object("b" * 64, _cubin("b" * 64)))
+    assert digest == _artifact.artifact_digest(
+        _host_object(key_b, _cubin(key_b)), key_b
+    )
+    # Reordering symtab entries while keeping the scrubbed symbol name matches.
+    assert digest == _artifact.artifact_digest(
+        _host_object(key_b, _cubin(key_b), extra_symbols=("unused_helper",)),
+        key_b,
+    )
     for changed in (
-        _cubin("a" * 64, code=b"\x01\x03"),
-        _cubin("a" * 64, registers=40),
-        _cubin("a" * 64, shared=2048),
+        _host_object(key_a, _cubin(key_a, code=b"\x01\x03")),
+        _host_object(key_a, _cubin(key_a, registers=40)),
+        _host_object(key_a, _cubin(key_a, shared=2048)),
+        _host_object(key_a, _cubin(key_a, e_flags=0x00010078)),
+        _host_object(key_a, _cubin(key_a, const_bank="constant3")),
+        _host_object(
+            key_a, _cubin(key_a), host_text=f"grid=2 b12x_cute_{key_a}".encode()
+        ),
+        _host_object(key_a, _cubin(key_a), rodata_tail=b"TAIL"),
+        _host_object(key_a, _cubin(key_a), data_bytes=b"\x10\x21"),
+        _host_object(key_a, _cubin(key_a), reloc_symbol="cuLaunchKernelEx"),
+        _host_object(key_a, _cubin(key_a), reloc_addend=8),
     ):
-        assert _artifact.artifact_digest(_host_object("a" * 64, changed)) != digest
+        assert _artifact.artifact_digest(changed, key_a) != digest
+    # Out-of-range sh_info in a corrupt cubin relocation fails closed.
+    bad_reloc = _cubin(key_a, extra_sections=[(".rela.bad", 4, 0, 99, b"\0" * 24)])
+    assert _artifact.artifact_digest(_host_object(key_a, bad_reloc), key_a) is None
     # No embedded cubin (e.g. a compressed fatbin): no digest.
     assert (
-        _artifact.artifact_digest(_host_object("a" * 64, b"\x50\xed\x55\xba")) is None
+        _artifact.artifact_digest(_host_object(key_a, b"\x50\xed\x55\xba"), key_a)
+        is None
     )
-    assert _artifact.artifact_digest(b"not an object") is None
-    path = _artifact.object_path(tmp_path, "c" * 64)
+    assert _artifact.artifact_digest(b"not an object", key_a) is None
+    path = _artifact.object_path(tmp_path, key_c)
     path.parent.mkdir()
-    path.write_bytes(_host_object("c" * 64, _cubin("c" * 64)))
+    path.write_bytes(_host_object(key_c, _cubin(key_c)))
     assert _artifact.file_digest(path) == digest
     assert _artifact.file_digest(tmp_path / "missing.o") is None
 
@@ -722,3 +841,84 @@ def test_replay_classifies_requests_against_older_databases(tmp_path):
     connection = sqlite3.connect(old)
     assert connection.execute("SELECT COUNT(*) FROM ledger_v1").fetchone() == (8,)
     connection.close()
+
+
+@pytest.mark.parametrize(
+    "version_field",
+    ("query_schema_version", "config_schema_version", "semantic_version"),
+)
+def test_race_does_not_restore_across_contract_version_bumps(
+    tmp_path, monkeypatch, version_field
+):
+    versions = {}
+    _deterministic_timer(monkeypatch)
+    _fake_programs(monkeypatch, versions)
+    base_tuning = contract(values=(1, 2, 4, 8))
+    with session(tmp_path, race_batch=2) as engine:
+        first = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert first.benchmarked_candidates == 4
+        assert first.restored_candidates == 0
+    bumped_tuning = replace(base_tuning, **{version_field: 2})
+    with session(tmp_path, race_batch=2) as engine:
+        second = engine.prepare((_race_request([], tuning=bumped_tuning),))
+        assert second.restored_candidates == 0
+        assert second.benchmarked_candidates == 4
+
+
+def test_partial_restore_normalizes_latencies_under_clock_drift(tmp_path, monkeypatch):
+    from b12x.preparation import _measurement
+
+    # Map output = width * 3 for widths (1, 2, 4) -> base latencies A=10, B=12, C=15 us.
+    table = {3: 10.0, 6: 12.0, 12: 15.0}
+    versions = {}
+    _fake_programs(monkeypatch, versions)
+
+    def fake_measure(self, trials, *, champion=False, sample_observer=None, **kwargs):
+        latencies = tuple(float(table[trial.call.invoke()]) for trial in trials)
+        if sample_observer is not None:
+            for pos, latency in enumerate(latencies):
+                sample_observer(pos, 0, 1, (latency,))
+        return _measurement.RaceMeasurements(
+            latencies_us=latencies,
+            scoring_start_round=0,
+            overlapped_samples=0,
+        )
+        yield
+
+    monkeypatch.setattr(PreparationJob, "_measure", fake_measure)
+    base_tuning = contract(values=(1, 2, 4))
+    with session(tmp_path, race_batch=4) as engine:
+        first = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert first.selections["race"].config.width == 1
+
+    # Run 2 is 1.5x slower with only C (width=4) changed: raw A=15.0 beats C=21.0.
+    versions[4] = 2
+    table.update({3: 15.0, 12: 21.0})
+    with session(tmp_path, race_batch=4) as engine:
+        second = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert second.selections["race"].config.width == 1
+        assert second.restored_candidates == 2
+        assert second.benchmarked_candidates == 1
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+    assert record["batches"][0]["latencies_us"] == [15.0, 21.0]
+    by_width = {c["config"]["width"]: c for c in record["candidates"]}
+    assert by_width[1]["latency_us"] == pytest.approx(10.0)
+    assert by_width[2]["latency_us"] == pytest.approx(12.0)
+    assert by_width[4]["latency_us"] == pytest.approx(14.0)
+    assert by_width[1]["rounds"][0]["mean_us"] == pytest.approx(15.0)
+    assert by_width[4]["rounds"][0]["mean_us"] == pytest.approx(21.0)
+
+    # Run 3 performs a full restore and keeps A (10.0) ahead of B (12.0) and C (14.0).
+    rekeyed = replace(base_tuning, candidate_contract_version=2)
+    with session(tmp_path, race_batch=4) as engine:
+        third = engine.prepare((_race_request([], tuning=rekeyed),))
+        assert third.benchmarked_candidates == 0
+        assert third.restored_candidates == 3
+        assert third.selections["race"].config.width == 1
+
+    # Guard non-positive champion latency without division by zero.
+    t0, t1 = SimpleNamespace(index=0), SimpleNamespace(index=1)
+    assert _restore.normalize_batch_latencies([t0, t1], (0.0, 5.0), {0: 10.0}, t0) == [
+        0.0,
+        5.0,
+    ]

@@ -265,6 +265,9 @@ class RaceLedger:
             "key": obligation.key,
             "request": request.name,
             "component_id": plan.component_id,
+            "query_schema_version": contract.query_schema_version,
+            "config_schema_version": contract.config_schema_version,
+            "semantic_version": contract.semantic_version,
             "query": configuration.encoded_query.to_dict(),
             "invocation": plan.invocation.to_dict(),
             "pin": None
@@ -274,7 +277,10 @@ class RaceLedger:
             "dependency_selections": obligation.dependency_selections,
             "members": obligation.restore_members,
             "effort": space.autotune_effort.value,
-            "protocol": measurement_protocol(session),
+            "protocol": {
+                **measurement_protocol(session),
+                "compile_workers": session.compile_workers,
+            },
             "shard": {
                 "index": self.shard_index,
                 "count": self.shard_count,

@@ -12,7 +12,7 @@ from ._cache import digest
 from ._efficiency import AutotuneEffort
 from ._ledger import RaceLedger
 from ._measurement import capture_benchmark_call, no_compilation
-from ._restore import best_restored
+from ._restore import best_restored, normalize_batch_latencies
 from .tuning import CollectiveBucket
 from .types import (
     CollectiveTuningRequirement,
@@ -830,9 +830,16 @@ def race(job, obligation, *, bucket=None):
                 range(len(trials)),
                 key=lambda i: (measurement.latencies_us[i], trials[i].index),
             )
+            batch_latencies = (
+                normalize_batch_latencies(
+                    trials, measurement.latencies_us, measurements, champion
+                )
+                if restored
+                else [float(latency) for latency in measurement.latencies_us]
+            )
             measurements.update(
                 (item.index, latency)
-                for item, latency in zip(trials, measurement.latencies_us, strict=True)
+                for item, latency in zip(trials, batch_latencies, strict=True)
             )
             ledger.batch(
                 job._batch_index,
@@ -848,7 +855,7 @@ def race(job, obligation, *, bucket=None):
                     live.remove(item)
             champion = trials[best]
             champion_index = champion.index
-            champion.latency_us = measurement.latencies_us[best]
+            champion.latency_us = batch_latencies[best]
             with job._timing.span("trial_reclamation"):
                 job._program_cache.clear()
                 if job.session.reclaim_programs_enabled:
