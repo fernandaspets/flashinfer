@@ -483,6 +483,7 @@ def _run_sm120_compressed_prefill(
         positions=positions,
         cos_sin_cache=cos_sin_cache,
         mxfp8_heads_per_group=mxfp8_heads_per_group,
+        planned_q_rows=getattr(workspace, "max_total_q", None),
         **extra_kwargs,
     )
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
