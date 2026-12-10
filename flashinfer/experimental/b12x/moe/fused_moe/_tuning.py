@@ -121,8 +121,10 @@ class MoeDecodeQuery:
             d["prequantized_input"] = True
         if self.reserve_sms:
             d["reserve_sms"] = int(self.reserve_sms)
-        if self.ep_local_world_size > 1:
+        if _is_ep_world_size(self.ep_local_world_size):
             d["ep_local_world_size"] = int(self.ep_local_world_size)
+        elif type(self.ep_local_world_size) is not int or self.ep_local_world_size != 1:
+            d["ep_local_world_size"] = self.ep_local_world_size
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
         return d
@@ -707,7 +709,9 @@ def validate_moe_decode_config(
                 )
             query = replace(query, quant_mode=non_a16[0])
     if config.micro_fc1_tile_n == 64 and not (
-        config.backend == "micro" and _compact_w4a8_query(query)
+        config.backend == "micro"
+        and _compact_w4a8_query(query)
+        and query.intermediate_size % 128 == 64
     ):
         raise ValueError("N64 FC1 tiles require native compact W4A8 micro geometry")
     if config.micro_fc1_max_copy_groups == 1 and not (
@@ -1951,7 +1955,11 @@ _EP_LOCAL_TUNING = replace(
 
 def contract_for_query(query: MoeDecodeQuery) -> TuningContract:
     """Preserve schema v33 cache keys when ep_local_world_size == 1."""
-    return _EP_LOCAL_TUNING if getattr(query, "ep_local_world_size", 1) > 1 else TUNING
+    return (
+        _EP_LOCAL_TUNING
+        if _is_ep_world_size(getattr(query, "ep_local_world_size", 1))
+        else TUNING
+    )
 
 
 __all__ = [

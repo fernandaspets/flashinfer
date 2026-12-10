@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from b12x._lib.quant.nvfp4_csf import _mode2_ballot_grid_y
+from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder, _mode2_ballot_grid_y
 from b12x.moe._shared.kernels.w4a8_compact_micro import _DirectW4A8CompactLaunch
 from b12x.moe.fused_moe._impl import (
     _heuristic_moe_decode_config,
@@ -16,8 +16,10 @@ from b12x.moe.fused_moe._impl import (
 from b12x.moe.fused_moe._preparation import _program_query_payload
 from b12x.moe.fused_moe._tuning import (
     TUNING,
+    MoeDecodeConfig,
     MoeDecodeQuery,
     contract_for_query,
+    validate_moe_decode_config,
 )
 from b12x.moe.fused_moe.execution import ExecutionCapacity
 from b12x.preparation import DeviceIdentity, FrozenMapping
@@ -174,3 +176,52 @@ def test_mode2_ballot_grid_y_with_ep_local_divisor():
     assert _mode2_ballot_grid_y(96, (32 * 6 + 3) // 4) == 12
     assert _mode2_ballot_grid_y(96, (48 * 6 + 3) // 4) == 24
     assert _mode2_ballot_grid_y(96, 32 * 6) == 96
+
+
+@pytest.mark.parametrize("intermediate_size", (1024, 1152, 2304))
+def test_validate_rejects_micro_fc1_tile_n64_on_128_aligned_compact_width(
+    intermediate_size,
+):
+    q = _ep4_query(num_tokens=4, intermediate_size=intermediate_size)
+    cfg_n64 = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        micro_fc1_tile_n=64,
+    )
+    with pytest.raises(ValueError, match="N64 FC1 tiles"):
+        validate_moe_decode_config(q, cfg_n64, None)
+    cfg_n128 = replace(cfg_n64, micro_fc1_tile_n=128)
+    validate_moe_decode_config(q, cfg_n128, None)
+
+
+def test_validate_accepts_micro_fc1_tile_n64_on_n64_tail_width():
+    q = _ep4_query(num_tokens=4, intermediate_size=576)
+    cfg_n64 = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        micro_fc1_tile_n=64,
+    )
+    validate_moe_decode_config(q, cfg_n64, None)
+
+
+@pytest.mark.parametrize("bad", (0, -1, True, None, "4"))
+def test_invalid_ep_local_world_size_does_not_alias_v33_or_raise_type_error(bad):
+    q_single = _ep4_query(num_tokens=4, ep_local_world_size=1)
+    q_bad = _ep4_query(num_tokens=4, ep_local_world_size=bad)
+    contract = contract_for_query(q_bad)
+    assert contract is TUNING
+    payload = q_bad.to_dict()
+    assert payload != q_single.to_dict()
+    assert payload["ep_local_world_size"] == bad
+    assert type(payload["ep_local_world_size"]) is type(bad)
+    with pytest.raises(ValueError, match="ep_local_world_size"):
+        contract.validate_query(q_bad, None)
+
+
+@pytest.mark.parametrize("bad", (0, -1, True, 1.5, "4"))
+def test_csf_decoder_rejects_invalid_route_divisor_unconditionally(bad):
+    decoder = object.__new__(Nvfp4CsfDecoder)
+    with pytest.raises(ValueError, match="route_divisor"):
+        decoder.decode(None, None, None, route_divisor=bad)
