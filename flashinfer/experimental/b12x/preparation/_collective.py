@@ -246,11 +246,16 @@ def _same(peers, field):
     return value
 
 
-def _load(job, obligation, record):
+def _load(job, obligation, record, *, allow_efficiency_bypass: bool = False):
     contract = obligation.request.plan.contract
     configuration = obligation.configuration
     assignment = FrozenMapping(record["assignment"])
-    configuration.space.validate(assignment)
+    space = (
+        replace(configuration.space, autotune_effort=AutotuneEffort.AUDIT)
+        if allow_efficiency_bypass
+        else configuration.space
+    )
+    space.validate(assignment)
     config = contract._lower(configuration.query, configuration.device, assignment)
     if contract.config_payload(config) != record["config"]:
         raise ValueError("collective cached assignment differs from its configuration")
@@ -381,6 +386,7 @@ def select(job, obligation, selections):
         (peer["record"] for peer in peers if peer["record"] is not None), None
     )
     if record is not None:
+        allow_efficiency_bypass = False
         if bucket is not None:
             _validate_bucket_choices(
                 bucket,
@@ -388,7 +394,19 @@ def select(job, obligation, selections):
                 record["assignment"],
                 grid_choices,
             )
-        selection = _load(job, obligation, record)
+            allow_efficiency_bypass = grid.role == "reused" or (
+                grid.role == "refined"
+                and not any(
+                    obligation.configuration.space._passes_efficiency(choice)
+                    for choice in grid_choices
+                )
+            )
+        selection = _load(
+            job,
+            obligation,
+            record,
+            allow_efficiency_bypass=allow_efficiency_bypass,
+        )
     else:
         if job.session.cache_only:
             raise LookupError(
@@ -431,7 +449,7 @@ def select(job, obligation, selections):
                             obligation.configuration.device,
                             pair[1],
                         )
-                        ekey_id = digest(ekey) if isinstance(ekey, Mapping) else ekey
+                        ekey_id = digest(ekey)
                         if ekey_id in seen_equiv:
                             continue
                         seen_equiv.add(ekey_id)

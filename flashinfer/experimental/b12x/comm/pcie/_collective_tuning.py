@@ -205,8 +205,11 @@ def _configs(query, device=None):
             # Keep the plain all-reduce grid ladder size-independent so nearby
             # payload sizes share a collective tuning bucket instead of splitting
             # into singleton buckets on exact ceil(units / threads) counts.
-            if query.default.implementation == name:
-                yield query.default
+            default_config = CollectiveConfig(
+                implementation=name, threads=threads, blocks=blocks
+            )
+            if query.default == default_config:
+                yield default_config
             for count_threads in (32, 64, 128, 256, 512):
                 for count_blocks in base_grids:
                     yield CollectiveConfig(
@@ -239,8 +242,11 @@ def _configs(query, device=None):
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name == "twoshot":
-            if query.default.implementation == name:
-                yield query.default
+            default_config = CollectiveConfig(
+                implementation=name, threads=threads, blocks=blocks
+            )
+            if query.default == default_config:
+                yield default_config
             for count_threads in (32, 64, 128, 256, 512):
                 for count in (1, 2, 4, 8, 16, 32, 64):
                     yield CollectiveConfig(

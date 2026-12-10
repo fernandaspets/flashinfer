@@ -1239,11 +1239,12 @@ def test_refined_and_reused_handle_equivalence_deduplicated_parent_winner(
     from b12x.comm.pcie._collective_tuning import CollectiveConfig
     from b12x.preparation import DetectedDevice, DeviceIdentity
 
-    # (twoshot, 128, 64) is legal at every size but equivalence-deduplicated to
-    # smaller blocks on R=1..28; refined (R=5, in band 7 with anchor R=6) and
-    # reused (R=26 vs R=27, same upper_bytes) must lower it cleanly.
-    preferred = CollectiveConfig(implementation="twoshot", threads=128, blocks=64)
-    rows_list = (1, 5, 6, 26, 27, 256)
+    # (twoshot, 256, 64) is legal at every size but equivalence-deduplicated on
+    # smaller rows; refined (R=51, between anchors R=1 and R=102) reaches
+    # pair is None and reused (R=50, sharing upper_bytes with R=51) reaches
+    # match is None.
+    preferred = CollectiveConfig(implementation="twoshot", threads=256, blocks=64)
+    rows_list = (1, 50, 51, 102)
     validated = []
     items = [
         _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=validated)
@@ -1254,11 +1255,105 @@ def test_refined_and_reused_handle_equivalence_deduplicated_parent_winner(
             None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
         )
         result = engine.prepare(items, coordinator=coordinate)
-    # R=26 and R=27 share upper_bytes=278528: R=26 reuses R=27's winner with 0 measurements.
-    assert result.coverage["dsv41-r26-add1"]["measured_count"] == 0
+    assert result.coverage["dsv41-r50-add1"]["measured_count"] == 0
+    assert 0 < result.coverage["dsv41-r51-add1"]["measured_count"] <= 16
     assert (
-        result.selections["dsv41-r26-add1"].config
-        == result.selections["dsv41-r27-add1"].config
+        result.selections["dsv41-r50-add1"].config
+        == result.selections["dsv41-r51-add1"].config
+        == preferred
     )
-    assert 0 < result.coverage["dsv41-r5-add1"]["measured_count"] <= 16
-    assert result.selections["dsv41-r256-add1"].config == preferred
+    items_warm = [
+        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=[])
+        for rows in rows_list
+    ]
+    with session(tmp_path, prime=False) as engine:
+        engine.device = DetectedDevice(
+            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+        )
+        warm = engine.prepare(items_warm, coordinator=coordinate)
+    assert warm.benchmarked_candidates == 0
+    for rows in rows_list:
+        assert warm.selections[f"dsv41-r{rows}-add1"].source == "cached"
+        assert (
+            warm.selections[f"dsv41-r{rows}-add1"].config
+            == result.selections[f"dsv41-r{rows}-add1"].config
+        )
+
+
+def test_refined_and_reused_efficiency_pruned_warm_reload(tmp_path, host_races):
+    rows_list = (16, 20, 25, 27)
+
+    def make_items(validated):
+        base = grid_declarations(rows_list, validated, limit=1)
+        tuning = base[0].plan.contract
+        original_parameters = tuning.parameters
+
+        def parameters(query, device):
+            space = original_parameters(query, device)
+            if query.rows == 20:
+                excluded = ((1, 1), (4, 2))
+            elif query.rows == 25:
+                excluded = ((4, 2),)
+            else:
+                return space
+            return replace(
+                space,
+                efficiency_predicates=(
+                    lambda a, excluded=excluded: (a["width"], a["blocks"])
+                    not in excluded,
+                ),
+            )
+
+        shared_contract = replace(tuning, parameters=parameters)
+        return [
+            replace(item, plan=replace(item.plan, contract=shared_contract))
+            for item in base
+        ]
+
+    with session(tmp_path) as engine:
+        cold = engine.prepare(make_items([]), coordinator=coordinate)
+    assert 0 < cold.coverage["rows-20"]["measured_count"] <= 2
+    assert cold.selections["rows-20"].config == LaunchConfig(1, 1)
+    assert cold.coverage["rows-25"]["measured_count"] == 0
+    assert cold.selections["rows-25"].config == LaunchConfig(4, 2)
+
+    with session(tmp_path) as engine:
+        warm = engine.prepare(make_items([]), coordinator=coordinate)
+    assert warm.benchmarked_candidates == 0
+    for row in rows_list:
+        assert warm.selections[f"rows-{row}"].source == "cached"
+        assert (
+            warm.selections[f"rows-{row}"].config
+            == cold.selections[f"rows-{row}"].config
+        )
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        dict(implementation="remote_push_rsag", threads=999, blocks=16),
+        dict(implementation="remote_push_rsag", threads=256, blocks=128),
+        dict(implementation="remote_push_rsag", threads=256, blocks=16, submode="bad"),
+        dict(
+            implementation="remote_push_rsag", threads=256, blocks=16, active_blocks=4
+        ),
+        dict(implementation="twoshot", threads=999, blocks=16),
+        dict(implementation="twoshot", threads=128, blocks=128),
+        dict(implementation="twoshot", threads=128, blocks=16, submode="bad"),
+        dict(implementation="twoshot", threads=128, blocks=16, active_blocks=4),
+    ],
+)
+def test_collective_tuning_rejects_unvalidated_query_default(forged):
+    from b12x.comm.pcie._collective_tuning import CollectiveConfig, _validate_config
+
+    base = _dsv41_tp4_allreduce_request(
+        16,
+        preferred=CollectiveConfig(
+            implementation="remote_push_rsag", threads=256, blocks=16
+        ),
+        validated=[],
+    ).plan.query
+    bad_default = CollectiveConfig(**forged)
+    query = replace(base, default=bad_default)
+    with pytest.raises(ValueError):
+        _validate_config(query, bad_default, None)
