@@ -12,12 +12,14 @@ plain weak L1-cached ``ld.global`` loads.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
+import pytest
 from cutlass.cutlass_dsl import BFloat16, Float32, Int32, Uint8, Uint32
 
 from b12x._lib.utils.pointers import make_ptr
@@ -39,10 +41,13 @@ def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
         ptx_files = sorted(ptx_dir.glob("*.ptx"))
         assert ptx_files, f"no PTX emitted for {launcher}"
         ptx_text = "\n".join(p.read_text() for p in ptx_files)
+        ptxas = shutil.which("ptxas")
+        if ptxas is None:
+            pytest.skip("ptxas not available on PATH")
         for ptx_file in ptx_files:
             cubin = ptx_file.with_suffix(".cubin")
             proc = subprocess.run(
-                ["ptxas", "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
+                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
                 capture_output=True,
                 text=True,
                 check=True,
