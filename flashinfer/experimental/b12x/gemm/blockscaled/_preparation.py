@@ -135,6 +135,11 @@ def _packed_pdl_key(
             env_var="B12X_NVFP4_TC_GEMV_PDL",
             default=sm120_decode_pdl_default(ordinal),
         ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BLOCKSCALED_QUANT_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
         sm120_dsmem_context_key(
             ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=True
@@ -317,15 +322,13 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
-            from b12x._lib.utils.pdl import (
-                sm120_consumer_pdl_enabled,
-                sm120_decode_pdl_default,
-            )
-
-            quant_pdl = query.num_tokens <= 64 and sm120_consumer_pdl_enabled(
-                ordinal,
-                env_var="B12X_BLOCKSCALED_QUANT_PDL",
-                default=sm120_decode_pdl_default(ordinal),
+            quant_pdl = bool(
+                query.num_tokens <= 64
+                and sm120_consumer_pdl_enabled(
+                    ordinal,
+                    env_var="B12X_BLOCKSCALED_QUANT_PDL",
+                    default=sm120_decode_pdl_default(ordinal),
+                )
             )
             programs["quantize"] = _quantize._blockscaled_quantize_kernel.warmup(
                 torch.bfloat16,
@@ -359,6 +362,7 @@ def compile_packed(
                 enable_fp_fusion=False,
                 launch_pdl=quant_pdl,
             )
+            programs["quantize_pdl"] = quant_pdl
         return programs
 
 
@@ -792,16 +796,6 @@ class _PackedExecutionState:
             packed_scales = workspace[sf_start : sf_start + scale_size]
             alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
             partials = workspace[partial_start:needed].view(torch.float32)
-            from b12x._lib.utils.pdl import (
-                sm120_consumer_pdl_enabled,
-                sm120_decode_pdl_default,
-            )
-
-            quant_pdl = q.num_tokens <= 64 and sm120_consumer_pdl_enabled(
-                self.device,
-                env_var="B12X_BLOCKSCALED_QUANT_PDL",
-                default=sm120_decode_pdl_default(self.device),
-            )
             constants = (
                 q.in_features,
                 q.padded_in_features,
@@ -811,7 +805,7 @@ class _PackedExecutionState:
                 16,
                 config.fuse_swiglu,
                 _pad_activation_scale_rows(q, core.lowering),
-                quant_pdl,
+                self.programs["quantize_pdl"],
             )
             grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
             self.programs["quantize"][grid](
