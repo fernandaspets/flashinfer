@@ -342,7 +342,7 @@ TUNING = TuningContract(
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )
