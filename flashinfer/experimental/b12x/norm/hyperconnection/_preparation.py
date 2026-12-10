@@ -40,7 +40,26 @@ def _program_query_payload(query_payload):
     }
 
 
-@program_cache(scope="preparation")
+def _hyperconnection_pdl_context_key(query_payload, config_payload, ordinal):
+    del config_payload
+    if dict(query_payload).get("operation") != "engram_mix":
+        return ()
+    from b12x._lib.utils.pdl import (
+        sm120_consumer_pdl_enabled,
+        sm120_decode_pdl_default,
+    )
+
+    device = torch.device("cuda", ordinal)
+    return (
+        sm120_consumer_pdl_enabled(
+            device,
+            env_var="B12X_HYPERCONNECTION_PDL",
+            default=sm120_decode_pdl_default(device),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_hyperconnection_pdl_context_key)
 def _compile_hyperconnection(query_payload, config_payload, ordinal):
     """Return the exact production programs without allocating tensor storage."""
     from . import _cute as native

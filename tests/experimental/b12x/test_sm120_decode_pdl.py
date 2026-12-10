@@ -2049,3 +2049,114 @@ def test_pdl_delayed_activation_producer_all_decode_kernels(
         min_edges=2,
         label="mla_decode_and_merge_delayed_q",
     )
+
+
+def test_mhc_hyperconnection_engram_program_cache_isolates_pdl_env_toggles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling PDL env vars isolates compile_readonly_fn_sinkhorn, _compile_hyperconnection, and compile_engram."""
+    from b12x.norm.hyperconnection._preparation import _compile_hyperconnection
+    from b12x.norm.mhc._split_lagged import compile_readonly_fn_sinkhorn
+    from b12x.sequence.engram._preparation import compile_engram
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(
+        "b12x._lib.compiler._device_arch_key", lambda _dev: ("nvidia", (12, 0))
+    )
+    for var in (
+        "B12X_SM120_CONSUMER_PDL",
+        "B12X_MHC_SPLIT_PDL",
+        "B12X_HYPERCONNECTION_PDL",
+        "B12X_ENGRAM_PDL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cases = [
+        (
+            "readonly_fn_sinkhorn",
+            compile_readonly_fn_sinkhorn,
+            (0, 5120, 1e-20, 1e-6, 20),
+            "B12X_MHC_SPLIT_PDL",
+            False,
+        ),
+        (
+            "hyperconnection_engram_mix",
+            _compile_hyperconnection,
+            ({"operation": "engram_mix"}, {}, 0),
+            "B12X_HYPERCONNECTION_PDL",
+            True,
+        ),
+        (
+            "engram",
+            compile_engram,
+            ({"operation": "hash"}, {}, 0),
+            "B12X_ENGRAM_PDL",
+            True,
+        ),
+    ]
+
+    for label, factory, args, env_var, prep_scoped in cases:
+        calls: list[object] = []
+
+        def _stub(*_args, _calls=calls, **_kwargs):
+            token = object()
+            _calls.append(token)
+            return token
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _stub)
+            if not prep_scoped:
+                factory.cache_clear()
+            try:
+                ctx = PreparationProgramCache().activate() if prep_scoped else None
+                if ctx is not None:
+                    ctx.__enter__()
+                try:
+                    entry_default = factory(*args)
+                    assert factory(*args) is entry_default, f"{label}: default hit"
+                    assert len(calls) == 1
+
+                    mp.setenv(env_var, "1")
+                    assert factory(*args) is entry_default, f"{label}: explicit on hit"
+                    assert len(calls) == 1
+
+                    mp.setenv(env_var, "0")
+                    entry_off = factory(*args)
+                    assert entry_off is not entry_default, (
+                        f"{label}: toggling {env_var}=0 served stale default-ON entry"
+                    )
+                    assert factory(*args) is entry_off
+                    assert len(calls) == 2
+
+                    mp.delenv(env_var, raising=False)
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                    assert factory(*args) is entry_off, (
+                        f"{label}: global PDL=0 should match per-op PDL=0"
+                    )
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                    assert factory(*args) is entry_default, (
+                        f"{label}: global PDL=1 should match default-ON entry"
+                    )
+                    assert len(calls) == 2
+                finally:
+                    if ctx is not None:
+                        ctx.__exit__(None, None, None)
+            finally:
+                if not prep_scoped:
+                    factory.cache_clear()
+
+    # Non-engram_mix hyperconnection roles ignore B12X_HYPERCONNECTION_PDL.
+    other_calls: list[object] = []
+    other_args = ({"operation": "combine"}, {}, 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _compile_hyperconnection,
+            "_function",
+            lambda *_a: (other_calls.append(object()) or other_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            mp.setenv("B12X_HYPERCONNECTION_PDL", "0")
+            entry = _compile_hyperconnection(*other_args)
+            mp.setenv("B12X_HYPERCONNECTION_PDL", "1")
+            assert _compile_hyperconnection(*other_args) is entry
+            assert len(other_calls) == 1

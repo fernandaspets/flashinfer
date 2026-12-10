@@ -1140,8 +1140,6 @@ class ReadOnlyFnPartialM8:
         total0, total1 = Float32(0.0), Float32(0.0)
         sq_r_acc = Float32(0.0)
 
-        cute.arch.griddepcontrol_wait()
-
         for step in cutlass.range_constexpr(self.max_iters):
             k_tile = bid + Int32(step * self.num_partials)
             if k_tile < Int32(self.k_tiles):
@@ -1387,8 +1385,6 @@ class ReadOnlyFnPartial:
             Float32(0),
             Float32(0),
         )
-
-        cute.arch.griddepcontrol_wait()
 
         for step in cutlass.range_constexpr(self.max_iters):
             k_tile = bid + Int32(step * self.num_partials)
@@ -2026,7 +2022,10 @@ def _readonly_fn_cache_context_key(
     m8_grid_ctas: int | None = None,
     wide_grid_ctas: int | None = None,
 ):
-    return (None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),)
+    return (
+        None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),
+        _split_pdl_enabled(ordinal),
+    )
 
 
 @program_cache(context_key=_readonly_fn_cache_context_key)
@@ -3060,17 +3059,6 @@ class ClusterMhcAllReducePostYNorm:
                     a_scales[
                         Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
                     ] = scale_byte.to(Uint8)
-
-        if const_expr(self.cluster_size > 1):
-            # Hold shared memory until every CTA in the cluster has read cta_sq
-            # and completed its output writes before releasing dependents.
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
-
-        if const_expr(self.release_dependents):
-            if const_expr(self.cluster_size == 1):
-                cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache

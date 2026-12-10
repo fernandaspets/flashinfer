@@ -57,7 +57,23 @@ def _pointers():
     }
 
 
-@program_cache(scope="preparation")
+def _engram_pdl_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    from b12x._lib.utils.pdl import (
+        sm120_consumer_pdl_enabled,
+        sm120_decode_pdl_default,
+    )
+
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_ENGRAM_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_engram_pdl_context_key)
 def compile_engram(query_payload, config_payload, ordinal):
     """Compile only the native operation admitted by this declaration."""
     from . import _kernels as kernels
