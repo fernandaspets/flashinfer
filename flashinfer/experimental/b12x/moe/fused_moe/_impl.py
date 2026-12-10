@@ -26,7 +26,6 @@ from torch.profiler import record_function
 
 from b12x._lib.compile_plan import launch_triton, planning
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
@@ -2693,6 +2692,61 @@ def _w4a8_dynamic_materialized_enabled(
         and w4a8_repacked
         and share_input_across_experts
         and _env_flag(_DYNAMIC_W4A8_MATERIALIZED_ENV, default=candidate)
+    )
+
+
+def _w4a8_bf16_fast_prequant_scratch_layout(m: int, k: int) -> tuple[int, int, int]:
+    """Return ``(scale_rows_bytes, scale_mma_off, scale_mma_bytes)`` for row quant."""
+    scale_rows_bytes = m * (k // 32)
+    scale_mma_off = ((scale_rows_bytes + 15) // 16) * 16
+    scale_mma_bytes = ((m + 127) // 128) * 128 * (((k // 32) + 3) // 4) * 4
+    return scale_rows_bytes, scale_mma_off, scale_mma_bytes
+
+
+def _w4a8_bf16_fast_prequant_eligible(
+    *,
+    prequantized_input: bool,
+    external_route_plan: bool,
+    raw_routes: bool,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    share_input_across_experts: bool,
+    materialize_intermediate: bool,
+    selected_tile_m: int,
+    direct_routing: bool,
+    w4a8_trellis: bool,
+    m: int,
+    k: int,
+    input_dtype: torch.dtype | None,
+    packed_a_bytes: int,
+    scale_bytes: int,
+    capacity_m: int | None = None,
+    input_is_contiguous_2d: bool = True,
+) -> bool:
+    """Return whether dynamic W4A8 can use the BF16 row-prequant fast path."""
+    if not (
+        not prequantized_input
+        and not external_route_plan
+        and not raw_routes
+        and quant_mode == "w4a8_mx"
+        and w4a8_repacked
+        and share_input_across_experts
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+        and m > 0
+        and input_dtype == torch.bfloat16
+        and input_is_contiguous_2d
+        and k % 32 == 0
+    ):
+        return False
+    check_m = max(int(m), int(capacity_m)) if capacity_m else int(m)
+    _, scale_mma_off, scale_mma_bytes = _w4a8_bf16_fast_prequant_scratch_layout(
+        check_m, k
+    )
+    return (
+        check_m * k <= packed_a_bytes and scale_mma_off + scale_mma_bytes <= scale_bytes
     )
 
 
@@ -13915,7 +13969,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            29,
+            30,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -14279,52 +14333,50 @@ def _launch_dynamic_flat(
     # split-materialized W4A8 launches: replaces 4 host .zero_() launches plus
     # the 80 KiB cooperative 3-barrier monolithic front-end with a 0-ULP
     # quantize_mxfp8_rows_cute + PrequantRoutePlanCute PDL chain.
-    bf16_fast_prequant = False
-    if (
-        not prequantized_input
-        and not external_route_plan
-        and quant_mode == "w4a8_mx"
-        and w4a8_repacked
-        and share_input_across_experts
-        and materialize_intermediate
-        and selected_tile_m in {16, 64, 128}
-        and not direct_routing
-        and not w4a8_trellis
-        and m > 0
-        and a.dtype == torch.bfloat16
-        and a.ndim == 2
-        and a.is_contiguous()
-        and k % 32 == 0
-    ):
-        _scale_rows_bytes = m * (k // 32)
-        _scale_mma_off = ((_scale_rows_bytes + 15) // 16) * 16
-        _scale_mma_bytes = ((m + 127) // 128) * 128 * (((k // 32) + 3) // 4) * 4
-        if (
-            m * k <= packed_a_flat.numel()
-            and _scale_mma_off + _scale_mma_bytes <= scale_flat.numel()
-        ):
-            from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+    bf16_fast_prequant = _w4a8_bf16_fast_prequant_eligible(
+        prequantized_input=prequantized_input,
+        external_route_plan=external_route_plan,
+        raw_routes=raw_routes,
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        share_input_across_experts=share_input_across_experts,
+        materialize_intermediate=materialize_intermediate,
+        selected_tile_m=selected_tile_m,
+        direct_routing=direct_routing,
+        w4a8_trellis=w4a8_trellis,
+        m=m,
+        k=k,
+        input_dtype=a.dtype,
+        packed_a_bytes=packed_a_flat.numel() * packed_a_flat.element_size(),
+        scale_bytes=scale_flat.numel() * scale_flat.element_size(),
+        capacity_m=planned_num_tokens,
+        input_is_contiguous_2d=(a.ndim == 2 and a.is_contiguous()),
+    )
+    if bf16_fast_prequant:
+        _scale_rows_bytes, _scale_mma_off, _scale_mma_bytes = (
+            _w4a8_bf16_fast_prequant_scratch_layout(m, k)
+        )
+        from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 
-            _use_phase_pdl = sm120_consumer_pdl_enabled(
-                a.device,
-                env_var="B12X_MOE_PHASE_PDL",
-                default=sm120_decode_pdl_default(a.device),
-            )
-            _quant_vals = packed_a_flat[: m * k].view(torch.float8_e4m3fn).view(m, k)
-            _quant_srows = scale_flat[:_scale_rows_bytes].view(m, k // 32)
-            _quant_smma = scale_flat[_scale_mma_off : _scale_mma_off + _scale_mma_bytes]
-            quantize_mxfp8_rows_cute(
-                a,
-                _quant_vals,
-                _quant_srows,
-                _quant_smma,
-                expected_m=planned_num_tokens or m,
-                min_amax=0.0,
-                release_dependents=_use_phase_pdl,
-            )
-            a = _quant_vals
-            prequantized_input = True
-            bf16_fast_prequant = True
+        _use_phase_pdl = sm120_consumer_pdl_enabled(
+            a.device,
+            env_var="B12X_MOE_PHASE_PDL",
+            default=sm120_decode_pdl_default(a.device),
+        )
+        _quant_vals = packed_a_flat[: m * k].view(torch.float8_e4m3fn).view(m, k)
+        _quant_srows = scale_flat[:_scale_rows_bytes].view(m, k // 32)
+        _quant_smma = scale_flat[_scale_mma_off : _scale_mma_off + _scale_mma_bytes]
+        quantize_mxfp8_rows_cute(
+            a,
+            _quant_vals,
+            _quant_srows,
+            _quant_smma,
+            expected_m=planned_num_tokens or m,
+            min_amax=0.0,
+            release_dependents=_use_phase_pdl,
+        )
+        a = _quant_vals
+        prequantized_input = True
     del bf16_fast_prequant
 
     # Do not enlarge this grid beyond the measured resident count: the fused

@@ -127,7 +127,7 @@ def _triton_log1p_nonneg_f32(x: Float32, *, loc=None, ip=None) -> Float32:
             """{
             .reg .f32 f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22;
             .reg .s32 i1, i2, i3, i4, i5;
-            .reg .pred p1;
+            .reg .pred p1, p2;
             add.rz.ftz.f32 f1, $1, 0f3F800000;
             mov.b32 i1, f1;
             add.s32 i2, i1, -1061158912;
@@ -153,7 +153,9 @@ def _triton_log1p_nonneg_f32(x: Float32, *, loc=None, ip=None) -> Float32:
             fma.rn.ftz.f32 f17, f16, f5, f5;
             fma.rn.ftz.f32 f18, f7, 0f3F317218, f17;
             setp.eq.f32 p1, $1, 0f00000000;
-            selp.f32 $0, $1, f18, p1;
+            selp.f32 f19, $1, f18, p1;
+            setp.nan.f32 p2, $1, $1;
+            selp.f32 $0, 0f7FC00000, f19, p2;
             }""",
             "=f,f",
             has_side_effects=False,
@@ -337,25 +339,29 @@ class _RouteTopKCuteKernel:
                         if cutlass.const_expr(self.has_image_bias):
                             if is_image:
                                 sel = sc + ib_arr[ch]
-                        clean = _add_pos_zero_f32(sel)
-                        bits = f32_to_raw_bits(clean)
-                        key_u32 = (
-                            (bits ^ Uint32(0xFFFFFFFF))
-                            if (bits & Uint32(0x80000000)) != Uint32(0)
-                            else (bits | Uint32(0x80000000))
-                        )
                         logits_arr[ch] = lg
                         scores_arr[ch] = sc
-                        packed_arr[ch] = (Uint64(key_u32) << Uint64(16)) | Uint64(
-                            exp_idx
-                        )
+                        selectable = (lg == lg) and (sel == sel)
+                        if selectable:
+                            clean = _add_pos_zero_f32(sel)
+                            bits = f32_to_raw_bits(clean)
+                            key_u32 = (
+                                (bits ^ Uint32(0xFFFFFFFF))
+                                if (bits & Uint32(0x80000000)) != Uint32(0)
+                                else (bits | Uint32(0x80000000))
+                            )
+                            packed_arr[ch] = (Uint64(key_u32) << Uint64(16)) | Uint64(
+                                exp_idx
+                            )
+                        else:
+                            packed_arr[ch] = Uint64(0)
                     else:
                         logits_arr[ch] = Float32(-float("inf"))
                         scores_arr[ch] = Float32(0.0)
                         packed_arr[ch] = Uint64(0)
 
-                my_topk_id = Int32(0)
-                my_topk_logit = Float32(0.0)
+                my_topk_id = Int32(-1)
+                my_topk_logit = Float32(float("nan"))
                 my_topk_w = Float32(0.0)
                 for slot in cutlass.range_constexpr(self.top_k):
                     best = packed_arr[0]
@@ -372,13 +378,16 @@ class _RouteTopKCuteKernel:
                         other = (Uint64(o_hi) << Uint64(32)) | Uint64(o_lo)
                         if other > best:
                             best = other
-                    best_id = (best & Uint64(0xFFFF)).to(Int32)
-                    owner_lane = best_id & Int32(31)
-                    owner_chunk = best_id >> Int32(5)
+                    has_best = best != Uint64(0)
+                    best_id = (
+                        (best & Uint64(0xFFFF)).to(Int32) if has_best else Int32(-1)
+                    )
+                    owner_lane = (best_id & Int32(31)) if has_best else Int32(0)
+                    owner_chunk = (best_id >> Int32(5)) if has_best else Int32(0)
                     my_lg = Float32(0.0)
                     my_sc = Float32(0.0)
                     for ch in cutlass.range_constexpr(self.chunks):
-                        if Int32(ch) == owner_chunk:
+                        if has_best and (Int32(ch) == owner_chunk):
                             my_lg = logits_arr[ch]
                             my_sc = scores_arr[ch]
                             if lane == owner_lane:
@@ -386,9 +395,14 @@ class _RouteTopKCuteKernel:
                     sel_lg = cute.arch.shuffle_sync(my_lg, owner_lane)
                     sel_sc = cute.arch.shuffle_sync(my_sc, owner_lane)
                     if lane == Int32(slot):
-                        my_topk_id = best_id
-                        my_topk_logit = sel_lg
-                        my_topk_w = sel_sc
+                        if has_best:
+                            my_topk_id = best_id
+                            my_topk_logit = sel_lg
+                            my_topk_w = sel_sc
+                        else:
+                            my_topk_id = Int32(-1)
+                            my_topk_logit = Float32(float("nan"))
+                            my_topk_w = Float32(0.0)
 
                 if cutlass.const_expr(self.renormalize and self.top_k > 1):
                     sum_w = my_topk_w
@@ -579,7 +593,7 @@ def compile_cute_route_topk(
             Float32(1.0),
             Int32(max(1, int(num_tokens))),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.route_topk_cute", 1, key),
+            compile_spec=KernelCompileSpec.from_key("moe.route_topk_cute", 2, key),
         )
     return CuteRouteTopKLauncher(
         compiled=compiled,

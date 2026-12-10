@@ -24,6 +24,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_global_v4_u32,
 )
+from b12x.moe._shared.kernels.routing_ids import local_expert_id
 
 
 class PrequantRoutePlanCute:
@@ -232,8 +233,8 @@ class PrequantRoutePlanCute:
             cute.arch.griddepcontrol_launch_dependents()
         idx = Int32(bx_u) * Int32(256) + Int32(tx_u)
         if idx < live_routes:
-            raw = topk_ids[idx].to(Int32)
-            if (raw >= Int32(0)) and (raw < num_experts):
+            raw = local_expert_id(topk_ids[idx], num_experts)
+            if raw >= Int32(0):
                 atomic_add_global_i32(
                     get_ptr_as_int64(row_counts, Int64(raw)), Int32(1)
                 )
@@ -329,8 +330,8 @@ class PrequantRoutePlanCute:
             cute.arch.griddepcontrol_launch_dependents()
         idx = Int32(bx_u) * Int32(256) + Int32(tx_u)
         if idx < live_routes:
-            raw = topk_ids[idx].to(Int32)
-            if (raw >= Int32(0)) and (raw < num_experts):
+            raw = local_expert_id(topk_ids[idx], num_experts)
+            if raw >= Int32(0):
                 w = topk_weights[idx]
                 row = atomic_add_global_i32(
                     get_ptr_as_int64(expert_write_rows, Int64(raw)), Int32(1)
@@ -407,8 +408,8 @@ class PrequantRoutePlanCute:
         # Phase 1: SMEM histogram of routed experts.
         idx = tid
         while idx < live_routes:
-            raw = topk_ids[idx].to(Int32)
-            if (raw >= Int32(0)) and (raw < num_experts):
+            raw = local_expert_id(topk_ids[idx], num_experts)
+            if raw >= Int32(0):
                 atomic_add_shared_i32(rc_base + (raw << Int32(2)), Int32(1))
             idx += Int32(256)
         cute.arch.sync_threads()
@@ -462,8 +463,8 @@ class PrequantRoutePlanCute:
         # Phase 3: Scatter token_map, token_weights, and per-tile metadata using SMEM cursors.
         idx = tid
         while idx < live_routes:
-            raw = topk_ids[idx].to(Int32)
-            if (raw >= Int32(0)) and (raw < num_experts):
+            raw = local_expert_id(topk_ids[idx], num_experts)
+            if raw >= Int32(0):
                 w = topk_weights[idx]
                 row = atomic_add_shared_i32(wr_base + (raw << Int32(2)), Int32(1))
                 tile_in_e = row >> Int32(self.tile_m_shift)

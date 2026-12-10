@@ -16,7 +16,6 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation._efficiency import capture_autotune_effort
@@ -1437,13 +1436,18 @@ def _program_carriers(
             activation=plan.activation,
             planned_tile_m=dynamic["planned_tile_m"],
         )[0]
-        bf16_fast_prequant = bool(
-            not dynamic["prequantized_input"]
-            and not dynamic["external_route_plan"]
-            and not dynamic["raw_routes"]
-            and plan.quant_mode == "w4a8_mx"
-            and dynamic["w4a8_repacked"]
-            and dynamic["share_input_across_experts"]
+        core_plan = getattr(scratch, "_core_workspace_plan", None)
+        scratch_bytes = (
+            {
+                spec.name: math.prod(spec.shape) * spec.dtype.itemsize
+                for spec in core_plan.tensor_specs
+                if spec.name in ("packed_input", "packed_input_scale")
+            }
+            if core_plan is not None
+            else {}
+        )
+        materialize_intermediate = bool(
+            not dynamic["raw_routes"]
             and (
                 dynamic["w4a8_n64_repacked"]
                 or _impl._w4a8_dynamic_materialized_enabled(
@@ -1458,14 +1462,26 @@ def _program_carriers(
                     share_input_across_experts=dynamic["share_input_across_experts"],
                     deterministic_output=plan.deterministic_output,
                     planned_tile_m=dynamic["planned_tile_m"],
+                    trellis_codebook=trellis_codebook,
                 )
             )
-            and selected_tile_m in {16, 64, 128}
-            and not dynamic["direct_routing"]
-            and not (caps.weight_plan.trellis_bits or 0)
-            and exact_m > 0
-            and plan.dtype == torch.bfloat16
-            and plan.k % 32 == 0
+        )
+        bf16_fast_prequant = _impl._w4a8_bf16_fast_prequant_eligible(
+            prequantized_input=dynamic["prequantized_input"],
+            external_route_plan=dynamic["external_route_plan"],
+            raw_routes=dynamic["raw_routes"],
+            quant_mode=plan.quant_mode,
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            materialize_intermediate=materialize_intermediate,
+            selected_tile_m=selected_tile_m,
+            direct_routing=dynamic["direct_routing"],
+            w4a8_trellis=bool(caps.weight_plan.trellis_bits or 0),
+            m=exact_m,
+            k=plan.k,
+            input_dtype=getattr(plan, "dtype", None),
+            packed_a_bytes=scratch_bytes.get("packed_input", 0),
+            scale_bytes=scratch_bytes.get("packed_input_scale", 0),
         )
         effective_prequant = bool(dynamic["prequantized_input"] or bf16_fast_prequant)
         if bf16_fast_prequant:
@@ -3150,7 +3166,16 @@ def compile_dynamic_route_plan(payload, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _route_topk_pdl_key(query_payload, ordinal):
+    del query_payload
+    return sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_ROUTE_TOPK_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
+
+
+@program_cache(scope="preparation", context_key=_route_topk_pdl_key)
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton
