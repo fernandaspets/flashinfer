@@ -339,6 +339,7 @@ def test_dynamic_pdl_kill_switch_and_compile_cache_keys(
 
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+    monkeypatch.delenv("B12X_MOE_PHASE_PDL", raising=False)
     assert (
         _impl._dynamic_pdl_enabled(
             torch.device("cpu"),
@@ -396,12 +397,35 @@ def test_dynamic_pdl_kill_switch_and_compile_cache_keys(
         assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
             False,
             False,
+            False,
         )
 
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
-    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (False, True)
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
+        True,
+        True,
+        True,
+    )
+    monkeypatch.setenv("B12X_W4A8_COMPACT_PDL", "0")
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
+        False,
+        True,
+        True,
+    )
+    monkeypatch.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+    monkeypatch.setenv("B12X_MOE_PHASE_PDL", "0")
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
+        True,
+        True,
+        False,
+    )
+    monkeypatch.delenv("B12X_MOE_PHASE_PDL", raising=False)
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
-    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (True, True)
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
+        True,
+        True,
+        True,
+    )
 
     warmup_kwargs: list[dict[str, object]] = []
 

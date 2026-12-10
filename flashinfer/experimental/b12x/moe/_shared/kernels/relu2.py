@@ -80,6 +80,8 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
         mxfp6_fmt_b: str | None = None,
         csf_inline_scales: bool = False,
         materialized_fc1_cta_budget: int = 2,
+        use_pdl: bool = False,
+        phase_pdl: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -108,6 +110,8 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
             mxfp6_fmt_b=mxfp6_fmt_b,
             csf_inline_scales=csf_inline_scales,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
+            use_pdl=use_pdl,
+            phase_pdl=phase_pdl,
         )
 
 

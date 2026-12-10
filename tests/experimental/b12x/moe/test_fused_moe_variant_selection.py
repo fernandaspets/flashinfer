@@ -638,7 +638,7 @@ def test_heuristic_dynamic_route_mode_respects_deterministic_output(
         io_dtype="bfloat16",
         num_experts=384,
         hidden_size=2048,
-        intermediate_size=2304,
+        intermediate_size=768,
         top_k=8,
         num_tokens=1,
         routed_rows=8,

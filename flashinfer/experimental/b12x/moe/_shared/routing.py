@@ -455,6 +455,21 @@ def route_topk(
     )
     use_pdl = get_sm_version(router_logits.device) >= 120
     if _launcher is not None:
+        from .routing_cute import CuteRouteTopKLauncher
+
+        if isinstance(_launcher, CuteRouteTopKLauncher):
+            _launcher.launch(
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias,
+                image_correction_bias,
+                image_mask,
+                num_valid_tokens,
+                float(routed_scaling_factor),
+            )
+            return
         # Compiled Triton launchers take the full positional source signature.
         if ep_world_size > 1:
             _launcher[(num_tokens, 1, 1)](

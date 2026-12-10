@@ -541,7 +541,7 @@ def _csf_inline_eligible(query, config):
 
 
 def _compact_n64_w4a8_query(query):
-    """All gated compact-N64 weight-repack shapes."""
+    """All gated compact-N64 weight-repack shapes (N % 128 == 64 gated or EP4 SiLU)."""
     from ._impl import _uses_w4a8_n64_repack
 
     return (
@@ -1046,7 +1046,7 @@ def _csf_default_config(query, config, device):
                     or (
                         config.dynamic_tile_m is not None
                         and query.routed_rows
-                        <= config.dynamic_tile_m * query.num_experts
+                        <= min(config.dynamic_tile_m, 64) * query.num_experts
                     )
                 )
             ),
