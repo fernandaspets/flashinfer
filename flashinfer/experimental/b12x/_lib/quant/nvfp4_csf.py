@@ -1319,8 +1319,23 @@ class Nvfp4CsfDecoder:
         )
 
     def decode(
-        self, ids, out13, out2, *, barriers=None, packed_routes=None, expert_map=None
+        self,
+        ids,
+        out13,
+        out2,
+        *,
+        barriers=None,
+        packed_routes=None,
+        expert_map=None,
+        route_divisor: int = 1,
     ):
+        if (
+            isinstance(route_divisor, bool)
+            or not isinstance(route_divisor, int)
+            or route_divisor < 1
+        ):
+            raise ValueError("route_divisor must be a positive integer")
+
         from b12x._lib.quant.csf_routing import mark_active_experts
 
         if packed_routes is not None:
@@ -1355,7 +1370,7 @@ class Nvfp4CsfDecoder:
             mode = 3
             expert_map = None
         elif ids.numel() >= 64 and not self.direct_routes:
-            route_count = ids.numel()
+            route_count = (ids.numel() + route_divisor - 1) // route_divisor
             routing = (
                 self.routing_programs
                 if expert_map is None
