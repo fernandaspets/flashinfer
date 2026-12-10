@@ -175,10 +175,11 @@ class RaceCache:
         ):
             result.setdefault(config, []).append((programs, latency, ledger_id))
             seen.add((config, programs))
-        # Read-only donor progress DBs from compatible sibling namespaces:
-        # primary rows always win (higher ledger_id, exact-program precedence).
-        for donor_index, conn in enumerate(self._donors(), start=1):
-            offset = donor_index * 1_000_000_000
+        # Read-only donor progress DBs from compatible sibling namespaces
+        # (ordered newest-first): place each donor strictly below the prior
+        # source while preserving ascending ledger_id recency within each donor.
+        ceiling = 0
+        for conn in self._donors():
             try:
                 rows = conn.execute(
                     "SELECT config, programs, latency_us, ledger_id FROM restore_v1 "
@@ -187,12 +188,17 @@ class RaceCache:
                 ).fetchall()
             except sqlite3.Error:
                 continue
+            if not rows:
+                continue
+            ids = [int(row[3]) for row in rows]
+            floor = ceiling - (max(ids) + 1)
+            ceiling = floor + min(ids)
             for config, programs, latency, ledger_id in rows:
                 if (config, programs) in seen:
                     continue
                 seen.add((config, programs))
                 result.setdefault(config, []).append(
-                    (programs, latency, -(offset + int(ledger_id)))
+                    (programs, latency, floor + int(ledger_id))
                 )
         return result
 

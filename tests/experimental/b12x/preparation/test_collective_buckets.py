@@ -241,21 +241,50 @@ def test_collective_selection_must_fit_both_ranks(tmp_path, host_races, blocked)
                     state if state.done else job.advance(**args)
                     for state, job in zip(states, jobs, strict=True)
                 ]
-            return [
-                job.result().selections["rows-16"].source for job in jobs
-            ], validated
+            return (
+                [job.result().selections["rows-16"].source for job in jobs],
+                [job.result().selections["rows-16"].config for job in jobs],
+                [
+                    job.result().coverage["rows-16"].get("scratch_ineligible_count", 0)
+                    for job in jobs
+                ],
+                validated,
+            )
 
-    assert prepare(1024, cache_only=False)[0] == ["tuned"] * 2
+    sources, full_configs, full_ineligible, _ = prepare(1024, cache_only=False)
+    assert sources == ["tuned"] * 2
+    assert full_configs == [LaunchConfig(1, 1)] * 2
+    assert full_ineligible == [0, 0]
     # A different execution catalog on just one rank, but the whole recorded
     # shortlist fits on both. Cache-only must succeed without a trial.
-    assert prepare(512, cache_only=True) == (["cached"] * 2, [])
+    sources, configs, _, validated = prepare(512, cache_only=True)
+    assert (sources, configs, validated) == (
+        ["cached"] * 2,
+        [LaunchConfig(1, 1)] * 2,
+        [],
+    )
     with pytest.raises(LookupError, match="no completed collective selection"):
         prepare(256, cache_only=True)
-    sources, validated = prepare(256, cache_only=False)
+    sources, restricted_configs, restricted_ineligible, validated = prepare(
+        256, cache_only=False
+    )
     assert sources == ["tuned"] * 2
+    assert restricted_ineligible == [2, 2]
     assert {pair for _, pair, _ in validated} == (
         {(w, b) for w in (1, 2, 4) for b in (1, 2)} - {blocked, (4, 2)}
     )
+    # Replaying the restricted limit hits its own restricted record.
+    sources, configs, _, validated = prepare(256, cache_only=True)
+    assert (sources, configs, validated) == (["cached"] * 2, restricted_configs, [])
+    # Returning to the wider/unrestricted limit still retrieves Run 1's winner.
+    for wider in (1024, None):
+        sources, configs, ineligible, validated = prepare(wider, cache_only=True)
+        assert (sources, configs, ineligible, validated) == (
+            ["cached"] * 2,
+            full_configs,
+            [0, 0],
+            [],
+        )
 
 
 def test_reused_parent_pruned_by_efficiency_still_needs_scratch(tmp_path, host_races):

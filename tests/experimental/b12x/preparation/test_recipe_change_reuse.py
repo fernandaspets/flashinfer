@@ -244,6 +244,9 @@ def test_race_cache_reads_donor_progress_without_mutating_it(tmp_path):
             "ledger_version": LEDGER_VERSION,
             "kind": "local",
             "component_id": "test.op",
+            "query_schema_version": 1,
+            "config_schema_version": 1,
+            "semantic_version": 1,
             "query": {"rows": 8},
             "invocation": {},
             "pin": None,
@@ -524,3 +527,87 @@ def test_preparation_package_import_keeps_orchestration_modules_lazy():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_require_prepared_lazily_registers_session_preparer():
+    code = (
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "from b12x.preparation import Plan, require_prepared, types as prep_types\n"
+        "assert 'b12x.preparation.session' not in sys.modules\n"
+        "assert prep_types._LAZY_PREPARER is None\n"
+        "plan = object.__new__(Plan)\n"
+        "object.__setattr__(plan, 'contract', SimpleNamespace(component_id='test.lazy'))\n"
+        "object.__setattr__(plan, '_prepared', None)\n"
+        "try:\n"
+        "    require_prepared(plan, 'test.lazy')\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'plan is not prepared' not in str(exc), str(exc)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "assert 'b12x.preparation.session' in sys.modules\n"
+        "assert prep_types._LAZY_PREPARER is not None\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_race_cache_donor_restore_preserves_recency_without_stride_cap(tmp_path):
+    from b12x.preparation._restore import match_latency, program_digests, program_list
+
+    donor_new = tmp_path / "donor_new.progress.sqlite3"
+    donor_old = tmp_path / "donor_old.progress.sqlite3"
+    primary_path = tmp_path / "primary.progress.sqlite3"
+    identity = "ctx-recency"
+    config = "cfg-1"
+    p_old = program_list([("cute", "old")])
+    p_new = program_list([("cute", "new")])
+    p_older_donor = program_list([("cute", "older-donor")])
+    p_primary = program_list([("cute", "primary")])
+    p_query = program_list([("cute", "query")])
+
+    def seed(path, entries):
+        cache = RaceCache(path)
+        try:
+            with cache.connection:
+                cache.connection.executemany(
+                    "INSERT INTO restore_v1 "
+                    "(identity, config, programs, latency_us, ledger_id) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(identity, config, prog, lat, lid) for prog, lat, lid in entries],
+                )
+        finally:
+            cache.close()
+
+    seed(donor_new, [(p_old, 9.0, 1), (p_new, 4.0, 2_000_000_005)])
+    seed(donor_old, [(p_older_donor, 1.0, 9_000_000_000)])
+
+    digests = {k: "same" for k in ("old", "new", "older-donor", "primary", "query")}
+
+    def lookup(programs):
+        return program_digests(programs, digests.get)
+
+    primary = RaceCache(primary_path, donor_paths=(donor_new, donor_old))
+    try:
+        rows = primary.restore_candidates(identity)[config]
+        by_program = {prog: lid for prog, _, lid in rows}
+        assert 0 > by_program[p_new] > by_program[p_old] > by_program[p_older_donor]
+        assert match_latency(rows, p_query, lookup) == pytest.approx(4.0)
+        with primary.connection:
+            primary.connection.execute(
+                "INSERT INTO restore_v1 "
+                "(identity, config, programs, latency_us, ledger_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (identity, config, p_primary, 7.0, 1),
+            )
+        rows_with_primary = primary.restore_candidates(identity)[config]
+        by_program_primary = {prog: lid for prog, _, lid in rows_with_primary}
+        assert by_program_primary[p_primary] > by_program_primary[p_new]
+        assert match_latency(rows_with_primary, p_query, lookup) == pytest.approx(7.0)
+    finally:
+        primary.close()

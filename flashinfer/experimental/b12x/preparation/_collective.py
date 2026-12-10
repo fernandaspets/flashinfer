@@ -345,6 +345,7 @@ _HIT_PRIORITY = {
     "full_dominates": 1,
     "legacy": 2,
     "shape_alias": 3,
+    "restricted": 4,
 }
 
 
@@ -421,6 +422,7 @@ def select(job, obligation, selections):
     # Catalog order is agreed; admissibility is rank-local. Race only the
     # common indices in that order. The same intersection gates cache hits.
     limits = [peer["admitted"] for peer in peers if peer["admitted"] is not None]
+    restricted_common = None
     if limits:
         common = set(limits[0]).intersection(*limits[1:])
         obligation.candidates = [
@@ -431,6 +433,8 @@ def select(job, obligation, selections):
                 "no collective configuration fits the scratch limit on every rank"
             )
         obligation.coverage["scratch_ineligible_count"] = len(candidates) - len(common)
+        if len(common) != len(candidates):
+            restricted_common = tuple(sorted(common))
     admission = tuple(peer["admission_family"] for peer in peers)
     grid_parents = ()
     grid_choices = None
@@ -493,19 +497,58 @@ def select(job, obligation, selections):
         identity = base_identity
     # This key is only for completed selections, never measurement restore.
     completed_key = digest(identity)
-    obligation.key = completed_key
+    restricted_key = (
+        None
+        if restricted_common is None
+        else digest({**identity, "admitted": restricted_common})
+    )
+    save_key = restricted_key if restricted_key is not None else completed_key
+    obligation.key = save_key
     cache = job.session._selection_cache()
-    record = cache.get(completed_key)
-    hit_kind = "exact" if record is not None else None
-    if record is None and bucket is not None:
+    any_scratch_limit = any(peer["has_scratch_limit"] for peer in peers)
+    admitted_set = (
+        {assignment for assignment, _ in obligation.candidates}
+        if any_scratch_limit
+        else None
+    )
+
+    def _admitted_record(candidate_record, source_kind):
+        if candidate_record is None:
+            return False
+        if not any_scratch_limit or (
+            source_kind in ("exact", "legacy") and grid_choices is not None
+        ):
+            return True
+        choices = (
+            (candidate_record["assignment"],)
+            if bucket is None
+            else candidate_record["coverage"].get("bucket_choices")
+        )
+        if not isinstance(choices, (tuple, list)) or any(
+            not isinstance(choice, Mapping) for choice in choices
+        ):
+            return True
+        wrapped = tuple(FrozenMapping(choice) for choice in choices)
+        if bucket is not None and not set(wrapped).issubset(
+            bucket.identity["eligible"]
+        ):
+            return True
+        return all(choice in admitted_set for choice in wrapped)
+
+    record = None
+    hit_kind = None
+    probe_order = [("exact", completed_key)]
+    if bucket is not None:
         if grid.role != "full":
-            record = cache.get(full_key)
-            if record is not None:
-                hit_kind = "full_dominates"
-        if record is None and (grid.role == "full" or job.session.cache_only):
-            record = cache.get(shape_key)
-            if record is not None:
-                hit_kind = "shape_alias"
+            probe_order.append(("full_dominates", full_key))
+        if grid.role == "full" or job.session.cache_only:
+            probe_order.append(("shape_alias", shape_key))
+    for source_kind, probe_key in probe_order:
+        candidate = cache.get(probe_key)
+        if _admitted_record(candidate, source_kind):
+            record = candidate
+            hit_kind = source_kind
+            break
     legacy_key = None
     if record is None or (grid is not None and grid.role != "reused"):
         # Legacy keys are opaque. Probe only the exact old placement and full
@@ -527,9 +570,15 @@ def select(job, obligation, selections):
             )
         legacy_key = digest(legacy)
         if record is None:
-            record = cache.get(legacy_key)
-            if record is not None:
+            candidate = cache.get(legacy_key)
+            if _admitted_record(candidate, "legacy"):
+                record = candidate
                 hit_kind = "legacy"
+    if record is None and restricted_key is not None:
+        candidate = cache.get(restricted_key)
+        if _admitted_record(candidate, "restricted"):
+            record = candidate
+            hit_kind = "restricted"
     records = yield from exchange(
         requirement,
         "cache",
@@ -538,8 +587,6 @@ def select(job, obligation, selections):
         grid_parents=grid_parents,
     )
     _same(records, "grid_parents")
-    any_scratch_limit = any(peer["has_scratch_limit"] for peer in peers)
-    admitted_set = None
     ranked_records = sorted(
         (source for source in records if source["record"] is not None),
         key=lambda source: _HIT_PRIORITY.get(source["hit_kind"], 99),
@@ -556,7 +603,9 @@ def select(job, obligation, selections):
         )
         if bucket is not None:
             expected_parent_choices = (
-                grid_choices if source_kind in ("exact", "legacy") else None
+                grid_choices
+                if source_kind in ("exact", "legacy", "restricted")
+                else None
             )
             _validate_bucket_choices(
                 bucket,
@@ -567,8 +616,6 @@ def select(job, obligation, selections):
         if any_scratch_limit and not (
             source_kind in ("exact", "legacy") and grid_choices is not None
         ):
-            if admitted_set is None:
-                admitted_set = {assignment for assignment, _ in obligation.candidates}
             if any(FrozenMapping(choice) not in admitted_set for choice in choices):
                 continue
         record = candidate_record
@@ -589,6 +636,8 @@ def select(job, obligation, selections):
                 save_keys = () if cache.has_own(full_key) else (full_key,)
             elif matched_kind == "shape_alias":
                 save_keys = () if cache.has_own(shape_key) else (shape_key,)
+            elif matched_kind == "restricted":
+                save_keys = () if cache.has_own(restricted_key) else (restricted_key,)
             else:
                 save_keys = ()
         else:
@@ -599,7 +648,7 @@ def select(job, obligation, selections):
         allow_efficiency_bypass = bucket is not None and (
             matched_kind == "shape_alias"
             or (
-                matched_kind in ("exact", "legacy")
+                matched_kind in ("exact", "legacy", "restricted")
                 and (
                     grid.role == "reused"
                     or (
@@ -698,14 +747,16 @@ def select(job, obligation, selections):
             return job._selection(
                 obligation, obligation.configuration.default, "default"
             )
-    obligation.key = completed_key
-    if (
-        obligation.cache_pending
-        and not obligation.cache_save_keys
-        and grid is not None
-        and grid.role != "full"
-    ):
-        obligation.cache_save_keys = (completed_key, shape_key)
+    obligation.key = (
+        completed_key
+        if matched_kind in ("exact", "full_dominates", "legacy", "shape_alias")
+        else save_key
+    )
+    if obligation.cache_pending and not obligation.cache_save_keys:
+        if restricted_key is not None:
+            obligation.cache_save_keys = (restricted_key,)
+        elif grid is not None and grid.role != "full":
+            obligation.cache_save_keys = (completed_key, shape_key)
     if grid is not None:
         obligation.collective_record = _CollectiveCalibrationRecord(
             bucket,
