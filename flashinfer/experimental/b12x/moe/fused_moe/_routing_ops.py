@@ -19,6 +19,7 @@ def route_topk_out(
     image_correction_bias: torch.Tensor | None,
     image_mask: torch.Tensor | None,
     num_valid_tokens: torch.Tensor | None,
+    ep_rank: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "moe.route_topk", router_logits.device
@@ -32,6 +33,7 @@ def route_topk_out(
         image_correction_bias=image_correction_bias,
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
+        ep_rank=ep_rank,
     )
 
 
@@ -46,5 +48,6 @@ def _fake(
     image_correction_bias,
     image_mask,
     num_valid_tokens,
+    ep_rank=None,
 ) -> None:
     pass
