@@ -1,4 +1,4 @@
-"""CPU unit tests for PCIe DCP multi-rep benchmarking and tiny-payload ordering."""
+"""CPU unit tests for PCIe DCP multi-rep benchmarking and tuning contract."""
 
 from types import SimpleNamespace
 

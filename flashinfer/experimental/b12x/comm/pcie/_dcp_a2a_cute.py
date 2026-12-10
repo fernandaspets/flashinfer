@@ -1943,8 +1943,10 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                         )
                     tile += warp_stride
 
-            # Copy own local shard into output before entering barrier (alias-safe
-            # because all peer reads from local_input have already completed).
+            # Copy own local shard into output before entering barrier. There is
+            # no cross-warp/CTA barrier after the peer-push loop above, so alias
+            # safety relies on the host disjointness guard in
+            # PCIeDCPA2A._all_gather_heads_on_device (pcie_dcp_a2a.py:1176-1180).
             tile = warp_first
             while tile < local_tiles:
                 batch_index = tile // tiles_per_rank
