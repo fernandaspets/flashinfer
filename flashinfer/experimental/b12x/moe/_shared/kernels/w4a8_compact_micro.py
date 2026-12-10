@@ -168,6 +168,8 @@ class _DirectW4A8CompactLaunch:
         # (coalesce -> FC1 -> FC2 -> topk_sum). The non-coalesced path dispatches
         # materialized phase-2 kernels that keep standard launch ordering.
         self.use_pdl = bool(use_pdl) and self.coalesced
+        self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = self.n64_tail or (self.n >= 1024 and self.n % 128 == 0)
         if self.coalesced:
             max_pairs = self.capacity * self.topk
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
@@ -185,6 +187,7 @@ class _DirectW4A8CompactLaunch:
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8CompactCoalescedFC2Kernel(
                 k,
@@ -192,6 +195,7 @@ class _DirectW4A8CompactLaunch:
                 max_pairs,
                 csf_inline=csf_inline_scales,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.topk_sum = W4A8CompactTopkSumKernel(
                 k, num_topk, experts, use_pdl=self.use_pdl
@@ -206,14 +210,15 @@ class _DirectW4A8CompactLaunch:
                 max_copy_groups=fc1_max_copy_groups,
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
         else:
             self.projection = W4A8CompactMicroProjectionKernel(
@@ -224,14 +229,15 @@ class _DirectW4A8CompactLaunch:
                 csf_inline=csf_inline_scales,
                 max_copy_groups=fc1_max_copy_groups,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
 
         if not self.coalesced and self.capacity == 16:
