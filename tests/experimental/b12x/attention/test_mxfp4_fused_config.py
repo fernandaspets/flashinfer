@@ -691,6 +691,7 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
     monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
     monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
     monkeypatch.delenv("B12X_DSA_SORT_PDL", raising=False)
+    monkeypatch.delenv("B12X_DSA_QUANT_PDL", raising=False)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
     default_pdl = sm120_decode_pdl_default(torch.device("cuda", 0))
@@ -702,12 +703,14 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
         True,
         default_pdl,
         default_pdl,
+        default_pdl,
     )
 
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
     assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
         True,
         False,
+        default_pdl,
         default_pdl,
         default_pdl,
     )
@@ -717,7 +720,26 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
         False,
         default_pdl,
         default_pdl,
+        default_pdl,
     )
+    with monkeypatch.context() as mp:
+        mp.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+        mp.setenv("B12X_DSA_QUANT_PDL", "0")
+        assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+            False,
+            False,
+            True,
+            True,
+            False,
+        )
+        mp.setenv("B12X_DSA_QUANT_PDL", "1")
+        assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+            False,
+            False,
+            True,
+            True,
+            True,
+        )
 
     # Verify MXFP4PreparedState rejects stale merge_splits facts rather than sizing
     # a smaller scratch buffer than the compiled kernel expects.

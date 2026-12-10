@@ -867,6 +867,11 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
             env_var="B12X_DSA_SORT_PDL",
             default=default_pdl,
         ),
+        sm120_consumer_pdl_enabled(
+            dev,
+            env_var="B12X_DSA_QUANT_PDL",
+            default=default_pdl,
+        ),
     )
 
 

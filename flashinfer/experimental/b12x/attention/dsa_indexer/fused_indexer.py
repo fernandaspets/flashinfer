@@ -3179,7 +3179,7 @@ class DSAFusedIndexerKernel:
                 # planner also caps the default launch to one machine-wide wave.
                 min_blocks_per_mp=self.coop_resident_blocks,
                 stream=stream,
-                use_pdl=self.state_reset_pdl,
+                use_pdl=self.state_reset_pdl and self.merge_in_kernel,
                 cooperative=self.coop_merge_possible,
             )
 
@@ -3514,6 +3514,19 @@ class DSAFusedIndexerKernel:
                 row_active = cta_in_group < ctas_pg
             else:
                 row_active = True
+            if cutlass.const_expr(self.mxfp4):
+                if cutlass.const_expr(self.grid_layout == "slice_major"):
+                    row_cta = Int32(cute.arch.block_idx()[1])
+                elif cutlass.const_expr(self.grid_layout == "row_major"):
+                    row_cta = Int32(cute.arch.block_idx()[0])
+                else:
+                    row_cta = (
+                        Int32(cute.arch.block_idx()[0]) - group_id * ctas_pg
+                        if Int32(cute.arch.grid_dim()[0]) >= num_rows
+                        else Int32(0)
+                    )
+            else:
+                row_cta = cta_in_group
             if row_active:
                 # Q vectors and head weights do not depend on the row length, so their
                 # loads are issued before the seq_len -> page-table -> page-fetch
@@ -3588,7 +3601,7 @@ class DSAFusedIndexerKernel:
                     )
                 # This CTA's page-slice of the row (balanced split across ctas_pg CTAs).
                 pages_per_cta = (total_pages + ctas_pg - Int32(1)) // ctas_pg
-                page_start = cta_in_group * pages_per_cta
+                page_start = row_cta * pages_per_cta
                 page_end = page_start + pages_per_cta
                 if page_end > total_pages:
                     page_end = total_pages
@@ -3768,6 +3781,9 @@ class DSAFusedIndexerKernel:
                             Int32(mxfp4_qs_smem_addr) + (tx << Int32(2)),
                             _sw,
                         )
+                    if tx == Int32(0):
+                        s_coop_scalars[0] = Uint32(seq_len)
+                        s_coop_scalars[1] = Uint32(row_cta)
                     cute.arch.sync_threads()
 
                 if cutlass.const_expr(self.mxfp4 and self.selection_groups == 4):
@@ -4536,7 +4552,8 @@ class DSAFusedIndexerKernel:
                         span_end = seq_len
                         tile_start = Int32(
                             cutlass.min(
-                                Int64(cta_in_group) * Int64(self.mxfp4_score_group),
+                                Int64(Int32(s_coop_scalars[1]))
+                                * Int64(self.mxfp4_score_group),
                                 Int64(seq_len),
                             )
                         )
@@ -5419,6 +5436,16 @@ class DSAFusedIndexerKernel:
                         #     packed slab (no grid barriers; cheaper for few-row/short-K).
                         # Both arms index the per-group _COOP_STATE_WORDS state block via
                         # _fused_state_offset, so groups taking different arms never collide.
+                        merge_cta = (
+                            Int32(s_coop_scalars[1])
+                            if cutlass.const_expr(self.mxfp4)
+                            else cta_in_group
+                        )
+                        merge_seq_len = (
+                            Int32(s_coop_scalars[0])
+                            if cutlass.const_expr(self.mxfp4)
+                            else seq_len
+                        )
                         if cutlass.const_expr(
                             self.mxfp4
                             and self.mxfp4_merge_bits == 16
@@ -5427,7 +5454,7 @@ class DSAFusedIndexerKernel:
                             last_departure = _mxfp4_onepass_merge(
                                 merge_state,
                                 group_id,
-                                cta_in_group,
+                                merge_cta,
                                 ctas_pg,
                                 tx,
                                 lane,
@@ -5466,7 +5493,7 @@ class DSAFusedIndexerKernel:
                                         self.vector_output_pairs,
                                         threads=self.radix_threads,
                                     )
-                        elif (seq_len > Int32(self.merge_threshold)) & (
+                        elif (merge_seq_len > Int32(self.merge_threshold)) & (
                             coop_possible != Int32(0)
                         ):
                             # ---- cooperative grid-barrier radix merge ----
@@ -5581,7 +5608,7 @@ class DSAFusedIndexerKernel:
                                         s_c0_gindex[i]
                                     )
                                     i += Int32(self.radix_threads)
-                                if cta_in_group == Int32(0):
+                                if merge_cta == Int32(0):
                                     i = total + Int32(tx)
                                     while i < topk_static:
                                         out_values[group_id, i] = Float32(float("-inf"))
@@ -5939,7 +5966,15 @@ class DSAFusedIndexerKernel:
                                 if tx == Int32(0):
                                     merge_state[output_offset] = Int32(0)
                                     merge_state[arrival_offset] = Int32(0)
-            group_id += row_stride
+            if cutlass.const_expr(self.mxfp4 and self.grid_layout == "slice_major"):
+                group_id += Int32(cute.arch.grid_dim()[0])
+            elif cutlass.const_expr(self.mxfp4 and self.grid_layout == "row_major"):
+                group_id += Int32(cute.arch.grid_dim()[1])
+            elif cutlass.const_expr(self.mxfp4):
+                _gx = Int32(cute.arch.grid_dim()[0])
+                group_id += num_rows if _gx >= num_rows else _gx
+            else:
+                group_id += row_stride
             if group_id < num_rows:
                 if cutlass.const_expr(
                     self.kv_layout == KV_LAYOUT_PAGED
