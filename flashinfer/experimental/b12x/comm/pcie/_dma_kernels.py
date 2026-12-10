@@ -1328,20 +1328,16 @@ def _compile(
 
 
 @program_cache
-def _compiled_flag_cached(mode: str) -> Callable:
-    launch = _FlagLaunch(mode)
+def _compiled_flag(mode: bool | str) -> Callable:
+    norm = ("wait" if mode else "set") if isinstance(mode, bool) else str(mode)
+    launch = _FlagLaunch(norm)
     return _compile(
         "comm.pcie_dma.flag",
-        (mode,),
+        (norm,),
         launch,
         _fake_ptr(Uint32, 4),
         _fake_ptr(Uint32, 4),
     )
-
-
-def _compiled_flag(mode: bool | str) -> Callable:
-    norm = ("wait" if mode else "set") if isinstance(mode, bool) else str(mode)
-    return _compiled_flag_cached(norm)
 
 
 @program_cache
@@ -1496,8 +1492,8 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
     compressed = bool(mode)
     a2a = mode == "a2a" or mode.endswith("a2a")
     return DmaLaunchers(
-        set_flag=_compiled_flag(False),
-        wait_flag=_compiled_flag(True),
+        set_flag=_compiled_flag("set"),
+        wait_flag=_compiled_flag("wait"),
         wait_prev_flag=_compiled_flag("wait_prev"),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),

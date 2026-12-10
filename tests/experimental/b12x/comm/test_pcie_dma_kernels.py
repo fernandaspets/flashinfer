@@ -384,14 +384,15 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
                     out=torch.zeros(world, shard_elems, dtype=torch.bfloat16),
                 )
         if op_kind == "a2a":
-            # A2A must NOT touch ring done slot and must keep its own exit wait_flag barrier.
+            # A2A must NOT touch any rank's ring done slot and must keep its own exit wait_flag barrier.
+            done_ptrs = {
+                channels[peer]._flag_ptr(peer, done_slot) for peer in range(world)
+            }
             for r in range(world):
                 assert not any(ev[0] == "wait_prev_flag" for ev in logs[r])
                 assert logs[r][-1][0] == "wait_flag"
                 assert not any(
-                    ev[0] in ("set_flag", "wait_flag")
-                    and ev[2]
-                    == channels[(r - 1) % world]._flag_ptr((r - 1) % world, done_slot)
+                    ev[0] in ("set_flag", "wait_flag") and ev[2] in done_ptrs
                     for ev in logs[r]
                 )
         else:
