@@ -1841,6 +1841,7 @@ def _cluster_post_y_norm_context_key(
     *,
     cluster_size: int | None = None,
     emit_mxfp8: bool = False,
+    emit_mxfp8_mma: bool = False,
 ):
     if cluster_size is not None:
         return ()
