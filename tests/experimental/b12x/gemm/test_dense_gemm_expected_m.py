@@ -490,7 +490,7 @@ def test_low_sm_mxfp8_medium_prefill_preserves_boundaries(
         (4352, 5120, (128, 64), 128),
         (2176, 5120, (128, 64), 128),
         (1536, 4096, (128, 64), 128),
-        (1024, 4096, (128, 64), 128),
+        (1024, 4096, (128, 128), 64),
     ),
 )
 def test_high_sm_mxfp8_prefill_plan_covers_tp_and_common_shapes(

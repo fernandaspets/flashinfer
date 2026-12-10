@@ -75,6 +75,13 @@ def _select_default_mma_tiler_mn(
         and (n, k) == (4096, 4096)
     ):
         return (128, 128)
+    if (
+        is_mxfp8
+        and not block_fp8
+        and expected_m is not None
+        and _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count)
+    ):
+        return (128, 128)
     if is_mxfp8 and n > 1536:
         # DeepGEMM-style regime hint. When a caller declares expected_m, pick the
         # per-regime optimal tile and key the compile on it: ONE kernel per
@@ -347,9 +354,16 @@ def _use_high_sm_mxfp8_bk64_prefill(
     # - shared_gu (N=1536, K>=4096): M=1024 halves B reloads cleanly.
     if expected_m >= 128 and n >= 32768 and k <= 1536:
         return True
+    if expected_m >= 512 and n >= 32320 and k >= 4096:
+        return True
     if expected_m >= 512 and n == 5120 and k == 8192:
         return True
-    if expected_m == 1024 and n == 1536 and k >= 4096:
+    if expected_m == 1024 and (
+        (n == 1536 and k >= 4096)
+        or (n == 1792 and k == 5120)
+        or (n == 5120 and k == 2048)
+        or (n == 8192 and k == 1280)
+    ):
         return True
     if expected_m < 2048:
         return False
@@ -357,8 +371,11 @@ def _use_high_sm_mxfp8_bk64_prefill(
         (n >= 4096 and k <= 1536)
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
-        or (n == 5120 and k == 8192)
+        or (n == 5120 and k in (2048, 8192))
         or (n == 2048 and k == 5120)
+        or (n == 1152 and k == 5120)
+        or (n == 1024 and k == 4096)
+        or (expected_m >= 4096 and n == 1792 and k == 5120)
     )
 
 
