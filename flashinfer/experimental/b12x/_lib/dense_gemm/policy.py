@@ -49,6 +49,7 @@ def _select_default_mma_tiler_mn(
     block_fp8: bool = False,
     expected_m: Optional[int] = None,
     k: Optional[int] = None,
+    batch: int = 1,
 ) -> Tuple[int, int]:
     coarse_tile = (128, 128)
     if is_mxfp6:
@@ -350,6 +351,8 @@ def _use_high_sm_mxfp8_bk64_prefill(
     n: int,
     k: Optional[int],
     sm_count: int,
+    *,
+    batch: int = 1,
 ) -> bool:
     if expected_m is None or k is None or _use_low_sm_dense_tactics(sm_count):
         return False
@@ -425,11 +428,13 @@ def _select_mxfp8_tile_k(
     k: int,
     expected_m: Optional[int],
     sm_count: int,
+    *,
+    batch: int = 1,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
     plan_m = expected_m if expected_m is not None else m
-    if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+    if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
     if _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count):
         return 64
@@ -527,6 +532,7 @@ def _select_default_dense_gemm_plan(
     expected_m: Optional[int] = None,
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
+    batch: int = 1,
 ) -> _DenseGemmPlan:
     tile = _select_default_mma_tiler_mn(
         m,
