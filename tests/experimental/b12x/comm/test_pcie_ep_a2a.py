@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -41,10 +42,13 @@ def _compile_and_ptxas_check(launcher, *args, max_regs: int = 128):
         ptx_files = sorted(ptx_dir.glob("*.ptx"))
         assert ptx_files, f"no PTX emitted for {launcher}"
         ptx_text = "\n".join(p.read_text() for p in ptx_files)
+        ptxas = shutil.which("ptxas")
+        if ptxas is None:
+            pytest.skip("ptxas not available on PATH")
         for ptx_file in ptx_files:
             cubin = ptx_file.with_suffix(".cubin")
             proc = subprocess.run(
-                ["ptxas", "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
+                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -2084,7 +2088,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
         )
 
-        # _EpCombineWaitReduceLaunch must take max_ep_tokens as kernel param_9 and
+        # _EpCombineWaitReduceLaunch must take max_ep_tokens as its trailing scalar param and
         # branch around the local ep_out ld.global.v4.u32 when t >= max_ep_tokens.
         for has_addend in (False, True):
             ptx_cw = _compile_and_ptxas_check(
@@ -2104,9 +2108,27 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
                 Int32(32),
                 stream,
             )
-            m_cw = re.search(r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_9\];", ptx_cw)
+            # cutlass-dsl >= 4.9 drops the unused addend tensor param when
+            # has_addend=False, shifting trailing (max_local_tokens, max_ep_tokens)
+            # from (param_8, param_9) to (param_7, param_8).
+            expected_u32_pairs = {(8, 9)} if has_addend else {(7, 8), (8, 9)}
+            u32_params = tuple(
+                int(idx)
+                for idx in re.findall(
+                    r"\.param\s+\.u32\s+[^\s,\]]+_param_(\d+)", ptx_cw
+                )
+            )
+            assert u32_params in expected_u32_pairs, (
+                f"unexpected scalar .u32 params {u32_params} in "
+                f"_EpCombineWaitReduceLaunch (has_addend={has_addend})"
+            )
+            max_ep_param = u32_params[1]
+            m_cw = re.search(
+                rf"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_{max_ep_param}\];",
+                ptx_cw,
+            )
             assert m_cw is not None, (
-                "missing max_ep_tokens param_9 in _EpCombineWaitReduceLaunch"
+                f"missing max_ep_tokens param_{max_ep_param} in _EpCombineWaitReduceLaunch"
             )
             cw_reg = re.escape(m_cw.group(1))
             assert (
