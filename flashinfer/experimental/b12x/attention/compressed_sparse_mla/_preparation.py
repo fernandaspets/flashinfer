@@ -663,6 +663,7 @@ def _lower_prefill_launch(
             positions=positions,
             cos_sin_cache=cos_sin_cache,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            planned_q_rows=query.query_rows,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
