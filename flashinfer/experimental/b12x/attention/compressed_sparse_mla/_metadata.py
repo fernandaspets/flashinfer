@@ -95,8 +95,8 @@ class _MapIndexedPagesLauncher:
         tx, _, _ = cute.arch.thread_idx()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        row = Int64(by)
-        col0 = Int64(bx) * Int64(512) + Int64(tx) * Int64(4)
+        row = Int64(bx)
+        col0 = Int64(by) * Int64(512) + Int64(tx) * Int64(4)
         width64 = Int64(width)
         if col0 < width64:
             row_len = Int64(lengths[row])
@@ -215,7 +215,7 @@ class _MapIndexedPagesLauncher:
             page_size,
             num_pages,
         ).launch(
-            grid=((Int64(width) + Int64(511)) // Int64(512), Int64(rows), 1),
+            grid=(Int64(rows), (Int64(width) + Int64(511)) // Int64(512), 1),
             block=(128, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -298,7 +298,7 @@ def map_indexed_pages(
         default=sm120_decode_pdl_default(indices.device),
     )
     spec = KernelCompileSpec.from_key(
-        "attention.compressed_sparse_mla.map_indexed_pages", 2, (int(use_pdl),)
+        "attention.compressed_sparse_mla.map_indexed_pages", 3, (int(use_pdl),)
     )
     if launcher is None:
         launch(

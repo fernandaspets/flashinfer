@@ -761,6 +761,11 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
             env_var="B12X_MLA_MERGE_PDL",
             default=sm120_decode_pdl_default(ordinal),
         ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_MAP_PAGES_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 

@@ -504,7 +504,20 @@ def pointers(tensors):
     )
 
 
-@program_cache
+def _compress_pdl_key(ratio, max_tokens, max_requests, max_states, device_index):
+    del ratio, max_tokens, max_requests, max_states
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
+
+    return (
+        sm120_consumer_pdl_enabled(
+            device_index,
+            env_var="B12X_MLA_COMPRESS_PDL",
+            default=sm120_decode_pdl_default(device_index),
+        ),
+    )
+
+
+@program_cache(context_key=_compress_pdl_key)
 def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
     from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 

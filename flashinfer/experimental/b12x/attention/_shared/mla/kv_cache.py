@@ -440,29 +440,36 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                             st_global_u64(dst + Int64(_PAD_OFFSET + 4), Uint64(0))
 
                 if cutlass.const_expr(self.has_rope):
-                    if tid >= Int32(_NUM_GROUPS) and tid < Int32(_NUM_GROUPS + 16):
+                    if tid >= Int32(_NUM_GROUPS):
                         r_lane = tid - Int32(_NUM_GROUPS)
-                        r_addr = get_ptr_as_int64(
-                            k_pe,
-                            token.to(Int64) * k_pe_stride + r_lane.to(Int64) * Int64(4),
-                        )
-                        rp0 = Uint32(0)
-                        rp1 = Uint32(0)
-                        if (r_addr & Int64(7)) == Int64(0):
-                            rp0, rp1 = ld_global_v2_u32(r_addr)
-                        else:
-                            rp0 = _ld_global_u32(r_addr)
-                            rp1 = _ld_global_u32(r_addr + Int64(4))
-                        if cutlass.const_expr(self.is_bf16):
-                            rv0, rv1 = _bf16x2_to_f32x2(rp0)
-                            rv2, rv3 = _bf16x2_to_f32x2(rp1)
-                        else:
-                            rv0, rv1 = f16x2_to_f32x2(rp0)
-                            rv2, rv3 = f16x2_to_f32x2(rp1)
-                        rope_amax = fmax_f32(
-                            fmax_f32(fabs_f32(rv0), fabs_f32(rv1)),
-                            fmax_f32(fabs_f32(rv2), fabs_f32(rv3)),
-                        )
+                        rv0 = Float32(0.0)
+                        rv1 = Float32(0.0)
+                        rv2 = Float32(0.0)
+                        rv3 = Float32(0.0)
+                        rope_amax = Float32(0.0)
+                        if r_lane < Int32(16):
+                            r_addr = get_ptr_as_int64(
+                                k_pe,
+                                token.to(Int64) * k_pe_stride
+                                + r_lane.to(Int64) * Int64(4),
+                            )
+                            rp0 = Uint32(0)
+                            rp1 = Uint32(0)
+                            if (r_addr & Int64(7)) == Int64(0):
+                                rp0, rp1 = ld_global_v2_u32(r_addr)
+                            else:
+                                rp0 = _ld_global_u32(r_addr)
+                                rp1 = _ld_global_u32(r_addr + Int64(4))
+                            if cutlass.const_expr(self.is_bf16):
+                                rv0, rv1 = _bf16x2_to_f32x2(rp0)
+                                rv2, rv3 = _bf16x2_to_f32x2(rp1)
+                            else:
+                                rv0, rv1 = f16x2_to_f32x2(rp0)
+                                rv2, rv3 = f16x2_to_f32x2(rp1)
+                            rope_amax = fmax_f32(
+                                fmax_f32(fabs_f32(rv0), fabs_f32(rv1)),
+                                fmax_f32(fabs_f32(rv2), fabs_f32(rv3)),
+                            )
                         rope_amax = fmax_f32(
                             rope_amax, cute.arch.shuffle_sync_bfly(rope_amax, offset=1)
                         )
@@ -475,21 +482,25 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                         rope_amax = fmax_f32(
                             rope_amax, cute.arch.shuffle_sync_bfly(rope_amax, offset=8)
                         )
-                        rope_scale = rope_amax * Float32(_E4M3_MAX_RCP)
-                        if r_lane == Int32(0):
-                            st_global_f32(dst + Int64(_ROPE_SCALE_OFFSET), rope_scale)
-                        q4 = Uint32(0)
-                        if rope_scale != Float32(0.0):
-                            inv = rcp_approx_ftz(rope_scale)
-                            q4 = cvt_f32x4_to_e4m3x4(
-                                rv0 * inv,
-                                rv1 * inv,
-                                rv2 * inv,
-                                rv3 * inv,
+                        if r_lane < Int32(16):
+                            rope_scale = rope_amax * Float32(_E4M3_MAX_RCP)
+                            if r_lane == Int32(0):
+                                st_global_f32(
+                                    dst + Int64(_ROPE_SCALE_OFFSET), rope_scale
+                                )
+                            q4 = Uint32(0)
+                            if rope_scale != Float32(0.0):
+                                inv = rcp_approx_ftz(rope_scale)
+                                q4 = cvt_f32x4_to_e4m3x4(
+                                    rv0 * inv,
+                                    rv1 * inv,
+                                    rv2 * inv,
+                                    rv3 * inv,
+                                )
+                            st_global_u32(
+                                dst + Int64(_ROPE_OFFSET) + r_lane.to(Int64) * Int64(4),
+                                q4,
                             )
-                        st_global_u32(
-                            dst + Int64(_ROPE_OFFSET) + r_lane.to(Int64) * Int64(4), q4
-                        )
 
 
 class DeepSeekV4CacheWriter:
@@ -1765,11 +1776,9 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
-
     use_pdl = sm120_consumer_pdl_enabled(
         cache.device,
-        env_var="B12X_MLA_KVCACHE_PDL",
+        env_var="B12X_MLA_KV_CACHE_PDL",
         default=sm120_decode_pdl_default(cache.device),
     )
     kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens, use_pdl=use_pdl)

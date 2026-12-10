@@ -288,7 +288,18 @@ class _Rotate:
                     ] = BFloat16(value)
 
 
-@program_cache(scope="preparation")
+def _rotation_pdl_key(payload, ordinal):
+    del payload
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_ROTARY_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_rotation_pdl_key)
 def compile_rotation(payload, ordinal):
     query = Query(**dict(payload))
     cs_dtype = getattr(torch, query.cos_sin_dtype)
