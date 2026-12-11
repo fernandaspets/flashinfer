@@ -133,6 +133,11 @@ def _select_default_mma_tiler_mn(
                 and k is not None
                 and not _use_low_sm_dense_tactics(sm_count)
             ):
+                # Very wide short-K projections (e.g. DP4 q_b 32768/36864x1280)
+                # already span >=256 N-tiles (>1 full wave on 170-188 SMs); at
+                # M=33..64, 64x128 halves B weight reloads vs 32x128 (0-ULP).
+                if 33 <= expected_m <= 64 and n >= 32768 and k <= 1536:
+                    return (64, 128)
                 # At M=128 on wide-N high-SM shapes (wo_b_full, wo_b_tp4, q_b_tp4,
                 # engram, shared_down), 64x128 halves B weight reloads vs 32x128
                 # while still saturating the SM grid (0-ULP); index_q (4096x1280)
@@ -349,19 +354,33 @@ def _use_high_sm_mxfp8_bk64_prefill(
     if expected_m is None or k is None or _use_low_sm_dense_tactics(sm_count):
         return False
     # Medium-M high-SM (170-188 SM) MXFP8 BK64 specializations (0-ULP vs BK128):
-    # - very wide short-K (q_b_full N>=32768, K<=1536): M>=128 already spans >=256 N-tiles.
-    # - wo_b_full (N=5120, K=8192): M>=512 halves B reloads cleanly.
-    # - shared_gu (N=1536, K>=4096): M=1024 halves B reloads cleanly.
-    if expected_m >= 128 and n >= 32768 and k <= 1536:
+    # - very wide short-K (q_b_full N>=32768, K<=1536): skip BK64 on odd 64-row
+    #   tile counts at M=129..192 (3 vs 2x128), and at M=257..320 (5 vs 3x128)
+    #   for N>=36864 (DP4 64-head Q nope+rope), where 64x128 BK128 avoids wasted
+    #   row padding (0-ULP); M>=321 (e.g. DP4 C512 verify M=363) keeps BK64.
+    # - wo_b_full (N=5120, K=8192): M>=257 keeps ceil(M/128)*40 in fewer waves
+    #   and halves B reloads cleanly vs 64x128 BK128 (0-ULP).
+    # - shared_gu (N=4608, K=5120): M=257..384 fits 3*36=108 CTAs in one wave
+    #   vs 5-6*36=180-216 CTAs under 64x128 BK128 (0-ULP).
+    # - shared_down (N=5120, K=2304): M=1024 and M>=2048 match (5120, 2048)
+    #   BK64 throughput (0-ULP).
+    if (
+        expected_m >= 128
+        and not (129 <= expected_m <= 192 or (n >= 36864 and 257 <= expected_m <= 320))
+        and n >= 32768
+        and k <= 1536
+    ):
         return True
     if expected_m >= 512 and n >= 32320 and k >= 4096:
         return True
-    if expected_m >= 512 and n == 5120 and k == 8192:
+    if expected_m >= 257 and n == 5120 and k == 8192:
+        return True
+    if 257 <= expected_m <= 384 and n == 4608 and k == 5120:
         return True
     if expected_m == 1024 and (
         (n == 1536 and k >= 4096)
         or (n == 1792 and k == 5120)
-        or (n == 5120 and k == 2048)
+        or (n == 5120 and k in (2048, 2304))
         or (n == 8192 and k == 1280)
     ):
         return True
@@ -371,7 +390,7 @@ def _use_high_sm_mxfp8_bk64_prefill(
         (n >= 4096 and k <= 1536)
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
-        or (n == 5120 and k in (2048, 8192))
+        or (n == 5120 and k in (2048, 2304, 8192))
         or (n == 2048 and k == 5120)
         or (n == 1152 and k == 5120)
         or (n == 1024 and k == 4096)

@@ -189,7 +189,10 @@ def partition_csf_slab_offsets(
     slab_in_expert = flats // (16 * cols)
     global_slab = expert_ids * slabs + slab_in_expert
     order = torch.argsort(global_slab, stable=True)
-    sorted_exc = exc_u32.index_select(0, order).contiguous()
+    # PyTorch CPU lacks an index_select kernel for torch.uint32; reinterpret raw 32-bit patterns.
+    sorted_exc = (
+        exc_u32.view(torch.int32).index_select(0, order).view(torch.uint32).contiguous()
+    )
     sorted_slab = global_slab.index_select(0, order)
     slab_counts = torch.bincount(sorted_slab, minlength=total_slabs).to(torch.int32)
     slab_offsets = torch.zeros((total_slabs + 1,), dtype=torch.int32, device=device)
