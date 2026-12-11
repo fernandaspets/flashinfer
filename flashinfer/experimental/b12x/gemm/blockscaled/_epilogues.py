@@ -323,6 +323,7 @@ def run_quantized_dense_rope(
             16,
             state.config.fuse_swiglu,
             _pad_activation_scale_rows(q, rope_runner.lowering),
+            state.programs["quantize_pdl"],
         )
     sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
     sfb = (
