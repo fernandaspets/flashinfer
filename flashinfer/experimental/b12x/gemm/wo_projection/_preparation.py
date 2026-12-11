@@ -11,7 +11,7 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import _is_no_compile_phase, sm120_dsmem_context_key
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
 from .._shared.wo_mxfp8 import (
@@ -24,7 +24,11 @@ from ._tuning import TUNING, WoProjectionQuery
 def _wo_a16_context_key(ordinal, *, pdl_env_var):
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var=pdl_env_var,
+            default=sm120_decode_pdl_default(ordinal),
+        ),
         dsmem_key,
         _is_no_compile_phase() if dsmem_key[0] else False,
     )
