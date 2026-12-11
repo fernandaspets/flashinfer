@@ -2461,6 +2461,8 @@ class MoEDynamicKernelBackend:
         expert_rate: cute.Tensor | None = None,
         w13_expert_base: cute.Tensor | None = None,
         w2_expert_base: cute.Tensor | None = None,
+        live_tokens: cute.Tensor | None = None,  # [1] int32 optional device live count
+        has_live_tokens: cutlass.Int32 = Int32(0),
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -2761,6 +2763,8 @@ class MoEDynamicKernelBackend:
                 producers_done_count,
                 gate_tile_cnt,
                 stream,
+                live_tokens,
+                has_live_tokens,
             )
         elif cutlass.const_expr(not self.external_full_route_plan):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
