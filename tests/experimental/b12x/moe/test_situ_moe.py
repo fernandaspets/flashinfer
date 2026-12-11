@@ -422,6 +422,24 @@ def test_cpu_csf_and_mxfp8_scale_validation():
     sorted_exc, offs = situ_moe.partition_csf_slab_offsets(exc, good_starts, 2, 16, 16)
     assert offs.tolist() == [0, 1, 2]
     assert sorted_exc.numel() == 2
+    assert sorted_exc.dtype == torch.uint32
+
+    # Preserve raw 32-bit payloads (including bit 31 set) and stable intra-slab order across CPU slabs.
+    hi_exc = torch.tensor(
+        [0xF1000102, 0x80000005, 0xFF000001, 0x90000100], dtype=torch.uint32
+    )
+    hi_sorted, hi_offs = situ_moe.partition_csf_slab_offsets(
+        hi_exc, torch.tensor([0, 4], dtype=torch.int64), 1, 32, 16
+    )
+    assert hi_sorted.dtype == torch.uint32
+    assert hi_sorted.is_contiguous()
+    assert hi_offs.tolist() == [0, 2, 4]
+    assert hi_sorted.to(torch.int64).tolist() == [
+        0x80000005,
+        0xFF000001,
+        0xF1000102,
+        0x90000100,
+    ]
 
     with pytest.raises(ValueError, match="monotonic"):
         situ_moe.partition_csf_slab_offsets(
