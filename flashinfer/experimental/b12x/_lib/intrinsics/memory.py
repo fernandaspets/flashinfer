@@ -1643,6 +1643,9 @@ def cp_async_u32_shared_global_l2hint(
     ip=None,
 ):
     """4-byte `cp.async.ca.shared.global.L2::cache_hint` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
     llvm.inline_asm(
         None,
         [
@@ -1650,7 +1653,7 @@ def cp_async_u32_shared_global_l2hint(
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
             Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global.L2::cache_hint [$0], [$1], 4, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.ca.shared.global.L2::cache_hint [sm], [$1], 4, $2; }",
         "r,l,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -1732,6 +1735,9 @@ def cp_async4_shared_global_l2hint(
     ip=None,
 ):
     """16-byte `cp.async.cg.shared.global.L2::cache_hint` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
     llvm.inline_asm(
         None,
         [
@@ -1739,7 +1745,7 @@ def cp_async4_shared_global_l2hint(
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
             Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::cache_hint [sm], [$1], 16, $2; }",
         "r,l,l",
         has_side_effects=True,
         is_align_stack=False,

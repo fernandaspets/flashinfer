@@ -181,6 +181,10 @@ class MoEDynamicKernelBackend:
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool = True,
+        w4a8_l2_multitile: bool = True,
+        w4a8_p1_group_n: int = 12,
+        w4a8_p2_group_n: int = 8,
         materialized_fc1_cta_budget: int = 2,
         direct_routing: bool = False,
         external_route_plan: bool = False,
@@ -264,7 +268,17 @@ class MoEDynamicKernelBackend:
             self.csf_inline_scales
             and quant_recipe != "w4a8_trellis"
             and mma_tiler_mn[0] not in {16, 32}
-            and not (w4a8_n64_repacked and mma_tiler_mn[0] in {64, 128})
+            and not (
+                (
+                    w4a8_n64_repacked
+                    or (
+                        w4a8_repacked
+                        and quant_recipe == "w4a8_mx"
+                        and materialize_intermediate
+                    )
+                )
+                and mma_tiler_mn[0] in {64, 128}
+            )
         ):
             raise ValueError("Inline FP4 scales require M16 or M32 operand staging")
         if self.nvfp4_csf_inline and (
@@ -503,6 +517,10 @@ class MoEDynamicKernelBackend:
         self.w4a8_repacked = bool(w4a8_repacked)
         self.w4a8_n64_repacked = bool(w4a8_n64_repacked)
         self.w4a8_n64_tail = bool(w4a8_n64_tail)
+        self.w4a8_n256_tma = bool(w4a8_n256_tma)
+        self.w4a8_l2_multitile = bool(w4a8_l2_multitile)
+        self.w4a8_p1_group_n = int(w4a8_p1_group_n)
+        self.w4a8_p2_group_n = int(w4a8_p2_group_n)
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -793,6 +811,9 @@ class MoEDynamicKernelBackend:
                 num_topk=self.num_topk,
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
+                l2_multitile=self.w4a8_l2_multitile,
+                p1_group_n=self.w4a8_p1_group_n,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p1_shared else None
                 ),
@@ -818,6 +839,8 @@ class MoEDynamicKernelBackend:
                 deterministic_output=bool(deterministic_output),
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
+                p2_group_n=self.w4a8_p2_group_n,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p2_shared else None
                 ),
@@ -2503,11 +2526,13 @@ class MoEDynamicKernelBackend:
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1),
                 coherent=self.phase_pdl or self.use_pdl,
             )
-            if cutlass.const_expr(self.w4a8_n64_repacked):
-                self.materialized_phase1_kernel.csf_inline = True
-                self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
-                self.materialized_phase2_kernel.csf_inline = True
-                self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
+            if cutlass.const_expr(self.w4a8_repacked and not self.w4a8_trellis):
+                if cutlass.const_expr(self.materialized_phase1_kernel is not None):
+                    self.materialized_phase1_kernel.csf_inline = True
+                    self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
+                if cutlass.const_expr(self.materialized_phase2_kernel is not None):
+                    self.materialized_phase2_kernel.csf_inline = True
+                    self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
         if cutlass.const_expr(
             not self.external_full_route_plan and not self.internal_prequant_fast_route

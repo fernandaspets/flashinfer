@@ -89,6 +89,24 @@ def test_phase1_fast_m64_uses_expected_tile_and_budget() -> None:
         source_tile_m=64,
         n64_repacked=True,
     )
+    assert isinstance(kernel, W4A8MaterializedPhase1Kernel)
     assert kernel.tile_m == 64
     assert kernel.launch_cta_budget == 2
     assert kernel.shared_words * 4 * kernel.launch_cta_budget <= SM120_MAX_SMEM_BYTES
+
+
+def test_phase1_and_phase2_m128_enable_tma_fast_path() -> None:
+    p1 = W4A8MaterializedPhase1Kernel(source_tile_m=128, n64_repacked=True)
+    p2 = W4A8MaterializedPhase2Kernel(source_tile_m=128, n64_repacked=True)
+    assert isinstance(p1, W4A8MaterializedPhase1Kernel)
+    assert isinstance(p2, W4A8MaterializedPhase2Kernel)
+    assert p1.use_tma_b is True
+    assert p1.icache_opt is True
+    assert p1.p1_tma_first is True
+    assert p2.use_tma_b is True
+    assert p2.icache_opt is True
+    assert p2.fused_ldsm_mma4x is True
+    assert p2.l2_fix is True
+    assert p2.p2_prune_k1_sync is True
+    assert p1.shared_words * 4 * p1.launch_cta_budget <= SM120_MAX_SMEM_BYTES
+    assert p2.shared_words * 4 * p2.launch_cta_budget <= SM120_MAX_SMEM_BYTES
