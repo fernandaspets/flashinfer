@@ -1335,7 +1335,7 @@ def _get_compiled_dispatch_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_push", 4, disk_key
+                "comm.pcie_ep_dispatch_push", 5, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1374,7 +1374,7 @@ def _get_compiled_dispatch_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_wait", 5, disk_key
+                "comm.pcie_ep_dispatch_wait", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1407,7 +1407,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 5, disk_key
+                "comm.pcie_ep_combine_push", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1445,7 +1445,7 @@ def _get_compiled_combine_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_wait", 6, disk_key
+                "comm.pcie_ep_combine_wait", 7, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:

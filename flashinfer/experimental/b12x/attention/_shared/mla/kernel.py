@@ -41,7 +41,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
@@ -1417,7 +1417,7 @@ class UnifiedDecodeKernel:
                     if tid == Int32(self.math_threads):
                         cute.arch.mbarrier_arrive(mbar_base)
                     cute.arch.mbarrier_wait(mbar_base, phase=0)
-            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+            if cutlass.const_expr(self.use_pdl):
                 cute.arch.barrier()
                 cute.arch.griddepcontrol_launch_dependents()
             _exit_thread()
@@ -1873,6 +1873,7 @@ class UnifiedDecodeKernel:
                         hpb=t.hpb,
                         num_threads=self.math_threads,
                         barrier_id=3,
+                        zero_w_head_sc=False,
                     )
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                     if cutlass.const_expr(has_extra):
@@ -1978,9 +1979,13 @@ class UnifiedDecodeKernel:
                             ratio_smem_stride=staged_kv_stride,
                             math_warps=self.math_threads // 32,
                         )
-                        cute.arch.barrier(
-                            barrier_id=3, number_of_threads=self.math_threads
-                        )
+                        if cutlass.const_expr(
+                            t.scale_format == 0
+                            or t.model_type in (ModelType.GLM_NSA, ModelType.GLM_NEXT)
+                        ):
+                            cute.arch.barrier(
+                                barrier_id=3, number_of_threads=self.math_threads
+                            )
                     if cutlass.const_expr(t.scale_format == 0):
                         # Mask V itself: MMA still propagates NaNs when P is zero.
                         for part in cutlass.range_constexpr(
@@ -2206,6 +2211,7 @@ class UnifiedDecodeKernel:
                                 barrier_threads=bt_stage,
                                 packed_footer_words=self.native_h16
                                 or self.native_dsv41_fp8,
+                                write_sm_p_full=t.v_has_rope,
                             )
                     else:
                         qk = s1_qk_nope_block_scaled(
@@ -2439,9 +2445,7 @@ class UnifiedDecodeKernel:
                     fin_gsum[0] = row_gsum1
 
             if cutlass.const_expr(
-                self.native_dsv41_fp8
-                and self.valid_hpb < 8
-                and not (self.use_pdl and not self.direct_output)
+                self.native_dsv41_fp8 and self.valid_hpb < 8 and not self.use_pdl
             ):
                 # H8 MMA computes padded rows, but the output pool is sized for
                 # the actual TP shard. All cross-warp work is complete here.
@@ -2469,10 +2473,7 @@ class UnifiedDecodeKernel:
                 cute.make_layout((t.hpb,), stride=(self.mid_lse_stride_head,)),
             )
             if cutlass.const_expr(
-                self.native_dsv41_fp8
-                and self.valid_hpb < 8
-                and self.use_pdl
-                and not self.direct_output
+                self.native_dsv41_fp8 and self.valid_hpb < 8 and self.use_pdl
             ):
                 if (lane >> Int32(2)) < Int32(self.valid_hpb):
                     s7_epilogue(
@@ -2495,8 +2496,12 @@ class UnifiedDecodeKernel:
                         rope_tiles_per_warp=(
                             2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
                         ),
-                        epilogue_mode=EPILOGUE_PARTIAL_WRITEBACK,
-                        has_attn_sink=False,
+                        epilogue_mode=(
+                            EPILOGUE_FINAL_BF16
+                            if self.direct_output
+                            else EPILOGUE_PARTIAL_WRITEBACK
+                        ),
+                        has_attn_sink=(self.direct_output and self.has_attn_sink),
                         attn_sink=attn_sink,
                         head_base=head_base_stage,
                     )
@@ -2530,7 +2535,7 @@ class UnifiedDecodeKernel:
                     attn_sink=attn_sink,
                     head_base=head_base_stage,
                 )
-            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+            if cutlass.const_expr(self.use_pdl):
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                 cute.arch.griddepcontrol_launch_dependents()
 
@@ -2855,7 +2860,11 @@ def _sparse_mla_decode_grid_flat_launch(
     use_pdl = (
         bool(use_pdl_override)
         if use_pdl_override is not None
-        else sm120_consumer_pdl_enabled(q_all.device, env_var="B12X_MLA_DECODE_PDL")
+        else sm120_consumer_pdl_enabled(
+            q_all.device,
+            env_var="B12X_MLA_DECODE_PDL",
+            default=sm120_decode_pdl_default(q_all.device),
+        )
     )
     kernel = UnifiedDecodeKernel(
         traits,
@@ -3010,7 +3019,13 @@ def _sparse_mla_decode_grid_flat_launch(
         # v61: emit mbarrier_init_fence before CTA barrier after mbarrier_init.
         # v62: use explicit Int64 element offsets in empty-split mid_out/mid_lse stores.
         # v63: emit producer-warp sync_warp around SMEM-write arrives and expect_tx.
-        63,
+        # v65: emit griddepcontrol_launch_dependents on direct_output=True, vectorized
+        # 16-elem/lane s0_normalize_dsv41_kv_to_fp8, warp-reduced s6 atomic_max, footer
+        # reuse, skip dead sm_p_full when not v_has_rope, 2x-batched SM120 scale CVTs
+        # in DSV4.1 S1/S6, hoisted S6 sm_p_full ldmatrix, s5 bf16x2 stores + skip dead
+        # w_head_sc zeroing, single-pass overlapped DSV4.1 BF16 IO gather with pow2
+        # shifts & L2-resident SWA bulk gathers (with sync_warp before arrive).
+        65,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
