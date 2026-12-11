@@ -26,7 +26,6 @@ from torch.profiler import record_function
 
 from b12x._lib.compile_plan import launch_triton, planning
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
@@ -40,6 +39,7 @@ from b12x._lib.utils.device import (
     get_max_active_clusters,
     get_num_sm,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
 from b12x.moe._shared.routing import (
@@ -1498,6 +1498,7 @@ class TPMoEFP4Binding:
     scales_expanded: bool = False
     a_scales: torch.Tensor | None = None
     csf_route_pack: bool = False
+    ep_local_world_size: int = 1
     csf_inline_scales_validated: bool = False
     mixed_trellis_binding: object | None = None
     mixed_trellis_buffers: object | None = None
@@ -2694,6 +2695,61 @@ def _w4a8_dynamic_materialized_enabled(
     )
 
 
+def _w4a8_bf16_fast_prequant_scratch_layout(m: int, k: int) -> tuple[int, int, int]:
+    """Return ``(scale_rows_bytes, scale_mma_off, scale_mma_bytes)`` for row quant."""
+    scale_rows_bytes = m * (k // 32)
+    scale_mma_off = ((scale_rows_bytes + 15) // 16) * 16
+    scale_mma_bytes = ((m + 127) // 128) * 128 * (((k // 32) + 3) // 4) * 4
+    return scale_rows_bytes, scale_mma_off, scale_mma_bytes
+
+
+def _w4a8_bf16_fast_prequant_eligible(
+    *,
+    prequantized_input: bool,
+    external_route_plan: bool,
+    raw_routes: bool,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    share_input_across_experts: bool,
+    materialize_intermediate: bool,
+    selected_tile_m: int,
+    direct_routing: bool,
+    w4a8_trellis: bool,
+    m: int,
+    k: int,
+    input_dtype: torch.dtype | None,
+    packed_a_bytes: int,
+    scale_bytes: int,
+    capacity_m: int | None = None,
+    input_is_contiguous_2d: bool = True,
+) -> bool:
+    """Return whether dynamic W4A8 can use the BF16 row-prequant fast path."""
+    if not (
+        not prequantized_input
+        and not external_route_plan
+        and not raw_routes
+        and quant_mode == "w4a8_mx"
+        and w4a8_repacked
+        and share_input_across_experts
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+        and m > 0
+        and input_dtype == torch.bfloat16
+        and input_is_contiguous_2d
+        and k % 32 == 0
+    ):
+        return False
+    check_m = max(int(m), int(capacity_m)) if capacity_m else int(m)
+    _, scale_mma_off, scale_mma_bytes = _w4a8_bf16_fast_prequant_scratch_layout(
+        check_m, k
+    )
+    return (
+        check_m * k <= packed_a_bytes and scale_mma_off + scale_mma_bytes <= scale_bytes
+    )
+
+
 def _dynamic_materialized_intermediate_bytes(
     *, quant_mode: str, rows_padded: int, n: int
 ) -> int:
@@ -2781,6 +2837,7 @@ def clear_tp_moe_caches() -> None:
     _compiled_direct_w4a8_compact.cache_clear()
     _MICRO_KERNEL_CACHE.clear()
     _DYNAMIC_KERNEL_CACHE.clear()
+    _COMPACT_TOPK_SUM_CACHE.clear()
     _MAC_CACHE.clear()
     _MICRO_DIRECT_LAUNCH_CAP_CACHE.clear()
     _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE.clear()
@@ -3075,6 +3132,21 @@ def _canonical_moe_policy_source_format(source_format: str) -> str:
     return source_format
 
 
+def _uses_w4a8_n64_repack(n: int, activation: str | None = None) -> bool:
+    """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
+
+    Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
+    gated activation) and EP4-width SiLU intermediates (n >= 1024 and
+    n % 128 == 0, e.g. EP4 I=2304, n64_tail=False), unlocking CSF destination=3,
+    W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2, and inline CSF
+    on dynamic M64/M128 without altering SITU/SwiGLU-OAI/GEGLU layouts.
+    """
+    n = int(n)
+    if n % 128 == 64:
+        return activation is None or is_gated_moe_activation(activation)
+    return n >= 1024 and n % 128 == 0 and (activation is None or activation == "silu")
+
+
 def _w4a8_mx_micro_supported(
     *,
     num_tokens: int,
@@ -3102,7 +3174,7 @@ def _w4a8_mx_micro_supported(
                 weight_E=weight_E,
             )
         )
-    if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+    if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(n, activation):
         # The compact micro kernel grid-strides any token count; the SM120/SM121
         # token caps in _w4a8_mx_micro_preferred are heuristic choices, not
         # capability limits.
@@ -3110,6 +3182,11 @@ def _w4a8_mx_micro_supported(
             1 <= num_tokens
             and k % 256 == 0
             and activation == "silu"
+            and _tiny_decode_swiglu_supported(
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            )
             and 0 < num_topk <= 32
             and weight_E > 0
         )
@@ -3166,17 +3243,41 @@ def _w4a8_mx_micro_preferred(
         if capability == (12, 1)
         else _COMPACT_W4A8_MAX_TOKENS
     )
-    if query.source_format == "fp4_e8m0_k32" and query.intermediate_size % 128 == 64:
-        from b12x.moe._shared.kernels.w4a8_compact_micro import _COALESCED_MAX_PAIRS
+    if query.source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+        query.intermediate_size, query.activation
+    ):
+        from b12x.moe._shared.kernels.w4a8_compact_micro import (
+            _COALESCED_MAX_PAIRS,
+            _COALESCED_MAX_TOKENS,
+        )
 
-        if (
-            query.num_tokens > compact_max_tokens
-            or query.routed_rows > _COALESCED_MAX_PAIRS
-        ):
+        ep4_wide = (
+            query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+        )
+        ep_local_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
+        max_tokens = (
+            min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
+            if (ep4_wide and capability == (12, 0))
+            else compact_max_tokens
+        )
+        if query.num_tokens > max_tokens or query.routed_rows > _COALESCED_MAX_PAIRS:
             # No-tune heuristic: coalesced compact decode stays on the micro
-            # kernel through 64 tokens (at most 1024 routed pairs) on both
-            # SM120 and SM121.
+            # kernel through 64 tokens (TP4) / min(32 * ep_local_w, 170) tokens
+            # (EP4 wide-N on SM120, capping dense W=1 at 32 to avoid skewed
+            # weight re-reads while keeping rank-local EP W=4 eligible through
+            # 128), at most 1024 routed pairs, and 64 tokens on SM121.
             return False
+    if (
+        capability != (12, 1)
+        and query.intermediate_size >= 1024
+        and query.intermediate_size % 128 == 0
+        and query.hidden_size % 256 == 0
+        and query.source_format == "fp4_e8m0_k32"
+        and query.activation == SITU
+        and not query.csf_inline_scales
+        and query.num_tokens >= 4
+    ):
+        return False
     return not (
         capability == (12, 1)
         and query.num_tokens >= 3
@@ -3387,7 +3488,7 @@ def _heuristic_moe_decode_config(
         compact_prequant_micro = bool(
             query.prequantized_input
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and _w4a8_mx_micro_preferred(query, device)
         )
         backend = (
@@ -3453,17 +3554,42 @@ def _heuristic_moe_decode_config(
         compact_n64_pipeline = bool(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and is_gated_moe_activation(query.activation)
         )
         if compact_n64_pipeline:
-            # Larger compact launches use the split-materialized M16 kernels
-            # through 128 tokens (including pre-quantized MXFP8 inputs). Wider
-            # pre-quantized prefill batches use dense shared-input repacked
-            # routing: M64 for moderate prefill densities and M128 (with exact
-            # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
-            # >= 48 rows.
-            if query.prequantized_input and query.num_tokens > 128:
+            # On SM120, wider pre-quantized prefill batches (M > 128) use
+            # dynamic_tile_m=128 (exact N64 Phase 1 / K64 Phase 2). At M=65..128
+            # (and non-prequantized M > 64), SM120 uses dynamic_tile_m=64
+            # (3-stage N128 Phase 1 + TMA K64 Phase 2 with valid_rows<=8
+            # transpose_grouped, eliminating hot-expert weight re-reads at 0-ULP).
+            sm120_compact = (
+                device is not None
+                and device.compute_capability == (12, 0)
+                and query.activation == "silu"
+            )
+            ep4_compact = (
+                query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+            )
+            if ep4_compact and sm120_compact:
+                # Measured SM120 EP4 (I=2304, K=6) with N64-repack + CSF:
+                # micro wins M<=128 (or <=32 dense W=1); tm=64 (3-stage N128 P1
+                # + TMA K64 P2) wins M=256..1024; tm=128 wins M>=2048
+                # (routed_rows > 64 * E).
+                dynamic_tile_m = (
+                    128 if query.routed_rows > 64 * query.num_experts else 64
+                )
+            elif (query.prequantized_input and query.num_tokens > 512) or (
+                sm120_compact and query.routed_rows >= 24 * query.num_experts
+            ):
+                dynamic_tile_m = (
+                    128
+                    if (sm120_compact or query.routed_rows >= 48 * query.num_experts)
+                    else 64
+                )
+            elif sm120_compact and query.num_tokens > 64:
+                dynamic_tile_m = 64
+            elif query.prequantized_input and query.num_tokens > 128:
                 dynamic_tile_m = (
                     128 if query.routed_rows >= 48 * query.num_experts else 64
                 )
@@ -3495,9 +3621,27 @@ def _heuristic_moe_decode_config(
             if query.prequantized_input and dynamic_tile_m == 16:
                 dynamic_tile_m = 32
             if (
-                query.prequantized_input
-                and query.quant_mode == "w4a8_mx"
-                and query.routed_rows >= 96 * query.num_experts
+                query.quant_mode == "w4a8_mx"
+                and (
+                    (
+                        query.prequantized_input
+                        and query.routed_rows >= 96 * query.num_experts
+                    )
+                    or (
+                        query.intermediate_size >= 1024
+                        and query.intermediate_size % 128 == 0
+                        and query.hidden_size % 256 == 0
+                        and query.source_format == "fp4_e8m0_k32"
+                        and query.activation in ("silu", SITU)
+                        and not query.csf_inline_scales
+                        and (
+                            query.deterministic_output
+                            or query.prequantized_input
+                            or query.num_tokens >= 4
+                            or query.routed_rows >= 16 * query.num_experts
+                        )
+                    )
+                )
                 and (device is None or device.compute_capability != (12, 1))
             ):
                 dynamic_tile_m = 128
@@ -3534,7 +3678,7 @@ def _heuristic_moe_decode_config(
             deterministic_output=bool(query.deterministic_output),
             w4a8_n64_repacked=bool(
                 query.source_format == "fp4_e8m0_k32"
-                and query.intermediate_size % 128 == 64
+                and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             ),
             prequantized_input=True,
         )
@@ -3562,7 +3706,7 @@ def _heuristic_moe_decode_config(
         and capability == (12, 1)
         and query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
+        and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
     ):
         max_active_clusters = (
             12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
@@ -4714,7 +4858,7 @@ def _plan_core_workspace(
         compact_micro = (
             quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
-            and n % 128 == 64
+            and _uses_w4a8_n64_repack(n, activation_spec.activation)
         )
         nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
         if compact_micro or nvfp4_tc_micro:
@@ -4766,7 +4910,9 @@ def _plan_core_workspace(
                     direct_micro_tokens * num_topk * (n // 2)
                     + direct_micro_tokens * num_topk * (n // 128) * 257,
                 )
-            if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+            if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+                n, activation_spec.activation
+            ):
                 from b12x.moe._shared.kernels.w4a8_compact_micro import (
                     micro_scratch_nbytes,
                 )
@@ -8032,8 +8178,8 @@ def prepare_b12x_fp4_moe_weights(
             source_format=plan.source_format,
             w13_layout=plan.w13_layout,
             n64_repack=(
-                plan.intermediate_size % 128 == 64
-                and is_gated_moe_activation(plan.activation)
+                plan.source_format == "fp4_e8m0_k32"
+                and _uses_w4a8_n64_repack(plan.intermediate_size, plan.activation)
             ),
             allocate=allocate,
             scale_allocate=scale_allocate,
@@ -9118,7 +9264,7 @@ def plan_tp_moe_execution(
         implementation == "micro"
         and quant_mode == "w4a8_mx"
         and source_format == "fp4_e8m0_k32"
-        and n % 128 == 64
+        and _uses_w4a8_n64_repack(n, activation)
     )
     if compact_w4a8_micro:
         if apply_router_weight_on_input:
@@ -9205,7 +9351,7 @@ def _validate_workspace(
     if (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
-        and plan.n % 128 == 64
+        and plan.execution.reduction == OutputReduction.ROUTE_BUFFER_TOPK_SUM
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             micro_scratch_nbytes,
@@ -12538,7 +12684,7 @@ def _get_micro_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.micro_direct",
-            1,
+            2,
             cache_key,
         ),
         **compile_kwargs,
@@ -13381,6 +13527,16 @@ def _get_dynamic_kernel(
     if w4a8_n64_repacked:
         materialize_intermediate = True
         share_input_across_experts = True
+    phase_pdl = bool(
+        is_w4a8
+        and materialize_intermediate
+        and not (int(trellis_bits) > 0)
+        and sm120_consumer_pdl_enabled(
+            torch.cuda.current_device(),
+            env_var="B12X_MOE_PHASE_PDL",
+            default=sm120_decode_pdl_default(torch.cuda.current_device()),
+        )
+    )
     # Independently aligned 32-row NVFP4 halves require immutable scales.
     # Default selection preserves the 16-mod-32 NVFP4 and MXFP8 layouts.
     if separate_w13_halves is None:
@@ -13451,6 +13607,7 @@ def _get_dynamic_kernel(
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
         *(("use_pdl",) if use_pdl else ()),
+        *(("phase_pdl",) if phase_pdl else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -13538,6 +13695,8 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
     if csf_inline_scales:
         kernel_kwargs["csf_inline_scales"] = True
+    if phase_pdl:
+        kernel_kwargs["phase_pdl"] = True
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     if is_w4a8:
         launch = _DynamicMoEW4A8Launch(
@@ -13810,7 +13969,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            26,
+            32,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -14170,6 +14329,56 @@ def _launch_dynamic_flat(
         quant_mode=quant_mode,
         activation=activation,
     )
+    # Fast BF16 -> MXFP8 prequant + single-CTA SMEM route plan bypass for
+    # split-materialized W4A8 launches: replaces 4 host .zero_() launches plus
+    # the 80 KiB cooperative 3-barrier monolithic front-end with a 0-ULP
+    # quantize_mxfp8_rows_cute + PrequantRoutePlanCute PDL chain.
+    bf16_fast_prequant = _w4a8_bf16_fast_prequant_eligible(
+        prequantized_input=prequantized_input,
+        external_route_plan=external_route_plan,
+        raw_routes=raw_routes,
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        share_input_across_experts=share_input_across_experts,
+        materialize_intermediate=materialize_intermediate,
+        selected_tile_m=selected_tile_m,
+        direct_routing=direct_routing,
+        w4a8_trellis=w4a8_trellis,
+        m=m,
+        k=k,
+        input_dtype=a.dtype,
+        packed_a_bytes=packed_a_flat.numel() * packed_a_flat.element_size(),
+        scale_bytes=scale_flat.numel() * scale_flat.element_size(),
+        capacity_m=planned_num_tokens,
+        input_is_contiguous_2d=(a.ndim == 2 and a.is_contiguous()),
+    )
+    if bf16_fast_prequant:
+        _scale_rows_bytes, _scale_mma_off, _scale_mma_bytes = (
+            _w4a8_bf16_fast_prequant_scratch_layout(m, k)
+        )
+        from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+
+        _use_phase_pdl = sm120_consumer_pdl_enabled(
+            a.device,
+            env_var="B12X_MOE_PHASE_PDL",
+            default=sm120_decode_pdl_default(a.device),
+        )
+        _quant_vals = packed_a_flat[: m * k].view(torch.float8_e4m3fn).view(m, k)
+        _quant_srows = scale_flat[:_scale_rows_bytes].view(m, k // 32)
+        _quant_smma = scale_flat[_scale_mma_off : _scale_mma_off + _scale_mma_bytes]
+        quantize_mxfp8_rows_cute(
+            a,
+            _quant_vals,
+            _quant_srows,
+            _quant_smma,
+            expected_m=planned_num_tokens or m,
+            min_amax=0.0,
+            release_dependents=_use_phase_pdl,
+        )
+        a = _quant_vals
+        prequantized_input = True
+    del bf16_fast_prequant
+
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -14213,7 +14422,15 @@ def _launch_dynamic_flat(
         planned_num_tokens=planned_num_tokens,
         use_pdl=use_pdl,
     )
-    if volatile_launch_state and not external_route_plan:
+    internal_fast_route = bool(
+        not external_route_plan
+        and prequantized_input
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+    )
+    if volatile_launch_state and not external_route_plan and not internal_fast_route:
         _zero_launch_control(
             barrier_count,
             barrier_epoch,
@@ -15086,6 +15303,147 @@ def _raw_route_sum_fake(parts, ids, output, routes, experts, slices) -> None:
     return None
 
 
+_COMPACT_TOPK_SUM_CACHE: dict[tuple, object] = {}
+register_program_cache(_COMPACT_TOPK_SUM_CACHE)
+
+
+def _get_compact_topk_sum_launcher(
+    *,
+    k: int,
+    num_topk: int,
+    num_experts: int,
+    ids_dtype: torch.dtype,
+    use_pdl: bool,
+    device: torch.device,
+):
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    # The ordinal selects this process's loaded module only. The compiled
+    # program is the same on every equivalent device, and ranks race it
+    # under one shared key.
+    spec_key = (int(k), int(num_topk), int(num_experts), str(ids_dtype), bool(use_pdl))
+    key = (*spec_key, int(dev_idx))
+    reuse = not planning()
+    if reuse:
+        cached = _COMPACT_TOPK_SUM_CACHE.get(key)
+        if cached is not None:
+            return cached
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactTopkSumKernel,
+    )
+
+    kernel = W4A8CompactTopkSumKernel(
+        k=int(k),
+        num_topk=int(num_topk),
+        num_experts=int(num_experts),
+        use_pdl=bool(use_pdl),
+        satfinite=False,
+    )
+    ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
+    ids_align = 4 if ids_dtype == torch.int32 else 8
+
+    @cute.jit
+    def _launch(
+        route_ptr: cute.Pointer,
+        ids_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        num_pairs: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        route_t = cute.make_tensor(route_ptr, cute.make_layout((num_pairs * Int32(k),)))
+        ids_t = cute.make_tensor(ids_ptr, cute.make_layout((num_pairs,)))
+        out_t = cute.make_tensor(
+            out_ptr,
+            cute.make_ordered_layout(
+                (num_pairs // Int32(num_topk), Int32(k)), order=(1, 0)
+            ),
+        )
+        kernel(route_t, ids_t, out_t, num_pairs, stream)
+
+    compiled = b12x_compile(
+        _launch,
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(
+            ids_cutlass, ids_align, cute.AddressSpace.gmem, assumed_align=ids_align
+        ),
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        cutlass.Int32(num_topk),
+        cuda.CUstream(0),
+        compile_spec=KernelCompileSpec.from_key(
+            "integration.tp_moe.compact_topk_sum",
+            2,
+            spec_key,
+        ),
+    )
+    if reuse:
+        _COMPACT_TOPK_SUM_CACHE[key] = compiled
+    return compiled
+
+
+@torch.library.custom_op("b12x::moe_compact_route_sum", mutates_args=("output",))
+def _compact_topk_sum_op(
+    route_output: torch.Tensor,
+    output: torch.Tensor,
+    m: int,
+    num_topk: int,
+    k: int,
+    num_experts: int,
+    route_expert_ids: torch.Tensor,
+) -> None:
+    if route_output.numel() < m * num_topk * k:
+        raise RuntimeError(
+            "top-k reduction exceeds the planned route-output capacity: "
+            f"need {m * num_topk * k} elements, got {route_output.numel()}"
+        )
+    if m <= 0:
+        return
+    use_pdl = sm120_consumer_pdl_enabled(
+        route_output.device,
+        env_var="B12X_MOE_PHASE_PDL",
+        default=sm120_decode_pdl_default(route_output.device),
+    )
+    launcher = _get_compact_topk_sum_launcher(
+        k=k,
+        num_topk=num_topk,
+        num_experts=num_experts,
+        ids_dtype=route_expert_ids.dtype,
+        use_pdl=use_pdl,
+        device=route_output.device,
+    )
+    ids_cutlass = (
+        cutlass.Int32 if route_expert_ids.dtype == torch.int32 else cutlass.Int64
+    )
+    ids_align = 4 if route_expert_ids.dtype == torch.int32 else 8
+    launcher(
+        make_ptr(
+            cutlass.BFloat16,
+            route_output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            ids_cutlass,
+            route_expert_ids.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=ids_align,
+        ),
+        make_ptr(
+            cutlass.BFloat16,
+            output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        cutlass.Int32(m * num_topk),
+        cuda.CUstream(int(current_cuda_stream())),
+    )
+
+
+@_compact_topk_sum_op.register_fake
+def _compact_topk_sum_fake(
+    route_output, output, m, num_topk, k, num_experts, route_expert_ids
+) -> None:
+    pass
+
+
 def _launch_dynamic_topk_sum(
     *,
     route_output: torch.Tensor,
@@ -15095,8 +15453,25 @@ def _launch_dynamic_topk_sum(
     k: int,
     route_expert_ids: torch.Tensor,
     stream,
+    num_experts: int = 0,
 ) -> None:
     del stream
+    if (
+        num_experts > 0
+        and k % 256 == 0
+        and route_output.dtype == torch.bfloat16
+        and output.dtype == torch.bfloat16
+        and route_expert_ids.dtype in (torch.int32, torch.int64)
+        and route_output.is_contiguous()
+        and output.is_contiguous()
+        and route_expert_ids.is_contiguous()
+        and (route_output.data_ptr() % 16 == 0)
+        and (output.data_ptr() % 16 == 0)
+    ):
+        _compact_topk_sum_op(
+            route_output, output, m, num_topk, k, num_experts, route_expert_ids
+        )
+        return
     _dynamic_topk_sum_op(route_output, output, m, num_topk, k, route_expert_ids)
 
 
@@ -16351,6 +16726,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             if binding.csf_route_pack
             else None,
             expert_map=binding.route_expert_map,
+            route_divisor=binding.ep_local_world_size,
         )
         routes_packed = binding.csf_route_pack
     workspace = None
@@ -17128,6 +17504,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 k=k,
                 route_expert_ids=flat_ids,
                 stream=stream,
+                num_experts=weight_E,
             )
     else:
         _launch_micro(

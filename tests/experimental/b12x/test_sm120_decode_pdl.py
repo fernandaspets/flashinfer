@@ -226,13 +226,19 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
     from b12x.attention.compressed_sparse_mla._preparation import (
         compile_compressed_sparse_mla,
     )
+    from b12x.attention.compressed_sparse_mla.cache_writer import compile_cache_writer
+    from b12x.attention.compressed_sparse_mla.rotary import compile_rotation
+    from b12x.attention.mla_compress._cute import compile_compress
+    from b12x.attention.mla_compress._preparation import compile_mla_compress
     from b12x.attention.sparse_mla._preparation import compile_sparse_mla
     from b12x.gemm.bf16_gemv._preparation import compile_gemv
     from b12x.gemm.blockscaled._preparation import compile_packed
     from b12x.gemm.hyperconnection_gate._preparation import compile_gate
+    from b12x.gemm.wo_projection._preparation import compile_a16_wo_a, compile_a16_wo_b
     from b12x.moe.fused_moe._preparation import (
         compile_dynamic_route_plan,
         compile_fused_moe,
+        compile_route_topk,
     )
 
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
@@ -240,28 +246,22 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         "B12X_SM120_CONSUMER_PDL",
         "B12X_MXFP8_TC_GEMV_PDL",
         "B12X_NVFP4_TC_GEMV_PDL",
+        "B12X_BLOCKSCALED_QUANT_PDL",
+        "B12X_WO_TC_GEMV_PDL",
         "B12X_BF16_GEMV_PDL",
         "B12X_MLA_DECODE_PDL",
         "B12X_MLA_MERGE_PDL",
+        "B12X_MLA_MAP_PAGES_PDL",
+        "B12X_MLA_ROTARY_PDL",
+        "B12X_MLA_COMPRESS_PDL",
+        "B12X_MLA_KV_CACHE_PDL",
         "B12X_W4A8_COMPACT_PDL",
+        "B12X_MOE_PHASE_PDL",
+        "B12X_ROUTE_TOPK_PDL",
     ):
         monkeypatch.delenv(var, raising=False)
 
     cases = [
-        (
-            "blockscaled_mxfp8",
-            compile_packed,
-            ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0)),
-            "B12X_MXFP8_TC_GEMV_PDL",
-            True,
-        ),
-        (
-            "blockscaled_nvfp4",
-            compile_packed,
-            ({"q": 2}, {"c": 2}, None, None, 0, 188, (12, 0)),
-            "B12X_NVFP4_TC_GEMV_PDL",
-            True,
-        ),
         (
             "bf16_gemv",
             compile_gemv,
@@ -275,34 +275,6 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             ({"q": 1}, {"c": 1}, 0),
             "B12X_BF16_GEMV_PDL",
             False,
-        ),
-        (
-            "compressed_sparse_mla_decode",
-            compile_compressed_sparse_mla,
-            ({"q": 1}, {"c": 1}, 0),
-            "B12X_MLA_DECODE_PDL",
-            True,
-        ),
-        (
-            "compressed_sparse_mla_merge",
-            compile_compressed_sparse_mla,
-            ({"q": 2}, {"c": 2}, 0),
-            "B12X_MLA_MERGE_PDL",
-            True,
-        ),
-        (
-            "sparse_mla_decode",
-            compile_sparse_mla,
-            ("fake_caps", 0, True),
-            "B12X_MLA_DECODE_PDL",
-            True,
-        ),
-        (
-            "sparse_mla_merge",
-            compile_sparse_mla,
-            ("fake_caps_2", 0, True),
-            "B12X_MLA_MERGE_PDL",
-            True,
         ),
     ]
 
@@ -362,8 +334,104 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                     assert entry_global_on is entry_on
                     assert len(calls) == 2
 
-    # compile_fused_moe combines opt-in B12X_W4A8_COMPACT_PDL (default=False)
-    # with default-ON SM120 consumer PDL (default=True).
+    # compile_packed defaults MXFP8, NVFP4, and blockscaled quant PDL ON on SM120.
+    packed_vars = (
+        "B12X_MXFP8_TC_GEMV_PDL",
+        "B12X_NVFP4_TC_GEMV_PDL",
+        "B12X_BLOCKSCALED_QUANT_PDL",
+    )
+    packed_calls: list[object] = []
+    packed_args = ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compile_packed,
+            "_function",
+            lambda *_a: (packed_calls.append(object()) or packed_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            entry_default = compile_packed(*packed_args)
+            assert compile_packed(*packed_args) is entry_default
+            assert len(packed_calls) == 1
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+            assert compile_packed(*packed_args) is entry_default
+            assert len(packed_calls) == 1
+            mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+            single_off_entries: list[object] = []
+            for env_var in packed_vars:
+                mp.setenv(env_var, "1")
+                assert compile_packed(*packed_args) is entry_default
+
+                mp.setenv(env_var, "0")
+                entry_var_off = compile_packed(*packed_args)
+                assert entry_var_off is not entry_default, (
+                    f"compile_packed: setting {env_var}=0 served default-ON entry"
+                )
+                assert all(entry_var_off is not prev for prev in single_off_entries), (
+                    f"compile_packed: {env_var}=0 collided with sibling PDL toggle"
+                )
+                assert compile_packed(*packed_args) is entry_var_off
+                single_off_entries.append(entry_var_off)
+
+                mp.delenv(env_var, raising=False)
+                assert compile_packed(*packed_args) is entry_default
+            assert len(packed_calls) == 1 + len(packed_vars)
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+            entry_global_off = compile_packed(*packed_args)
+            assert entry_global_off is not entry_default
+            assert all(entry_global_off is not prev for prev in single_off_entries)
+            assert compile_packed(*packed_args) is entry_global_off
+            assert len(packed_calls) == 2 + len(packed_vars)
+
+            for env_var in packed_vars:
+                mp.setenv(env_var, "1")
+            assert compile_packed(*packed_args) is entry_default
+            assert len(packed_calls) == 2 + len(packed_vars)
+
+    # compile_a16_wo_a and compile_a16_wo_b default consumer PDL ON on SM120.
+    for label, factory, args, env_var in (
+        ("wo_a16_wo_a", compile_a16_wo_a, (0, 1), "B12X_WO_TC_GEMV_PDL"),
+        ("wo_a16_wo_b", compile_a16_wo_b, (0, 1), "B12X_MXFP8_TC_GEMV_PDL"),
+    ):
+        wo_calls: list[object] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                factory,
+                "_function",
+                lambda *_a, _calls=wo_calls: (_calls.append(object()) or _calls[-1]),
+            )
+            with PreparationProgramCache().activate():
+                entry_default = factory(*args)
+                assert factory(*args) is entry_default
+                assert len(wo_calls) == 1
+
+                mp.setenv(env_var, "1")
+                assert factory(*args) is entry_default, (
+                    f"{label}: unset and {env_var}=1 should share default-ON entry"
+                )
+                assert len(wo_calls) == 1
+
+                mp.setenv(env_var, "0")
+                entry_off = factory(*args)
+                assert entry_off is not entry_default, (
+                    f"{label}: setting {env_var}=0 served default-ON entry"
+                )
+                assert factory(*args) is entry_off
+                assert len(wo_calls) == 2
+
+                mp.delenv(env_var, raising=False)
+                assert factory(*args) is entry_default
+
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                assert factory(*args) is entry_off
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                assert factory(*args) is entry_default
+                assert len(wo_calls) == 2
+
+    # compile_fused_moe defaults B12X_W4A8_COMPACT_PDL, consumer PDL, and
+    # B12X_MOE_PHASE_PDL to True on SM120.
     moe_calls: list[object] = []
     moe_args = ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0)
     with monkeypatch.context() as mp:
@@ -375,29 +443,73 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         with PreparationProgramCache().activate():
             entry_default = compile_fused_moe(*moe_args)
             assert compile_fused_moe(*moe_args) is entry_default
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
+            assert compile_fused_moe(*moe_args) is entry_default
+            mp.setenv("B12X_MOE_PHASE_PDL", "1")
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 1
 
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
-            entry_compact_on = compile_fused_moe(*moe_args)
-            assert entry_compact_on is not entry_default
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            mp.delenv("B12X_MOE_PHASE_PDL", raising=False)
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            entry_compact_off = compile_fused_moe(*moe_args)
+            assert entry_compact_off is not entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_off
             assert len(moe_calls) == 2
 
             mp.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+            mp.setenv("B12X_MOE_PHASE_PDL", "0")
+            entry_phase_off = compile_fused_moe(*moe_args)
+            assert entry_phase_off is not entry_default
+            assert entry_phase_off is not entry_compact_off
+            assert compile_fused_moe(*moe_args) is entry_phase_off
+            assert len(moe_calls) == 3
+
+            mp.delenv("B12X_MOE_PHASE_PDL", raising=False)
             mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
             entry_global_off = compile_fused_moe(*moe_args)
             assert entry_global_off is not entry_default
-            assert entry_global_off is not entry_compact_on
+            assert entry_global_off is not entry_compact_off
+            assert entry_global_off is not entry_phase_off
             assert compile_fused_moe(*moe_args) is entry_global_off
-            assert len(moe_calls) == 3
+            assert len(moe_calls) == 4
 
             mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            assert compile_fused_moe(*moe_args) is entry_default
             mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
             assert compile_fused_moe(*moe_args) is entry_default
-            assert len(moe_calls) == 3
+            assert len(moe_calls) == 4
+
+    # compile_route_topk uses default-ON SM120 decode PDL via B12X_ROUTE_TOPK_PDL.
+    topk_calls: list[object] = []
+    topk_args = ({"num_tokens": 16, "num_experts": 128, "top_k": 6}, 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compile_route_topk,
+            "_function",
+            lambda *_a: (topk_calls.append(object()) or topk_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            entry_default = compile_route_topk(*topk_args)
+            assert compile_route_topk(*topk_args) is entry_default
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "1")
+            assert compile_route_topk(*topk_args) is entry_default
+            assert len(topk_calls) == 1
+
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "0")
+            entry_off = compile_route_topk(*topk_args)
+            assert entry_off is not entry_default
+            assert compile_route_topk(*topk_args) is entry_off
+            assert len(topk_calls) == 2
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "1")
+            assert compile_route_topk(*topk_args) is entry_default
+
+            mp.delenv("B12X_ROUTE_TOPK_PDL", raising=False)
+            assert compile_route_topk(*topk_args) is entry_off
+            mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+            assert compile_route_topk(*topk_args) is entry_default
+            assert len(topk_calls) == 2
 
     # compile_dynamic_route_plan uses default-ON SM120 consumer PDL.
     route_calls: list[object] = []
@@ -427,6 +539,167 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
             assert compile_dynamic_route_plan(*route_args) is entry_default
             assert len(route_calls) == 2
+
+    # MLA preparation/compile factories default consumer PDL ON on SM120.
+    mla_default_on_cases = [
+        (
+            "compressed_sparse_mla_decode",
+            compile_compressed_sparse_mla,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_MLA_DECODE_PDL",
+            True,
+            True,
+        ),
+        (
+            "compressed_sparse_mla_merge",
+            compile_compressed_sparse_mla,
+            ({"q": 2}, {"c": 2}, 0),
+            "B12X_MLA_MERGE_PDL",
+            True,
+            True,
+        ),
+        (
+            "compressed_sparse_mla_map_pages",
+            compile_compressed_sparse_mla,
+            ({"q": 3}, {"c": 3}, 0),
+            "B12X_MLA_MAP_PAGES_PDL",
+            True,
+            True,
+        ),
+        (
+            "sparse_mla_decode",
+            compile_sparse_mla,
+            ("fake_caps", 0, True),
+            "B12X_MLA_DECODE_PDL",
+            True,
+            True,
+        ),
+        (
+            "sparse_mla_merge",
+            compile_sparse_mla,
+            ("fake_caps_2", 0, True),
+            "B12X_MLA_MERGE_PDL",
+            True,
+            True,
+        ),
+        (
+            "mla_rotation",
+            compile_rotation,
+            ({"q": 1}, 0),
+            "B12X_MLA_ROTARY_PDL",
+            False,
+            True,
+        ),
+        (
+            "mla_compress_inner",
+            compile_compress,
+            (2, 16, 4, 8, 0),
+            "B12X_MLA_COMPRESS_PDL",
+            False,
+            False,
+        ),
+        (
+            "mla_compress_prep",
+            compile_mla_compress,
+            ({"q": 1}, 0),
+            "B12X_MLA_COMPRESS_PDL",
+            False,
+            True,
+        ),
+        (
+            "mla_cache_writer",
+            compile_cache_writer,
+            ({"cache_format": "deepseek_v41"}, 0),
+            "B12X_MLA_KV_CACHE_PDL",
+            False,
+            True,
+        ),
+        (
+            "mla_snapshot_cache_writer",
+            compile_cache_writer,
+            ({"snapshot_tokens": 4, "cache_format": "deepseek_v4"}, 0),
+            "B12X_MLA_KV_CACHE_PDL",
+            False,
+            True,
+        ),
+    ]
+    for label, factory, args, env_var, multi_key, prep_scoped in mla_default_on_cases:
+        mla_calls: list[object] = []
+
+        def _mla_stub(*_args, _calls=mla_calls):
+            token = object()
+            _calls.append(token)
+            return token
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _mla_stub)
+            if not prep_scoped:
+                factory.cache_clear()
+            try:
+                ctx = PreparationProgramCache().activate() if prep_scoped else None
+                if ctx is not None:
+                    ctx.__enter__()
+                try:
+                    entry_default = factory(*args)
+                    assert factory(*args) is entry_default, (
+                        f"{label}: expected cache hit for default-ON SM120 PDL"
+                    )
+                    mp.setenv(env_var, "1")
+                    assert factory(*args) is entry_default, (
+                        f"{label}: explicit {env_var}=1 should match default-ON entry"
+                    )
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                    assert factory(*args) is entry_default
+                    assert len(mla_calls) == 1
+
+                    mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+                    mp.setenv(env_var, "0")
+                    entry_single_off = factory(*args)
+                    assert entry_single_off is not entry_default, (
+                        f"{label}: toggling {env_var}=0 served stale default-ON entry"
+                    )
+                    assert factory(*args) is entry_single_off
+                    assert len(mla_calls) == 2
+
+                    mp.delenv(env_var, raising=False)
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                    entry_global_off = factory(*args)
+                    assert entry_global_off is not entry_default, (
+                        f"{label}: global B12X_SM120_CONSUMER_PDL=0 served stale default-ON entry"
+                    )
+                    assert factory(*args) is entry_global_off
+                    if multi_key:
+                        assert entry_global_off is not entry_single_off, (
+                            f"{label}: global PDL=0 should be distinct from single-op PDL=0"
+                        )
+                        assert len(mla_calls) == 3
+                    else:
+                        assert entry_global_off is entry_single_off
+                        assert len(mla_calls) == 2
+
+                    mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+                    assert factory(*args) is entry_default
+                finally:
+                    if ctx is not None:
+                        ctx.__exit__(None, None, None)
+            finally:
+                if not prep_scoped:
+                    factory.cache_clear()
+
+
+def test_blockscaled_quantize_dispatch_reuses_warmed_pdl_flag() -> None:
+    """Blockscaled quantize dispatch must reuse the warmed programs['quantize_pdl'] flag."""
+    from b12x.gemm.blockscaled import _epilogues, _preparation
+
+    compile_src = inspect.getsource(_preparation.compile_packed.__wrapped__)
+    assert 'programs["quantize_pdl"] = quant_pdl' in compile_src
+    for fn in (
+        _preparation._PackedExecutionState.run,
+        _epilogues.run_quantized_dense_rope,
+    ):
+        src = inspect.getsource(fn)
+        assert "B12X_BLOCKSCALED_QUANT_PDL" not in src
+        assert 'programs["quantize_pdl"]' in src
 
 
 def test_pdl_ast_contract_all_decode_kernels() -> None:
@@ -2049,3 +2322,114 @@ def test_pdl_delayed_activation_producer_all_decode_kernels(
         min_edges=2,
         label="mla_decode_and_merge_delayed_q",
     )
+
+
+def test_mhc_hyperconnection_engram_program_cache_isolates_pdl_env_toggles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling PDL env vars isolates compile_readonly_fn_sinkhorn, _compile_hyperconnection, and compile_engram."""
+    from b12x.norm.hyperconnection._preparation import _compile_hyperconnection
+    from b12x.norm.mhc._split_lagged import compile_readonly_fn_sinkhorn
+    from b12x.sequence.engram._preparation import compile_engram
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(
+        "b12x._lib.compiler._device_arch_key", lambda _dev: ("nvidia", (12, 0))
+    )
+    for var in (
+        "B12X_SM120_CONSUMER_PDL",
+        "B12X_MHC_SPLIT_PDL",
+        "B12X_HYPERCONNECTION_PDL",
+        "B12X_ENGRAM_PDL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cases = [
+        (
+            "readonly_fn_sinkhorn",
+            compile_readonly_fn_sinkhorn,
+            (0, 5120, 1e-20, 1e-6, 20),
+            "B12X_MHC_SPLIT_PDL",
+            False,
+        ),
+        (
+            "hyperconnection_engram_mix",
+            _compile_hyperconnection,
+            ({"operation": "engram_mix"}, {}, 0),
+            "B12X_HYPERCONNECTION_PDL",
+            True,
+        ),
+        (
+            "engram",
+            compile_engram,
+            ({"operation": "hash"}, {}, 0),
+            "B12X_ENGRAM_PDL",
+            True,
+        ),
+    ]
+
+    for label, factory, args, env_var, prep_scoped in cases:
+        calls: list[object] = []
+
+        def _stub(*_args, _calls=calls, **_kwargs):
+            token = object()
+            _calls.append(token)
+            return token
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _stub)
+            if not prep_scoped:
+                factory.cache_clear()
+            try:
+                ctx = PreparationProgramCache().activate() if prep_scoped else None
+                if ctx is not None:
+                    ctx.__enter__()
+                try:
+                    entry_default = factory(*args)
+                    assert factory(*args) is entry_default, f"{label}: default hit"
+                    assert len(calls) == 1
+
+                    mp.setenv(env_var, "1")
+                    assert factory(*args) is entry_default, f"{label}: explicit on hit"
+                    assert len(calls) == 1
+
+                    mp.setenv(env_var, "0")
+                    entry_off = factory(*args)
+                    assert entry_off is not entry_default, (
+                        f"{label}: toggling {env_var}=0 served stale default-ON entry"
+                    )
+                    assert factory(*args) is entry_off
+                    assert len(calls) == 2
+
+                    mp.delenv(env_var, raising=False)
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                    assert factory(*args) is entry_off, (
+                        f"{label}: global PDL=0 should match per-op PDL=0"
+                    )
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                    assert factory(*args) is entry_default, (
+                        f"{label}: global PDL=1 should match default-ON entry"
+                    )
+                    assert len(calls) == 2
+                finally:
+                    if ctx is not None:
+                        ctx.__exit__(None, None, None)
+            finally:
+                if not prep_scoped:
+                    factory.cache_clear()
+
+    # Non-engram_mix hyperconnection roles ignore B12X_HYPERCONNECTION_PDL.
+    other_calls: list[object] = []
+    other_args = ({"operation": "combine"}, {}, 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _compile_hyperconnection,
+            "_function",
+            lambda *_a: (other_calls.append(object()) or other_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            mp.setenv("B12X_HYPERCONNECTION_PDL", "0")
+            entry = _compile_hyperconnection(*other_args)
+            mp.setenv("B12X_HYPERCONNECTION_PDL", "1")
+            assert _compile_hyperconnection(*other_args) is entry
+            assert len(other_calls) == 1

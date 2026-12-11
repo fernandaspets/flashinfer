@@ -57,7 +57,23 @@ def _pointers():
     }
 
 
-@program_cache(scope="preparation")
+def _engram_pdl_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    from b12x._lib.utils.pdl import (
+        sm120_consumer_pdl_enabled,
+        sm120_decode_pdl_default,
+    )
+
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_ENGRAM_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_engram_pdl_context_key)
 def compile_engram(query_payload, config_payload, ordinal):
     """Compile only the native operation admitted by this declaration."""
     from . import _kernels as kernels
@@ -68,13 +84,24 @@ def compile_engram(query_payload, config_payload, ordinal):
     TUNING.validate_config(
         query, TUNING.decode_config(FrozenMapping(config_payload)), None
     )
+    from b12x._lib.utils.pdl import (
+        sm120_consumer_pdl_enabled,
+        sm120_decode_pdl_default,
+    )
+
     p = _pointers()
     t = query.max_tokens
     shard_rows = (query.table_rows + query.tp_size - 1) // query.tp_size
     shard_start = query.tp_rank * shard_rows
     shard_end = (query.tp_rank + 1) * shard_rows
+    use_pdl = sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_ENGRAM_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
     with torch.cuda.device(ordinal):
         if query.operation == "lookup":
+            lookup_pdl = use_pdl and t <= 64
             gather = ()
             if query.compact_rows:
                 from .._shared._gds import compile_gather
@@ -94,30 +121,30 @@ def compile_engram(query_payload, config_payload, ordinal):
                     END=shard_end,
                     COMPACT=query.compact_rows,
                     RESIDENT_SCALES=query.resident_scales,
+                    PDL=lookup_pdl,
                     num_warps=4,
                     grid=(t, 24, 1),
+                    launch_pdl=lookup_pdl,
                 ),
                 *gather,
             )
         return (
-            kernels._compress.warmup(
+            kernels._compress_and_request_ids_kernel.warmup(
                 p["ids"],
                 p["mask"],
                 p["token_map"],
-                p["num_tokens"],
-                p["compressed"],
-                V=query.vocab_size,
-                num_warps=1,
-                grid=(t, 1, 1),
-            ),
-            hash_kernels._request_ids_kernel.warmup(
                 p["starts"],
                 p["num_seqs"],
                 p["num_tokens"],
+                p["compressed"],
                 p["request_ids"],
-                MAX_TOKENS=t,
-                num_warps=1,
-                grid=(t, 1, 1),
+                t,
+                V=query.vocab_size,
+                BLOCK_T=128,
+                PDL=use_pdl,
+                num_warps=4,
+                grid=((t + 127) // 128, 1, 1),
+                launch_pdl=use_pdl,
             ),
             kernels._hash.warmup(
                 p["compressed"],
@@ -130,9 +157,11 @@ def compile_engram(query_payload, config_payload, ordinal):
                 p["primes"],
                 p["offsets"],
                 p["hashes"],
-                query.pad_id,
+                PAD=query.pad_id,
+                PDL=use_pdl,
                 num_warps=1,
-                grid=(t, 24, 1),
+                grid=(t, 1, 1),
+                launch_pdl=use_pdl,
             ),
         )
 

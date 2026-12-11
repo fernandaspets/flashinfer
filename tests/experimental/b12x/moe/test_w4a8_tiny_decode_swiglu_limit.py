@@ -51,13 +51,14 @@ from .test_cute_migration_moe_standard_corpus import (
 _LIMIT = 10.0
 
 # (n, expected route) for DeepSeek-V4-style hidden 5120 / top-6 / 384 experts.
-# n % 128 == 64 shards take the compact micro kernel, which clamps on its own.
+# n % 128 == 64 and SiLU n >= 1024 (n % 128 == 0) shards take the compact micro
+# kernel, which clamps on its own.
 _WIDTHS = [
     (352, "tiny"),  # GLM 2048/TP6-style tail shard (n % 128 == 96)
     (576, "compact"),  # n % 128 == 64
     (768, "tiny"),  # 2304 / TP3
-    (1152, "tiny"),  # 2304 / TP2
-    (2304, "tiny"),  # 2304 / TP1
+    (1152, "compact"),  # 2304 / TP2 (N64-repacked compact micro)
+    (2304, "compact"),  # 2304 / TP1 (N64-repacked compact micro)
 ]
 
 
@@ -173,7 +174,7 @@ def test_heuristic_keeps_limited_queries_on_tiny_decode(monkeypatch, n):
 _MODEL_SHARDS = [
     pytest.param(5120, 768, 384, "tiny", id="dsv41-tp3"),
     pytest.param(5120, 576, 384, "compact", id="dsv41-tp4"),
-    pytest.param(4096, 1024, 256, "tiny", id="dsv4-tp2"),
+    pytest.param(4096, 1024, 256, "compact", id="dsv4-tp2"),
     pytest.param(4096, 512, 256, "tiny", id="dsv4-tp4"),
 ]
 
@@ -200,7 +201,7 @@ def test_model_shard_selection(monkeypatch, k, n, experts, family):
             routed_rows=tokens * 6,
         )
         assert _impl._heuristic_moe_decode_config(query, device).backend == "micro"
-        assert (n % 128 == 64) == (family == "compact")
+        assert _impl._uses_w4a8_n64_repack(n, "silu") == (family == "compact")
     # The tiny kill switch leaves the compact family (which clamps) in place.
     monkeypatch.setenv("B12X_W4A8_TINY_DECODE", "0")
     query = _query(

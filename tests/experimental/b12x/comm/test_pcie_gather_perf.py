@@ -17,8 +17,10 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
     # so 512-thread CTAs do not leave 75%-93.75% of warps idle on 512-byte rows.
     assert "local_tiles = batch * tiles_per_rank" in write_phase
     assert "source_rank == Int32(self._rank)" not in write_phase
-    assert "peer = (self._rank + peer_offset) % self._world_size" in write_phase
-    assert "own_output_pack" in write_phase
+    assert "(self._rank ^ step)" in write_phase
+    assert "(self._rank + step) % self._world_size" in write_phase
+    assert "Int64(self._world_size) + Int64(self._rank)" in write_phase
+    assert "st_global_v4_u32(out_base + output_pack * Int64(16), *vals)" in write_phase
     # Receive phase reads peer staging with L1-bypass cg loads and no dynamic rank mux.
     assert "ld_global_cg_v4_u32(" in read_phase
     assert "for source in cutlass.range_constexpr" not in read_phase
@@ -26,7 +28,7 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     compile_src = inspect.getsource(kernels._get_compiled_all_gather_heads)
     assert '"comm.pcie.dcp_a2a.all_gather_heads",' in compile_src
-    assert "\n            18,\n" in compile_src
+    assert "\n            19,\n" in compile_src
 
 
 @pytest.mark.parametrize("world", [4, 8, 9, 10, 12, 16])

@@ -42,13 +42,19 @@ from cutlass import Uint64
 from cutlass import Uint8
 from cutlass.cute.nvgpu.warp.mma import Field as WarpField
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
-from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
+from b12x._lib.intrinsics.packed import (
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
+    bfloat2_to_float2_scaled,
+)
 from b12x._lib.quant.block_codec import block_codec
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from b12x._lib.intrinsics.memory import cp_async4_shared_global
 from b12x._lib.intrinsics.memory import cp_async_bulk_g2s_mbar
 from b12x._lib.intrinsics.memory import cp_async_bulk_g2s_mbar_l2hint
 from b12x._lib.intrinsics.memory import create_l2_evict_first_policy
+from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 from cutlass.cute.nvgpu import cpasync
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -70,8 +76,12 @@ from b12x._lib.intrinsics.memory import ld_global_b16
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.fp6 import mx_gs_numerator
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
+from b12x._lib.intrinsics.packed import e4m3_scale_byte_to_bf16x2_sm120
+from b12x._lib.intrinsics.packed import mxfp8_pair_scaled_bf16x2_sm120
 from b12x._lib.intrinsics.packed import mxfp8_pair_to_bf16x2_sm120
+from b12x._lib.intrinsics.packed import nvfp4_pair_scaled_bf16x2_sm120
 from b12x._lib.intrinsics.packed import nvfp4_pair_to_bf16x2_sm120
+from b12x._lib.intrinsics.packed import ue8m0_scale_byte_to_bf16x2_sm120
 from b12x._lib import pipeline
 from b12x._lib.intrinsics.conversion import pow2_ceil_ue8m0
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
@@ -85,7 +95,9 @@ import cutlass.utils.blackwell_helpers as sm120_utils
 import cutlass.utils.hopper_helpers as sm90_utils
 from b12x._lib.intrinsics.memory import st_global_u64
 from b12x._lib.intrinsics.memory import st_shared_u16
+from b12x._lib.intrinsics.memory import st_shared_u64
 from b12x._lib.intrinsics.memory import st_shared_u8
+from b12x._lib.intrinsics.memory import st_shared_v4_u32
 from b12x._lib.intrinsics.memory import u32_as_f32
 from b12x._lib.fp6 import ue8m0_output_scale_exact
 from b12x._lib.intrinsics.conversion import ue8m0_to_output_scale
@@ -97,6 +109,7 @@ from b12x._lib.dense_gemm.config import (
     _PACKED_B_EXPAND_AHEAD,
     _emit_plain_fp8_dense_mma_k_block,
     _expand_packed_b_stage_smem,
+    _largest_pow2_divisor,
     _reshape_acc_to_mn,
 )
 
@@ -159,6 +172,7 @@ class DenseGemmKernel:
         atom_shape_24: bool = False,
         b_tile_major: bool = False,
         quantize_c: bool = False,
+        quantize_c_write_scale_rows: bool = True,
         alpha_is_one: bool = False,
         row_scale: bool = False,
         direct_sfa_live16: bool = False,
@@ -181,6 +195,10 @@ class DenseGemmKernel:
         rope_dim: int = 0,
         rope_split: bool = False,
         rope_inverse: bool = False,
+        swizzle_cap: int = 16,
+        exact_swizzle: bool = True,
+        oob_tile_skip: bool = True,
+        split_k_all_m: bool = False,
     ):
         if weight_only not in (None, "nvfp4", "mxfp8", "iq2_xs", "iq2_xxs", "q8_0"):
             raise ValueError("weight_only must be nvfp4, mxfp8, or iq2_xs")
@@ -354,6 +372,19 @@ class DenseGemmKernel:
         self.use_prefetch = use_prefetch
         self.programmatic_serialization = programmatic_serialization
         self.evict_first = evict_first
+        self.b_evict_first = bool(evict_first) or (
+            not self.a16
+            and not swap_ab
+            and not use_prefetch
+            and not (mxfp6_fmt or mxfp6_fmt_a or mxfp6_fmt_b or plain_fp8 or block_fp8)
+            and sf_vec_size == 32
+            and (
+                mma_tiler_mn[0] <= 32
+                or (mma_tiler_mn[0] == 64 and mma_tiler_mn[1] >= 128)
+                or single_work_tile_per_cta
+                or direct_one_m_tile_scheduler
+            )
+        )
         self.direct_one_m_tile_scheduler = (
             direct_one_m_tile_scheduler or split_k_slices > 1
         )
@@ -361,6 +392,10 @@ class DenseGemmKernel:
         self.split_k_atomic_bf16 = split_k_atomic_bf16
         self.large_m_unroll = large_m_unroll
         self.preserve_raster = preserve_raster
+        self.swizzle_cap = int(swizzle_cap)
+        self.exact_swizzle = bool(exact_swizzle)
+        self.oob_tile_skip = bool(oob_tile_skip)
+        self.split_k_all_m = bool(split_k_all_m)
         self.use_m1_non_tma_a = use_m1_non_tma_a
         self.use_m1_non_tma_c = use_m1_non_tma_c
         self.use_m1_non_tma_sfa = use_m1_non_tma_sfa
@@ -397,6 +432,7 @@ class DenseGemmKernel:
         self.fused_quant_a_wide = fused_quant_a_wide
         self.b_tile_major = b_tile_major
         self.quantize_c = quantize_c
+        self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
         self.has_residual = bool(has_residual)
         self.rope_head_dim = int(rope_head_dim)
         self.rope_dim = int(rope_dim)
@@ -1011,7 +1047,7 @@ class DenseGemmKernel:
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
             self.large_m_unroll,
-            self.a16,
+            self.a16 or self.split_k_all_m,
             self.a_dtype == cutlass.Float8E4M3FN
             and self.sf_vec_size == 32
             and self.mxfp6_fmt_a is None
@@ -1021,6 +1057,10 @@ class DenseGemmKernel:
             self.a_dtype == cutlass.Float4E2M1FN
             and self.sf_vec_size == 16
             and not self.a16,
+            a.shape[2] if self.split_k_slices > 1 else None,
+            self.swizzle_cap,
+            self.exact_swizzle,
+            self.swap_ab,
         )
 
         # Unused (never traced) when b_packed is off; pass the expanded layout
@@ -1347,38 +1387,69 @@ class DenseGemmKernel:
                     pairs[i * 2 * rows_per_fragment + row] = p0
                     pairs[i * 2 * rows_per_fragment + row + rows_per_fragment] = p1
         else:
-            for i in cutlass.range_constexpr(cute.size(fragment) // 2):
-                local_n, local_k = coordinates[i * 2]
-                scale_n = (
-                    local_n
-                    + (n_tile % self.sfb_tiles_per_block) * self.tile_shape_mnk[1]
-                )
-                valid = cutlass.Boolean(True)
-                if cutlass.const_expr(size_k % self.tile_shape_mnk[2] != 0):
-                    valid = Int64(k_tile) * self.tile_shape_mnk[2] + local_k < size_k
-                packed_pair = Uint32(0)
-                if valid:
-                    group = local_k // self.sf_vec_size
-                    if cutlass.const_expr(
-                        self.tile_shape_mnk[2] < self.sf_vec_size * 4
-                    ):
-                        group += (k_tile % 2) * 2
-                    scale_offset = (
-                        group // 4 * 512
-                        + (scale_n % 32) * 16
-                        + (scale_n // 32) * 4
-                        + group % 4
+            # Each MMA B-fragment (or swapped A-fragment) pairs (local_n, local_k)
+            # with (local_n, local_k + 8), which share the exact same scale group
+            # (sf_vec_size is 16 for NVFP4 and 32 for MXFP8, and local_k % 16 <= 6).
+            # Load and convert each scale byte once per pair (0-ULP bit-exact).
+            rows_per_fragment = 2 if self.swap_ab else 1
+            for i in cutlass.range_constexpr(
+                cute.size(fragment) // (4 * rows_per_fragment)
+            ):
+                for row in cutlass.range_constexpr(rows_per_fragment):
+                    c0_idx = i * 4 * rows_per_fragment + row * 2
+                    local_n, local_k = coordinates[c0_idx]
+                    local_k1 = local_k + Int32(8)
+                    scale_n = (
+                        local_n
+                        + (n_tile % self.sfb_tiles_per_block) * self.tile_shape_mnk[1]
                     )
-                    byte = Uint32(scales[scale_offset, 0, stage])
-                    if cutlass.const_expr(self.a16_fp4):
-                        packed_pair = nvfp4_pair_to_bf16x2_sm120(
-                            Uint32(packed[local_n, local_k // 2, stage]),
-                            byte,
+                    valid0 = cutlass.Boolean(True)
+                    valid1 = cutlass.Boolean(True)
+                    if cutlass.const_expr(size_k % self.tile_shape_mnk[2] != 0):
+                        k_tile_base = Int64(k_tile) * self.tile_shape_mnk[2]
+                        valid0 = k_tile_base + local_k < size_k
+                        valid1 = k_tile_base + local_k1 < size_k
+                    p0 = Uint32(0)
+                    p1 = Uint32(0)
+                    if valid0 or valid1:
+                        group = local_k // self.sf_vec_size
+                        if cutlass.const_expr(
+                            self.tile_shape_mnk[2] < self.sf_vec_size * 4
+                        ):
+                            group += (k_tile % 2) * 2
+                        scale_offset = (
+                            group // 4 * 512
+                            + (scale_n % 32) * 16
+                            + (scale_n // 32) * 4
+                            + group % 4
                         )
-                    else:
-                        word = Uint32(packed_u16[local_n, local_k // 2, stage])
-                        packed_pair = mxfp8_pair_to_bf16x2_sm120(word, byte)
-                pairs[i] = packed_pair
+                        byte = Uint32(scales[scale_offset, 0, stage])
+                        if cutlass.const_expr(self.a16_fp4):
+                            factors = e4m3_scale_byte_to_bf16x2_sm120(byte)
+                            if valid0:
+                                p0 = nvfp4_pair_scaled_bf16x2_sm120(
+                                    Uint32(packed[local_n, local_k // 2, stage]),
+                                    factors,
+                                )
+                            if valid1:
+                                p1 = nvfp4_pair_scaled_bf16x2_sm120(
+                                    Uint32(packed[local_n, local_k1 // 2, stage]),
+                                    factors,
+                                )
+                        else:
+                            factors = ue8m0_scale_byte_to_bf16x2_sm120(byte)
+                            if valid0:
+                                p0 = mxfp8_pair_scaled_bf16x2_sm120(
+                                    Uint32(packed_u16[local_n, local_k // 2, stage]),
+                                    factors,
+                                )
+                            if valid1:
+                                p1 = mxfp8_pair_scaled_bf16x2_sm120(
+                                    Uint32(packed_u16[local_n, local_k1 // 2, stage]),
+                                    factors,
+                                )
+                    pairs[i * 2 * rows_per_fragment + row] = p0
+                    pairs[i * 2 * rows_per_fragment + row + rows_per_fragment] = p1
 
     # GPU device kernel
     @cute.kernel
@@ -1460,7 +1531,7 @@ class DenseGemmKernel:
                 and not self.direct_sfb_representative
             ):
                 cpasync.prefetch_descriptor(tma_atom_sfb)
-            if cutlass.const_expr(not self.use_m1_non_tma_c):
+            if cutlass.const_expr(not self.use_m1_non_tma_c and not self.quantize_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
 
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
@@ -1623,6 +1694,10 @@ class DenseGemmKernel:
         sC = storage.sC.get_tensor(
             epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
         )
+        if cutlass.const_expr(self.quantize_c):
+            # Capture raw u32 smem base before dynamic warp-dispatch branches
+            # so storage is never referenced inside them.
+            sc_base_addr = shared_ptr_to_u32(storage.sC.data_ptr())
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
 
@@ -1904,7 +1979,14 @@ class DenseGemmKernel:
                 thr_mma.partition_C(swap_ab_c_identity),
                 transpose=True,
             )
-        if cutlass.const_expr(self.split_k_slices > 1):
+        use_direct_c = self.split_k_slices > 1 or (
+            self.c_dtype == cutlass.Float32
+            and not self.swap_ab
+            and not self.has_residual
+            and not self.row_scale
+            and not self.quantize_c
+        )
+        if cutlass.const_expr(use_direct_c):
             split_k_acc_mn = _reshape_acc_to_mn(accumulators)
             split_k_c_identity = cute.make_identity_tensor(
                 cute.slice_(self.tile_shape_mnk, (None, None, 0))
@@ -1935,15 +2017,36 @@ class DenseGemmKernel:
                 k_tile_iter_cnt = k_tiles_per_split
 
         # Tile scheduler
+        num_ctas_n = (
+            directC_mnl.shape[1] + self.tile_shape_mnk[1] - 1
+        ) // self.tile_shape_mnk[1]
+        has_phantom_n_tiles = (
+            not self.swap_ab
+            and isinstance(num_ctas_n, int)
+            and not self.single_work_tile_per_cta
+            and not self.direct_one_m_tile_scheduler
+            and tile_sched_params.swizzle_size > 1
+            and num_ctas_n % tile_sched_params.swizzle_size != 0
+        )
         if cutlass.const_expr(self.direct_one_m_tile_scheduler):
-            direct_tile_valid = Int32(block_idx[2]) < Int32(
-                tile_sched_params.problem_shape_ntile_mnl[1]
-            )
+            if cutlass.const_expr(self.split_k_slices > 1 or self.a16):
+                m_tiles = Int32(tile_sched_params.problem_shape_ntile_mnl[0])
+                l_idx = Int32(block_idx[0]) // m_tiles
+                m_idx = Int32(block_idx[0]) - l_idx * m_tiles
+                direct_tile_valid = Int32(block_idx[2]) < Int32(
+                    tile_sched_params.problem_shape_ntile_mnl[1]
+                ) and l_idx < Int32(tile_sched_params.problem_shape_ntile_mnl[2])
+            else:
+                m_idx = Int32(0)
+                l_idx = Int32(0)
+                direct_tile_valid = Int32(block_idx[2]) < Int32(
+                    tile_sched_params.problem_shape_ntile_mnl[1]
+                )
             work_tile = WorkTileInfo(
                 (
-                    Int32(block_idx[0]) if self.a16 else Int32(0),
+                    m_idx,
                     Int32(block_idx[2]),
-                    Int32(0),
+                    l_idx,
                 ),
                 direct_tile_valid,
             )
@@ -1952,6 +2055,12 @@ class DenseGemmKernel:
                 tile_sched_params, block_idx, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
+            if cutlass.const_expr(self.oob_tile_skip and has_phantom_n_tiles):
+                while work_tile.is_valid_tile and work_tile.tile_idx[1] >= Int32(
+                    num_ctas_n
+                ):
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
         # Pipeline states
         mainloop_producer_state = pipeline.make_pipeline_state(
@@ -2296,53 +2405,56 @@ class DenseGemmKernel:
                                 )
                             mainloop_consumer_state.advance()
 
-                            peek_ab_full_status = cutlass.Boolean(1)
-                            peek_ab_full_status = mainloop_pipeline.consumer_try_wait(
-                                mainloop_consumer_state
-                            )
-
-                            tCsA_p = tCsA_copy_view[
-                                None, None, None, mainloop_consumer_state.index
-                            ]
-                            tCsB_p = tCsB_copy_view[
-                                None, None, None, mainloop_consumer_state.index
-                            ]
-                            if cutlass.const_expr(not (self.plain_fp8_tma or self.a16)):
-                                tCsSFA_p = tCsSFA_tile_copy_view[
-                                    None, None, None, mainloop_consumer_state.index
-                                ]
-                                tCsSFB_p = tCsSFB_tile_copy_view[
-                                    None, None, None, mainloop_consumer_state.index
-                                ]
-                            mainloop_pipeline.consumer_wait(
-                                mainloop_consumer_state, peek_ab_full_status
-                            )
-                            if cutlass.const_expr(
-                                self.b_packed and not self.packed_expand_ahead
-                            ):
-                                # Shallow-pipeline fallback (< 4 stages): the
-                                # new stage just became full (packed bytes
-                                # only); expand before the k_block_next=0
-                                # ldmatrix of this stage later in this
-                                # iteration. Reads of the PREVIOUS stage
-                                # finished at the prior iteration's copies, so
-                                # writing here is safe. The matching barrier
-                                # sits AFTER the MMA block below: the last
-                                # k-block's MMA reads only registers, so it
-                                # overlaps expansion stragglers instead of
-                                # waiting on the barrier first. (In expand-
-                                # ahead mode this stage was already expanded
-                                # at k_block 0; the consumer_wait above then
-                                # returns immediately.)
-                                _expand_packed_b_stage_smem(
-                                    sb_base_addr,
-                                    mainloop_consumer_state.index,
-                                    Int32(tidx),
-                                    self.tile_shape_mnk[1],
-                                    self.tile_shape_mnk[2],
-                                    self.num_mma_warps * self.num_threads_per_warp,
-                                    self.mma_sync_barrier,
+                            if cutlass.const_expr(self.b_packed):
+                                peek_ab_full_status = cutlass.Boolean(1)
+                                peek_ab_full_status = (
+                                    mainloop_pipeline.consumer_try_wait(
+                                        mainloop_consumer_state
+                                    )
                                 )
+
+                                tCsA_p = tCsA_copy_view[
+                                    None, None, None, mainloop_consumer_state.index
+                                ]
+                                tCsB_p = tCsB_copy_view[
+                                    None, None, None, mainloop_consumer_state.index
+                                ]
+                                if cutlass.const_expr(
+                                    not (self.plain_fp8_tma or self.a16)
+                                ):
+                                    tCsSFA_p = tCsSFA_tile_copy_view[
+                                        None, None, None, mainloop_consumer_state.index
+                                    ]
+                                    tCsSFB_p = tCsSFB_tile_copy_view[
+                                        None, None, None, mainloop_consumer_state.index
+                                    ]
+                                mainloop_pipeline.consumer_wait(
+                                    mainloop_consumer_state, peek_ab_full_status
+                                )
+                                if cutlass.const_expr(not self.packed_expand_ahead):
+                                    # Shallow-pipeline fallback (< 4 stages): the
+                                    # new stage just became full (packed bytes
+                                    # only); expand before the k_block_next=0
+                                    # ldmatrix of this stage later in this
+                                    # iteration. Reads of the PREVIOUS stage
+                                    # finished at the prior iteration's copies, so
+                                    # writing here is safe. The matching barrier
+                                    # sits AFTER the MMA block below: the last
+                                    # k-block's MMA reads only registers, so it
+                                    # overlaps expansion stragglers instead of
+                                    # waiting on the barrier first. (In expand-
+                                    # ahead mode this stage was already expanded
+                                    # at k_block 0; the consumer_wait above then
+                                    # returns immediately.)
+                                    _expand_packed_b_stage_smem(
+                                        sb_base_addr,
+                                        mainloop_consumer_state.index,
+                                        Int32(tidx),
+                                        self.tile_shape_mnk[1],
+                                        self.tile_shape_mnk[2],
+                                        self.num_mma_warps * self.num_threads_per_warp,
+                                        self.mma_sync_barrier,
+                                    )
 
                         if cutlass.const_expr(self.a16):
                             cute.gemm(
@@ -2424,6 +2536,29 @@ class DenseGemmKernel:
                             # of the just-expanded next stage right below.
                             if k_block_idx == num_k_blocks - 1:
                                 self.mma_sync_barrier.arrive_and_wait()
+                        elif k_block_idx == num_k_blocks - 1:
+                            # Defer consumer_wait past the last k-block's MMA
+                            # (which reads only already-loaded registers) so
+                            # MMA overlaps next-stage TMA HBM arrival.
+                            peek_ab_full_status = mainloop_pipeline.consumer_try_wait(
+                                mainloop_consumer_state
+                            )
+                            tCsA_p = tCsA_copy_view[
+                                None, None, None, mainloop_consumer_state.index
+                            ]
+                            tCsB_p = tCsB_copy_view[
+                                None, None, None, mainloop_consumer_state.index
+                            ]
+                            if cutlass.const_expr(not (self.plain_fp8_tma or self.a16)):
+                                tCsSFA_p = tCsSFA_tile_copy_view[
+                                    None, None, None, mainloop_consumer_state.index
+                                ]
+                                tCsSFB_p = tCsSFB_tile_copy_view[
+                                    None, None, None, mainloop_consumer_state.index
+                                ]
+                            mainloop_pipeline.consumer_wait(
+                                mainloop_consumer_state, peek_ab_full_status
+                            )
                         if cutlass.const_expr(self.a16_block_transposed):
                             cute.copy(
                                 smem_tiled_copy_B,
@@ -2759,9 +2894,9 @@ class DenseGemmKernel:
                         producer_group=tma_store_producer_group,
                     )
 
-                    # Split stores traverse the whole accumulator, not one epilogue subtile.
-                    store_tiles_m = 1 if self.split_k_slices > 1 else epi_rest_m
-                    store_tiles_n = 1 if self.split_k_slices > 1 else epi_rest_n
+                    # Direct / split stores traverse the whole accumulator, not one epilogue subtile.
+                    store_tiles_m = 1 if use_direct_c else epi_rest_m
+                    store_tiles_n = 1 if use_direct_c else epi_rest_n
                     for epi_m in cutlass.range_constexpr(store_tiles_m):
                         for epi_n in cutlass.range_constexpr(store_tiles_n):
                             MmaMPerEpiM = epi_tile_m // mma_tile_m
@@ -2810,8 +2945,10 @@ class DenseGemmKernel:
                                             )
 
                             gmem_coord = (epi_m, epi_n)
-                            if cutlass.const_expr(self.split_k_slices > 1):
-                                if cutlass.const_expr(self.split_k_atomic_bf16):
+                            if cutlass.const_expr(use_direct_c):
+                                if cutlass.const_expr(
+                                    self.split_k_slices > 1 and self.split_k_atomic_bf16
+                                ):
                                     for acc_m in cutlass.range_constexpr(
                                         cute.size(split_k_acc_mn.shape[0])
                                     ):
@@ -2855,7 +2992,7 @@ class DenseGemmKernel:
                                                     (
                                                         Int64(m_coord0),
                                                         Int64(n_coord0),
-                                                        Int64(0),
+                                                        Int64(tile_coord_mnl[2]),
                                                     ),
                                                     directC_mnl.layout,
                                                 )
@@ -2893,7 +3030,7 @@ class DenseGemmKernel:
                                                     (
                                                         Int64(m_coord),
                                                         Int64(n_coord),
-                                                        Int64(0),
+                                                        Int64(tile_coord_mnl[2]),
                                                     ),
                                                     directC_mnl.layout,
                                                 )
@@ -2906,7 +3043,13 @@ class DenseGemmKernel:
                                                     * split_k_acc_mn[acc_m, acc_n],
                                                 )
                                 else:
-                                    split_idx = Int32(block_idx[1])
+                                    split_idx = (
+                                        Int32(tile_coord_mnl[2])
+                                        * Int32(self.split_k_slices)
+                                        + Int32(block_idx[1])
+                                        if cutlass.const_expr(self.split_k_slices > 1)
+                                        else Int32(tile_coord_mnl[2])
+                                    )
                                     for acc_m in cutlass.range_constexpr(
                                         cute.size(split_k_acc_mn.shape[0])
                                     ):
@@ -2927,16 +3070,21 @@ class DenseGemmKernel:
                                             if m_coord < Int32(
                                                 directC_mnl.shape[0]
                                             ) and n_coord < Int32(directC_mnl.shape[1]):
+                                                direct_val = (
+                                                    split_k_acc_mn[acc_m, acc_n]
+                                                    if cutlass.const_expr(
+                                                        self.alpha_is_one
+                                                    )
+                                                    else alpha_value
+                                                    * split_k_acc_mn[acc_m, acc_n]
+                                                )
                                                 directC_mnl[
                                                     (
                                                         Int64(m_coord),
                                                         Int64(n_coord),
                                                         Int64(split_idx),
                                                     )
-                                                ] = (
-                                                    alpha_value
-                                                    * split_k_acc_mn[acc_m, acc_n]
-                                                )
+                                                ] = direct_val
                             else:
                                 # Type conversion with alpha scaling
                                 tRS_rD_out = cute.make_rmem_tensor(
@@ -3394,131 +3542,233 @@ class DenseGemmKernel:
                                             quant_elem0 = quant_chunk * Int32(
                                                 32
                                             ) + quant_lane * Int32(8)
-                                            quant_v0 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0,
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v1 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(1),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v2 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(2),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v3 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(3),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v4 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(4),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v5 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(5),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v6 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(6),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v7 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(7),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_max = fmax_f32(
-                                                fmax_f32(
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v0),
-                                                        fabs_f32(quant_v1),
-                                                    ),
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v2),
-                                                        fabs_f32(quant_v3),
-                                                    ),
-                                                ),
-                                                fmax_f32(
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v4),
-                                                        fabs_f32(quant_v5),
-                                                    ),
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v6),
-                                                        fabs_f32(quant_v7),
-                                                    ),
-                                                ),
-                                            )
-                                            for quant_shift in cutlass.range_constexpr(
-                                                2
+                                            if cutlass.const_expr(
+                                                self.c_dtype == cutlass.BFloat16
+                                                and self.c_layout.is_n_major_c()
+                                                and epi_smem_layout_staged.inner.num_base
+                                                >= 4
+                                                and epi_smem_layout_staged.inner.num_shift
+                                                >= 0
                                             ):
-                                                quant_max = fmax_f32(
-                                                    quant_max,
-                                                    cute.arch.shuffle_sync_bfly(
+                                                quant_byte_off = Int32(
+                                                    cute.crd2idx(
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0,
+                                                            epi_buffer,
+                                                        ),
+                                                        epi_smem_layout_staged.outer,
+                                                    )
+                                                ) << Int32(1)
+                                                if cutlass.const_expr(
+                                                    epi_smem_layout_staged.inner.num_bits
+                                                    > 0
+                                                ):
+                                                    quant_sw_mask = Int32(
+                                                        (
+                                                            (
+                                                                1
+                                                                << epi_smem_layout_staged.inner.num_bits
+                                                            )
+                                                            - 1
+                                                        )
+                                                        << epi_smem_layout_staged.inner.num_base
+                                                    )
+                                                    quant_byte_off = quant_byte_off ^ (
+                                                        (
+                                                            quant_byte_off
+                                                            >> Int32(
+                                                                epi_smem_layout_staged.inner.num_shift
+                                                            )
+                                                        )
+                                                        & quant_sw_mask
+                                                    )
+                                                qw0, qw1, qw2, qw3 = ld_shared_v4_u32(
+                                                    sc_base_addr + quant_byte_off
+                                                )
+                                                quant_max = bfloat2_hmax_to_f32(
+                                                    bfloat2_hmax2(
+                                                        bfloat2_hmax2(
+                                                            bfloat2_habs2(qw0),
+                                                            bfloat2_habs2(qw1),
+                                                        ),
+                                                        bfloat2_hmax2(
+                                                            bfloat2_habs2(qw2),
+                                                            bfloat2_habs2(qw3),
+                                                        ),
+                                                    )
+                                                )
+                                                for (
+                                                    quant_shift
+                                                ) in cutlass.range_constexpr(2):
+                                                    quant_max = fmax_f32(
                                                         quant_max,
-                                                        offset=1 << quant_shift,
+                                                        cute.arch.shuffle_sync_bfly(
+                                                            quant_max,
+                                                            offset=1 << quant_shift,
+                                                        ),
+                                                    )
+                                                _, quant_scale_byte = pow2_ceil_ue8m0(
+                                                    quant_max
+                                                    * cutlass.Float32(
+                                                        1.0 / FLOAT8_E4M3_MAX
+                                                    )
+                                                )
+                                                if quant_max == cutlass.Float32(0.0):
+                                                    quant_scale_byte = cutlass.Uint32(
+                                                        127
+                                                    )
+                                                quant_inv_scale = ue8m0_to_output_scale(
+                                                    quant_scale_byte
+                                                )
+                                                q_s0, q_s1 = bfloat2_to_float2_scaled(
+                                                    qw0, quant_inv_scale
+                                                )
+                                                q_s2, q_s3 = bfloat2_to_float2_scaled(
+                                                    qw1, quant_inv_scale
+                                                )
+                                                q_s4, q_s5 = bfloat2_to_float2_scaled(
+                                                    qw2, quant_inv_scale
+                                                )
+                                                q_s6, q_s7 = bfloat2_to_float2_scaled(
+                                                    qw3, quant_inv_scale
+                                                )
+                                                quant_payload_lo = cvt_f32x4_to_e4m3x4(
+                                                    q_s0, q_s1, q_s2, q_s3
+                                                )
+                                                quant_payload_hi = cvt_f32x4_to_e4m3x4(
+                                                    q_s4, q_s5, q_s6, q_s7
+                                                )
+                                            else:
+                                                quant_v0 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0,
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v1 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(1),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v2 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(2),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v3 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(3),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v4 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(4),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v5 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(5),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v6 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(6),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v7 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(7),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_max = fmax_f32(
+                                                    fmax_f32(
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v0),
+                                                            fabs_f32(quant_v1),
+                                                        ),
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v2),
+                                                            fabs_f32(quant_v3),
+                                                        ),
+                                                    ),
+                                                    fmax_f32(
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v4),
+                                                            fabs_f32(quant_v5),
+                                                        ),
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v6),
+                                                            fabs_f32(quant_v7),
+                                                        ),
                                                     ),
                                                 )
-                                            _, quant_scale_byte = pow2_ceil_ue8m0(
-                                                quant_max
-                                                * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
-                                            )
-                                            if quant_max == cutlass.Float32(0.0):
-                                                quant_scale_byte = cutlass.Uint32(127)
-                                            quant_inv_scale = ue8m0_to_output_scale(
-                                                quant_scale_byte
-                                            )
-                                            quant_payload_lo = cvt_f32x4_to_e4m3x4(
-                                                quant_v0 * quant_inv_scale,
-                                                quant_v1 * quant_inv_scale,
-                                                quant_v2 * quant_inv_scale,
-                                                quant_v3 * quant_inv_scale,
-                                            )
-                                            quant_payload_hi = cvt_f32x4_to_e4m3x4(
-                                                quant_v4 * quant_inv_scale,
-                                                quant_v5 * quant_inv_scale,
-                                                quant_v6 * quant_inv_scale,
-                                                quant_v7 * quant_inv_scale,
-                                            )
+                                                for (
+                                                    quant_shift
+                                                ) in cutlass.range_constexpr(2):
+                                                    quant_max = fmax_f32(
+                                                        quant_max,
+                                                        cute.arch.shuffle_sync_bfly(
+                                                            quant_max,
+                                                            offset=1 << quant_shift,
+                                                        ),
+                                                    )
+                                                _, quant_scale_byte = pow2_ceil_ue8m0(
+                                                    quant_max
+                                                    * cutlass.Float32(
+                                                        1.0 / FLOAT8_E4M3_MAX
+                                                    )
+                                                )
+                                                if quant_max == cutlass.Float32(0.0):
+                                                    quant_scale_byte = cutlass.Uint32(
+                                                        127
+                                                    )
+                                                quant_inv_scale = ue8m0_to_output_scale(
+                                                    quant_scale_byte
+                                                )
+                                                quant_payload_lo = cvt_f32x4_to_e4m3x4(
+                                                    quant_v0 * quant_inv_scale,
+                                                    quant_v1 * quant_inv_scale,
+                                                    quant_v2 * quant_inv_scale,
+                                                    quant_v3 * quant_inv_scale,
+                                                )
+                                                quant_payload_hi = cvt_f32x4_to_e4m3x4(
+                                                    quant_v4 * quant_inv_scale,
+                                                    quant_v5 * quant_inv_scale,
+                                                    quant_v6 * quant_inv_scale,
+                                                    quant_v7 * quant_inv_scale,
+                                                )
                                             quant_payload = (
                                                 Uint64(quant_payload_hi) << Uint64(32)
                                             ) | Uint64(quant_payload_lo)
@@ -3548,12 +3798,15 @@ class DenseGemmKernel:
                                                     quant_scale = cutlass.Uint8(
                                                         quant_scale_byte
                                                     ).bitcast(cutlass.Float8E8M0FNU)
-                                                    quantC_scale_rows[
-                                                        (
-                                                            quant_global_row,
-                                                            quant_global_chunk,
-                                                        )
-                                                    ] = quant_scale
+                                                    if cutlass.const_expr(
+                                                        self.quantize_c_write_scale_rows
+                                                    ):
+                                                        quantC_scale_rows[
+                                                            (
+                                                                quant_global_row,
+                                                                quant_global_chunk,
+                                                            )
+                                                        ] = quant_scale
                                                     quantC_scale_mma[
                                                         (
                                                             quant_global_row
@@ -3630,8 +3883,16 @@ class DenseGemmKernel:
                     else:
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
+                        if cutlass.const_expr(
+                            self.oob_tile_skip and has_phantom_n_tiles
+                        ):
+                            while work_tile.is_valid_tile and work_tile.tile_idx[
+                                1
+                            ] >= Int32(num_ctas_n):
+                                tile_sched.advance_to_next_work()
+                                work_tile = tile_sched.get_current_work()
                     if has_multi_epi_store and cutlass.const_expr(
-                        self.split_k_slices == 1 and not self.quantize_c
+                        not use_direct_c and not self.quantize_c
                     ):
                         tma_store_pipeline.producer_tail()
 
@@ -3724,11 +3985,23 @@ class DenseGemmKernel:
                     _fq_sg = 0
                     _fq_si = 0
 
+                b_evict_policy_u64 = create_l2_evict_first_policy()
+                b_evict_policy = (
+                    b_evict_policy_u64.to(Int64)
+                    if cutlass.const_expr(self.b_evict_first or self.evict_first)
+                    else Int64(0x12F0000000000000)
+                )
                 for _k_tile in range(0, k_tile_iter_cnt, 1, unroll=2):
                     mainloop_pipeline.producer_acquire(mainloop_producer_state)
                     if cutlass.const_expr(self.load_path == "tma"):
                         # Order consumers' generic-proxy reads before the TMA refill.
-                        cute.arch.fence_view_async_shared()
+                        # For single-tile CTAs, the first ab_stage stages have never
+                        # been read by consumers yet.
+                        if (
+                            not cutlass.const_expr(self.single_work_tile_per_cta)
+                            or _k_tile >= self.ab_stage
+                        ):
+                            cute.arch.fence_view_async_shared()
 
                     k_tile_global = k_tile_start + mainloop_producer_state.count
                     if cutlass.const_expr(self.load_path == "tma"):
@@ -3768,13 +4041,8 @@ class DenseGemmKernel:
                             # waiting; the barrier still includes the later
                             # A/SFA transfers before MMA can consume the tile.
                             if cutlass.const_expr(
-                                self.evict_first or self.occupancy > 1
+                                self.b_evict_first or self.occupancy > 1
                             ):
-                                cache_policy = (
-                                    create_l2_evict_first_policy().to(Int64)
-                                    if cutlass.const_expr(self.evict_first)
-                                    else Int64(0x12F0000000000000)
-                                )
                                 cute.copy(
                                     tma_atom_b,
                                     tBgB_k,
@@ -3782,7 +4050,7 @@ class DenseGemmKernel:
                                     tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                         mainloop_producer_state
                                     ),
-                                    cache_policy=cache_policy,
+                                    cache_policy=b_evict_policy,
                                 )
                             else:
                                 cute.copy(
@@ -3793,7 +4061,7 @@ class DenseGemmKernel:
                                         mainloop_producer_state
                                     ),
                                 )
-                            if cutlass.const_expr(self.evict_first):
+                            if cutlass.const_expr(self.b_evict_first):
                                 cute.copy(
                                     tma_atom_sfb,
                                     tBgSFB_k,
@@ -3801,9 +4069,7 @@ class DenseGemmKernel:
                                     tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                         mainloop_producer_state
                                     ),
-                                    cache_policy=create_l2_evict_first_policy().to(
-                                        Int64
-                                    ),
+                                    cache_policy=b_evict_policy,
                                 )
                             else:
                                 cute.copy(
@@ -3816,29 +4082,49 @@ class DenseGemmKernel:
                                 )
                             if _k_tile == 0:
                                 cute.arch.griddepcontrol_wait()
-                                if cutlass.const_expr(self.split_k_slices > 1):
-                                    # The reducer waits for every FP32 partial
-                                    # before reading it. Release its launch while
-                                    # this CTA computes its split of K.
-                                    cute.arch.griddepcontrol_launch_dependents()
+                                # Any downstream PDL consumer (split-K reducer
+                                # or decode attention after q_b) waits via
+                                # griddepcontrol_wait() before reading our
+                                # outputs. Release its launch while this CTA runs.
+                                cute.arch.griddepcontrol_launch_dependents()
 
-                        if cutlass.const_expr(self.fused_quant_a and self.b_tile_major):
+                        if cutlass.const_expr(
+                            self.fused_quant_a
+                            and not self.programmatic_serialization
+                            and not self.compact_nvfp4_sf
+                        ):
                             # Start the large weight transfer before synchronous
                             # A quantization. SFB stays below as a post-fence
                             # doorbell because TMA producer_commit is a no-op.
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB_k,
-                                tBsB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                                cache_policy=(
-                                    create_l2_evict_first_policy().to(Int64)
-                                    if cutlass.const_expr(self.evict_first)
-                                    else Int64(0x12F0000000000000)
-                                ),
-                            )
+                            if cutlass.const_expr(
+                                self.b_tile_major
+                                or self.occupancy > 1
+                                or self.b_evict_first
+                            ):
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB_k,
+                                    tBsB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=(
+                                        b_evict_policy
+                                        if cutlass.const_expr(
+                                            self.evict_first or self.b_evict_first
+                                        )
+                                        else Int64(0x12F0000000000000)
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB_k,
+                                    tBsB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
 
                     if cutlass.const_expr(self.compact_nvfp4_sf):
                         # Start the weight transfer before gathering scales.
@@ -4126,27 +4412,20 @@ class DenseGemmKernel:
                                 values[7] * inv_scale,
                             )
                             if scale_group_raw < Int32(4):
-                                for byte in cutlass.range_constexpr(4):
-                                    raw0 = cutlass.Uint8(
-                                        payload0 >> cutlass.Uint32(byte * 8)
-                                    )
-                                    raw1 = cutlass.Uint8(
-                                        payload1 >> cutlass.Uint32(byte * 8)
-                                    )
-                                    sA[
-                                        (
-                                            Int32(0),
-                                            k_local0 + elem0 + Int32(byte),
-                                            mainloop_producer_state.index,
+                                st_shared_u64(
+                                    shared_ptr_to_u32(
+                                        elem_pointer(
+                                            sA,
+                                            (
+                                                Int32(0),
+                                                k_local0 + elem0,
+                                                mainloop_producer_state.index,
+                                            ),
                                         )
-                                    ] = raw0.bitcast(cutlass.Float8E4M3FN)
-                                    sA[
-                                        (
-                                            Int32(0),
-                                            k_local0 + elem0 + Int32(4 + byte),
-                                            mainloop_producer_state.index,
-                                        )
-                                    ] = raw1.bitcast(cutlass.Float8E4M3FN)
+                                    ),
+                                    (cutlass.Uint64(payload1) << cutlass.Uint64(32))
+                                    | cutlass.Uint64(payload0),
+                                )
                                 if lane4 == Int32(0):
                                     sSFA[
                                         (
@@ -4158,6 +4437,7 @@ class DenseGemmKernel:
                                         cutlass.Float8E8M0FNU
                                     )
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.fused_quant_a):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         row_local = lane // Int32(4)
@@ -4274,18 +4554,52 @@ class DenseGemmKernel:
                             payload, scale_byte = quantize_block_fp8_mx(values, max_abs)
                             if max_abs == cutlass.Float32(0.0):
                                 scale_byte = cutlass.Uint32(127)
-                            for word in cutlass.range_constexpr(8):
-                                for byte in cutlass.range_constexpr(4):
-                                    raw_byte = cutlass.Uint8(
-                                        payload[word] >> cutlass.Uint32(byte * 8)
-                                    )
-                                    sA[
+                            if cutlass.const_expr(
+                                self.tile_shape_mnk[2] == 128
+                                and self.a_dtype == cutlass.Float8E4M3FN
+                                and self.a_layout.is_k_major_a()
+                            ):
+                                stage_base_u32 = shared_ptr_to_u32(
+                                    elem_pointer(
+                                        sA,
                                         (
-                                            row_local,
-                                            k_local0 + Int32(word * 4 + byte),
+                                            Int32(0),
+                                            Int32(0),
                                             mainloop_producer_state.index,
+                                        ),
+                                    )
+                                )
+                                sw_xor = (row_local & Int32(7)) << Int32(4)
+                                row_byte_off = row_local * Int32(128)
+                                st_shared_v4_u32(
+                                    stage_base_u32 + row_byte_off + (k_local0 ^ sw_xor),
+                                    payload[0],
+                                    payload[1],
+                                    payload[2],
+                                    payload[3],
+                                )
+                                st_shared_v4_u32(
+                                    stage_base_u32
+                                    + row_byte_off
+                                    + ((k_local0 + Int32(16)) ^ sw_xor),
+                                    payload[4],
+                                    payload[5],
+                                    payload[6],
+                                    payload[7],
+                                )
+                            else:
+                                for word in cutlass.range_constexpr(8):
+                                    for byte in cutlass.range_constexpr(4):
+                                        raw_byte = cutlass.Uint8(
+                                            payload[word] >> cutlass.Uint32(byte * 8)
                                         )
-                                    ] = raw_byte.bitcast(cutlass.Float8E4M3FN)
+                                        sA[
+                                            (
+                                                row_local,
+                                                k_local0 + Int32(word * 4 + byte),
+                                                mainloop_producer_state.index,
+                                            )
+                                        ] = raw_byte.bitcast(cutlass.Float8E4M3FN)
                             sSFA[
                                 (
                                     row_local,
@@ -4294,6 +4608,7 @@ class DenseGemmKernel:
                                 )
                             ] = cutlass.Uint8(scale_byte).bitcast(cutlass.Float8E8M0FNU)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.a_bf16_fused):
                         # MX-FP6 fused activation quantization (m=1 decode):
                         # quantize this K-tile's 32-element blocks from the
@@ -4385,6 +4700,7 @@ class DenseGemmKernel:
                                 )
 
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.use_m1_non_tma_a):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         for a_iter in cutlass.range_constexpr(
@@ -4410,6 +4726,8 @@ class DenseGemmKernel:
                                         tile_coord_mnl[2],
                                     )
                                 ]
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.direct_m1_wo_a_inputs):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         a_offset = tile_coord_mnl[2] * Int32(
@@ -4725,9 +5043,12 @@ class DenseGemmKernel:
                             # bound; unit scales keep the zero-filled tile inert.
                             if cutlass.const_expr(
                                 tile_sched_params.swizzle_size > 1
-                                and ((directB_nkl.shape[0] + 127) // 128)
-                                % tile_sched_params.swizzle_size
-                                != 0
+                                and (
+                                    not isinstance(directB_nkl.shape[0], int)
+                                    or ((directB_nkl.shape[0] + 127) // 128)
+                                    % tile_sched_params.swizzle_size
+                                    != 0
+                                )
                             ):
                                 sfb_pair = Uint32(0x7F7F)
                                 if sfb_tile < Int32(
@@ -4763,6 +5084,7 @@ class DenseGemmKernel:
                             st_shared_u16(sfa_smem_addr, sfa_pair)
                             st_shared_u16(sfb_smem_addr, sfb_pair)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.direct_sfa_prefix):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         scale_k_tiles = (
@@ -4826,6 +5148,7 @@ class DenseGemmKernel:
                                     )
                                 ]
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     else:
                         cute.copy(
                             tma_atom_sfa,
@@ -4871,7 +5194,7 @@ class DenseGemmKernel:
                                             mainloop_producer_state
                                         )
                                     ),
-                                    create_l2_evict_first_policy(),
+                                    b_evict_policy_u64,
                                 )
                             else:
                                 cp_async_bulk_g2s_mbar(
@@ -4897,8 +5220,7 @@ class DenseGemmKernel:
                         self.load_path == "tma" and not self.programmatic_serialization
                     ):
                         if cutlass.const_expr(
-                            not (self.fused_quant_a and self.b_tile_major)
-                            and not self.compact_nvfp4_sf
+                            not self.fused_quant_a and not self.compact_nvfp4_sf
                         ):
                             if cutlass.const_expr(
                                 self.a16_block
@@ -4944,7 +5266,7 @@ class DenseGemmKernel:
                                                     mainloop_producer_state
                                                 )
                                             ),
-                                            create_l2_evict_first_policy(),
+                                            b_evict_policy_u64,
                                         )
                                     else:
                                         cp_async_bulk_g2s_mbar(
@@ -4977,20 +5299,17 @@ class DenseGemmKernel:
                                         mainloop_producer_state
                                     ),
                                     cache_policy=(
-                                        create_l2_evict_first_policy().to(Int64)
-                                        if cutlass.const_expr(self.evict_first)
+                                        b_evict_policy
+                                        if cutlass.const_expr(
+                                            self.evict_first or self.b_evict_first
+                                        )
                                         else Int64(0x12F0000000000000)
                                     ),
                                 )
                             else:
                                 if cutlass.const_expr(
-                                    self.occupancy > 1 or self.evict_first
+                                    self.occupancy > 1 or self.b_evict_first
                                 ):
-                                    cache_policy = (
-                                        create_l2_evict_first_policy().to(Int64)
-                                        if cutlass.const_expr(self.evict_first)
-                                        else Int64(0x12F0000000000000)
-                                    )
                                     cute.copy(
                                         tma_atom_b,
                                         tBgB_k,
@@ -4998,7 +5317,7 @@ class DenseGemmKernel:
                                         tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                             mainloop_producer_state
                                         ),
-                                        cache_policy=cache_policy,
+                                        cache_policy=b_evict_policy,
                                     )
                                 else:
                                     cute.copy(
@@ -5015,7 +5334,7 @@ class DenseGemmKernel:
                             and not self.compact_nvfp4_sf
                             and not self.direct_sfb_representative
                         ):
-                            if cutlass.const_expr(self.evict_first):
+                            if cutlass.const_expr(self.b_evict_first):
                                 cute.copy(
                                     tma_atom_sfb,
                                     tBgSFB_k,
@@ -5023,9 +5342,7 @@ class DenseGemmKernel:
                                     tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                         mainloop_producer_state
                                     ),
-                                    cache_policy=create_l2_evict_first_policy().to(
-                                        Int64
-                                    ),
+                                    cache_policy=b_evict_policy,
                                 )
                             else:
                                 cute.copy(
@@ -5050,6 +5367,12 @@ class DenseGemmKernel:
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(self.oob_tile_skip and has_phantom_n_tiles):
+                        while work_tile.is_valid_tile and work_tile.tile_idx[
+                            1
+                        ] >= Int32(num_ctas_n):
+                            tile_sched.advance_to_next_work()
+                            work_tile = tile_sched.get_current_work()
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
@@ -5116,6 +5439,8 @@ class DenseGemmKernel:
             - epi_bytes
         ) // (ab_bytes_per_stage + sf_bytes_per_stage)
         ab_stage = max(minimum_ab_stage, min(raw_ab_stage, 4))
+        if tile_shape_mnk[0] == 16 and tile_shape_mnk[1] == 64 and occupancy == 1:
+            ab_stage = max(minimum_ab_stage, min(raw_ab_stage, 6))
         if tile_shape_mnk[0] in (16, 64) and tile_shape_mnk[1] == 128:
             ab_stage = max(minimum_ab_stage, min(raw_ab_stage, 5))
         if b_packed:
@@ -5276,22 +5601,51 @@ class DenseGemmKernel:
         mxfp8: bool = False,
         preserve_raster: bool = False,
         native_nvfp4: bool = False,
+        batch_l=None,
+        swizzle_cap: int = 16,
+        exact_swizzle: bool = True,
+        swap_ab: bool = False,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
-        num_ctas_mnl = gc[(0, (None, None, None))].shape
+        c_ctas_mnl = gc[(0, (None, None, None))].shape
+        num_ctas_mnl = (
+            c_ctas_mnl[0],
+            c_ctas_mnl[1],
+            batch_l if batch_l is not None else c_ctas_mnl[2],
+        )
         cluster_shape_mnl = (1, 1, 1)
+        static_ctas_n = isinstance(num_ctas_mnl[1], int) and not swap_ab
         swizzle_size = (
             16
-            if tile_shape_mnk == (128, 128, 64)
+            if static_ctas_n
+            and tile_shape_mnk == (128, 128, 64)
             and (not large_m_unroll or (mxfp8 and preserve_raster))
             else 1
         )
-        if mxfp8 and swizzle_size == 16 and num_ctas_mnl[1] % 16 == 8:
-            swizzle_size = 8
+        if static_ctas_n and mxfp8 and swizzle_size == 16 and exact_swizzle:
+            swizzle_size = _largest_pow2_divisor(num_ctas_mnl[1], swizzle_cap)
+        elif static_ctas_n:
+            if mxfp8 and swizzle_size > 1:
+                # Never pad N-tiles across a swizzle boundary that does not divide
+                # num_ctas_n (e.g. N=1152 -> 9 tiles or N=1792 -> 14 tiles); padding
+                # up to 16 creates empty virtual scheduler slots and up to 2x SM
+                # load imbalance. Pick the largest power-of-2 divisor <= swizzle_size.
+                if swizzle_size >= 16 and num_ctas_mnl[1] % 16 == 0:
+                    swizzle_size = 16
+                elif swizzle_size >= 8 and num_ctas_mnl[1] % 8 == 0:
+                    swizzle_size = 8
+                elif swizzle_size >= 4 and num_ctas_mnl[1] % 4 == 0:
+                    swizzle_size = 4
+                elif swizzle_size >= 2 and num_ctas_mnl[1] % 2 == 0:
+                    swizzle_size = 2
+                else:
+                    swizzle_size = 1
         if cutlass.const_expr(
-            native_nvfp4
+            static_ctas_n
+            and native_nvfp4
             and tile_shape_mnk in ((128, 128, 128), (128, 128, 256))
+            and isinstance(c.shape[1], int)
             and c.shape[1] % 1024 == 0
         ):
             swizzle_size = 8
@@ -5302,7 +5656,7 @@ class DenseGemmKernel:
         )
         if cutlass.const_expr(split_k_slices > 1 or split_k_all_m):
             grid = (
-                num_ctas_mnl[0] if split_k_all_m else 1,
+                num_ctas_mnl[0] * num_ctas_mnl[2],
                 split_k_slices,
                 num_ctas_mnl[1],
             )
@@ -5390,6 +5744,8 @@ class DenseGemmKernel:
                 and (
                     mma_tiler_mn
                     in ((16, 64), (16, 128), (32, 64), (32, 128), (64, 64), (64, 128))
+                    or weight_only == "nvfp4"
+                    and mma_tiler_mn == (128, 128)
                     or weight_only in ("mxfp8", "q8_0")
                     and mma_tiler_mn == (16, 32)
                     or weight_only in BLOCK_CODECS
@@ -5447,6 +5803,16 @@ class DenseGemmKernel:
                 (32, 128),
             ):
                 if mma_check_mn[0] % 64 != 0 or mma_check_mn[1] % 64 != 0:
+                    return False
+            if mma_check_mn[0] > 128 or mma_check_mn[1] > 128:
+                if not (
+                    ab_dtype == cutlass.Float8E4M3FN
+                    and sf_vec_size == 32
+                    and not block_fp8
+                    and not swap_ab
+                    and load_path == "tma"
+                    and mma_tiler_mn == (128, 256)
+                ):
                     return False
         elif ab_dtype == cutlass.Float4E2M1FN:
             small_nvfp4 = (

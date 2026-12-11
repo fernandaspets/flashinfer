@@ -87,24 +87,21 @@ class _State:
     def run(self, binding, prepared):
         if self.operation != "hash":
             raise ValueError("lookup plan cannot run Engram hash")
-        compress, requests, hashes = self.programs
+        compress_req, hashes = self.programs
         if prepared:
-            compress[(prepared, 1, 1)](
+            blocks = (prepared + 127) // 128
+            compress_req[(blocks, 1, 1)](
                 binding.token_ids,
                 binding.token_mask,
                 self.token_map,
-                binding.num_tokens,
-                binding.compressed,
-                self.caps.vocab_size,
-            )
-            requests[(prepared, 1, 1)](
                 binding.query_start_loc,
                 binding.num_seqs,
                 binding.num_tokens,
+                binding.compressed,
                 binding.request_ids,
-                self.caps.max_tokens,
+                prepared,
             )
-            hashes[(prepared, 24, 1)](
+            hashes[(prepared, 1, 1)](
                 binding.compressed,
                 binding.query_start_loc,
                 binding.request_slots,
@@ -115,15 +112,15 @@ class _State:
                 self.primes,
                 self.offsets,
                 binding.hash_ids,
-                self.pad_id,
             )
         return binding.hash_ids
 
     def run_lookup(self, binding, prepared, *, clear_tail):
         if self.operation != "lookup":
             raise ValueError("hash plan cannot run Engram lookup")
-        if prepared:
-            self.programs[0][(prepared, 24, 1)](
+        grid_t = self.caps.max_tokens if clear_tail else prepared
+        if grid_t:
+            self.programs[0][(grid_t, 24, 1)](
                 binding.weight,
                 binding.scale_bytes,
                 binding.hash_ids,
@@ -131,8 +128,6 @@ class _State:
                 binding.out,
                 prepared,
             )
-        if clear_tail and prepared < self.caps.max_tokens:
-            binding.out[prepared:].zero_()
         return binding.out
 
 

@@ -346,7 +346,7 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     assert grouped_woa_auto_dsmem(0, 2, 512, 4096, 8, 4, 4) is True
     assert grouped_woa_auto_dsmem(0, 1, 512, 4096, 8, 8, 4) is False
 
-    # 3. BF16 TC-GEMV auto gating: split_k == 2 or (split_k == 4 and max_rows <= 8), single cluster wave.
+    # 3. BF16 TC-GEMV auto gating: split_k == 2 or (split_k == 4 and max_rows <= 16), single cluster wave.
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     captured_tc: list[bool] = []
     monkeypatch.setattr(
@@ -358,12 +358,24 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     compile_tc_projection(0, 4, 4, 384, 5120, "float32")
     compile_tc_projection(0, 8, 4, 384, 5120, "float32")
     compile_tc_projection(0, 16, 4, 384, 5120, "float32")
+    compile_tc_projection(0, 24, 4, 384, 5120, "float32")
     compile_tc_projection(0, 4, 8, 384, 5120, "float32")
     compile_tc_projection(0, 8, 4, 1536, 5120, "bfloat16")  # 96 blocks > 94 -> False
     compile_tc_projection(0, 32, 2, 2048, 5120, "bfloat16")  # 128 blocks <= 188 -> True
     compile_tc_projection(0, 16, 4, 384, 5120, "float32", use_dsmem=True)
     compile_tc_projection(0, 4, 2, 384, 5120, "float32", use_dsmem=False)
-    assert captured_tc == [True, True, True, False, False, False, True, True, False]
+    assert captured_tc == [
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+        True,
+        True,
+        False,
+    ]
 
     # 4. DualBf16TCGemvKernel auto gating:
     captured_dual: list[bool] = []

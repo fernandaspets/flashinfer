@@ -9538,7 +9538,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         # writing quantized MXFP8 rows + block scales directly from MLA prefill.
         # v12: synchronize active producer warps with sync_warp around
         # per-warp leader mbarrier_arrive_and_expect_tx and bulk TMA copies.
-        12,
+        # v13: single-pass DSV4.1 BF16 gather with pow2 page-size shifts in io_mg.
+        13,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

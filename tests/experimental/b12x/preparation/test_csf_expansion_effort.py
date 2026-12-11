@@ -32,13 +32,22 @@ def test_nested_candidates_and_heuristic_default(routes):
             assert configs == {default}
         candidates.append(configs)
     assert candidates[0] <= candidates[1] < candidates[2]
-    assert {c.groups_per_task for c in candidates[2] - candidates[1]} == {1, 64}
-    if 384 < routes < 6144:
-        assert (len(candidates[1]), len(candidates[2])) == (20, 28)
-    elif 64 <= routes <= 384:
-        assert (len(candidates[1]), len(candidates[2])) == (30, 42)
+    if routes >= 16 * 384:
+        assert {c.groups_per_task for c in candidates[2] - candidates[1]} == {
+            1,
+            2,
+            4,
+            64,
+        }
+        assert (len(candidates[1]), len(candidates[2])) == (6, 14)
     else:
-        assert (len(candidates[1]), len(candidates[2])) == (10, 14)
+        assert {c.groups_per_task for c in candidates[2] - candidates[1]} == {1, 64}
+        if 384 < routes < 6144:
+            assert (len(candidates[1]), len(candidates[2])) == (20, 28)
+        elif 64 <= routes <= 384:
+            assert (len(candidates[1]), len(candidates[2])) == (30, 42)
+        else:
+            assert (len(candidates[1]), len(candidates[2])) == (10, 14)
 
 
 def test_above_expert_count_direct_routes_are_never_raced_but_can_be_pinned():
@@ -110,5 +119,5 @@ def test_effort_captured_by_query_and_excluded_from_program_metadata(monkeypatch
             config,
             0,
         )
-    assert len(calls) == 18
-    assert calls[:6] == calls[6:12] == calls[12:]
+    assert len(calls) == 30
+    assert calls[:10] == calls[10:20] == calls[20:]

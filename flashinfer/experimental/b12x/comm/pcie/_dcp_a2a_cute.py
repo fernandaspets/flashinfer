@@ -1909,42 +1909,56 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 )
         else:
             local_tiles = batch * tiles_per_rank
-            # Every rank pushes its segments into each peer's staging in staggered
-            # 1-to-1 peer order and reads only its own staging after the per-block
-            # barrier. Iterating over local_tiles keeps every warp active (avoiding
-            # (world_size - 1) / world_size skipped non-local tiles) while preserving
-            # exact CTA-to-CTA ownership across block_pair_barrier.
+            # Every rank pushes its segments 1-destination-at-a-time in XOR (TP4) /
+            # rotated order so PCIe write-combining runs at full burst speed with
+            # zero 3-to-1 RX incast and 100% warp utilization (no skipped warps).
             own_stage = self._staging_words(staging[self._rank])
             peers = Int64(self._world_size - 1)
+            local_in_base = Int64(local_input.toint())
+            out_base = Int64(output.toint())
 
+            for step in cutlass.range_constexpr(1, self._world_size):
+                peer = (
+                    (self._rank ^ step)
+                    if cutlass.const_expr(self._world_size == 4)
+                    else ((self._rank + step) % self._world_size)
+                )
+                peer_slot = self._rank if self._rank < peer else self._rank - 1
+                peer_stage_base = Int64(self._staging_words(staging[peer]).toint())
+                tile = warp_first
+                while tile < local_tiles:
+                    batch_index = tile // tiles_per_rank
+                    rank_tile = tile - batch_index * tiles_per_rank
+                    pack = rank_tile * Int32(32) + lane
+                    if pack < local_packs:
+                        source_pack = Int64(batch_index) * Int64(local_packs) + Int64(
+                            pack
+                        )
+                        staged_pack = (
+                            Int64(batch_index) * peers + Int64(peer_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        vals = ld_global_v4_u32(local_in_base + source_pack * Int64(16))
+                        st_global_v4_u32(
+                            peer_stage_base + staged_pack * Int64(16), *vals
+                        )
+                    tile += warp_stride
+
+            # Copy own local shard into output before entering barrier. There is
+            # no cross-warp/CTA barrier after the peer-push loop above, so alias
+            # safety relies on the host disjointness guard in
+            # PCIeDCPA2A._all_gather_heads_on_device (pcie_dcp_a2a.py:1176-1180).
             tile = warp_first
             while tile < local_tiles:
                 batch_index = tile // tiles_per_rank
-                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+                rank_tile = tile - batch_index * tiles_per_rank
+                pack = rank_tile * Int32(32) + lane
                 if pack < local_packs:
                     source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                    values = ld_global_v4_u32(
-                        (local_input + source_pack * Int64(4)).toint()
-                    )
-                    own_output_pack = (
+                    output_pack = (
                         Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
                     ) * Int64(local_packs) + Int64(pack)
-                    st_global_v4_u32(
-                        (output + own_output_pack * Int64(4)).toint(), *values
-                    )
-                    for peer_offset in cutlass.range_constexpr(1, self._world_size):
-                        peer = (self._rank + peer_offset) % self._world_size
-                        staged_pack = (
-                            Int64(batch_index) * peers
-                            + Int64(self._rank if self._rank < peer else self._rank - 1)
-                        ) * Int64(local_packs) + Int64(pack)
-                        st_global_v4_u32(
-                            (
-                                self._staging_words(staging[peer])
-                                + staged_pack * Int64(4)
-                            ).toint(),
-                            *values,
-                        )
+                    vals = ld_global_v4_u32(local_in_base + source_pack * Int64(16))
+                    st_global_v4_u32(out_base + output_pack * Int64(16), *vals)
                 tile += warp_stride
 
             block_pair_barrier(
@@ -1959,27 +1973,28 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 _membar_sys()
             cute.arch.sync_threads()
 
-            tile = warp_first
-            while tile < local_tiles:
-                batch_index = tile // tiles_per_rank
-                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
-                if pack < local_packs:
-                    for peer_offset in cutlass.range_constexpr(1, self._world_size):
-                        source = (self._rank + peer_offset) % self._world_size
+            # Read only the W-1 remote peers from local staging with L1-bypassing .cg.
+            own_stage_base = Int64(own_stage.toint())
+            for step in cutlass.range_constexpr(1, self._world_size):
+                source = (self._rank + step) % self._world_size
+                source_slot = source if source < self._rank else source - 1
+                tile = warp_first
+                while tile < local_tiles:
+                    batch_index = tile // tiles_per_rank
+                    rank_tile = tile - batch_index * tiles_per_rank
+                    pack = rank_tile * Int32(32) + lane
+                    if pack < local_packs:
                         staged_pack = (
-                            Int64(batch_index) * peers
-                            + Int64(source if source < self._rank else source - 1)
+                            Int64(batch_index) * peers + Int64(source_slot)
                         ) * Int64(local_packs) + Int64(pack)
                         output_pack = (
                             Int64(batch_index) * Int64(self._world_size) + Int64(source)
                         ) * Int64(local_packs) + Int64(pack)
-                        values = ld_global_cg_v4_u32(
-                            (own_stage + staged_pack * Int64(4)).toint()
+                        vals = ld_global_cg_v4_u32(
+                            own_stage_base + staged_pack * Int64(16)
                         )
-                        st_global_v4_u32(
-                            (output + output_pack * Int64(4)).toint(), *values
-                        )
-                tile += warp_stride
+                        st_global_v4_u32(out_base + output_pack * Int64(16), *vals)
+                    tile += warp_stride
 
         if cutlass.const_expr(self._device_slot_selection):
             cute.arch.sync_threads()
@@ -3324,7 +3339,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            18,
+            19,
             key,
             labels=(
                 "world_size",

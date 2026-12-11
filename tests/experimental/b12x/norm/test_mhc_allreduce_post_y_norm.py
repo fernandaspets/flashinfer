@@ -435,7 +435,7 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
 
     device = torch.device("cuda", torch.cuda.current_device())
     ordinal = int(device.index or 0)
-    assert CLUSTER_AR_MHC_MAX_TOKENS == 256
+    assert CLUSTER_AR_MHC_MAX_TOKENS == 4096
     assert _split_lagged_mod._CLUSTER_AR_MHC_MAX_ROW_BLOCKS == 128
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
     required_sms = max(
@@ -760,12 +760,12 @@ def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch)
     # Default sizing fits 1..256 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
     for sms in (188, 170):
         sm_holder["count"] = sms
-        for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128, 192, 256):
+        for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128, 192, 256, 512, 2048, 4096):
             assert supports_cluster_allreduce_post_y_norm(
                 dev, m, 5120, torch.bfloat16, 4
             )
         assert not supports_cluster_allreduce_post_y_norm(
-            dev, 257, 5120, torch.bfloat16, 4
+            dev, 4097, 5120, torch.bfloat16, 4
         )
 
     # Under a 120-SM partition: M=32 cs=4 (128 > 120) and M>=128 cs=1 (128 > 120) are rejected.

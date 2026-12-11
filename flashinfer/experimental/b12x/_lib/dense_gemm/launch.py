@@ -42,6 +42,8 @@ from b12x._lib.dense_gemm.config import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16,
     _reduce_split_k4_bf16,
+    _reduce_split_k5_bf16,
+    _reduce_split_k8_bf16,
 )
 
 
@@ -81,6 +83,8 @@ def _dense_gemm_launch_flat(
     alpha_is_one: bool,
     target_occupancy_override: Optional[int],
     stream_int: Optional[int],
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> None:
     b_tile_major = b_tensor_gpu.ndim == 5
     policy = _DenseGemmPolicy(
@@ -147,6 +151,8 @@ def _dense_gemm_launch_flat(
             is_mxfp8=ab_dtype == "float8_e4m3fn",
         ),
         target_occupancy_override=target_occupancy_override,
+        swizzle_cap=swizzle_cap,
+        split_k_all_m=split_k_all_m,
     )
     compiled(
         a_tensor_gpu=a_tensor_gpu,
@@ -199,6 +205,8 @@ def _dense_gemm_launch_op(
     alpha_is_one: bool,
     target_occupancy_override: Optional[int],
     stream_int: Optional[int],
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> None:
     _dense_gemm_launch_flat(
         a_tensor_gpu,
@@ -236,6 +244,8 @@ def _dense_gemm_launch_op(
         alpha_is_one,
         target_occupancy_override,
         stream_int,
+        swizzle_cap,
+        split_k_all_m,
     )
 
 
@@ -276,6 +286,8 @@ def _dense_gemm_launch_fake(
     alpha_is_one: bool,
     target_occupancy_override: Optional[int],
     stream_int: Optional[int],
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> None:
     return None
 
@@ -319,6 +331,8 @@ def _dense_gemm_launch_functional_op(
     sfb_k_reuse: bool,
     alpha_is_one: bool,
     stream_int: Optional[int],
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> torch.Tensor:
     m = int(a_tensor_gpu.shape[0])
     out = _empty_dense_gemm_output(
@@ -334,7 +348,7 @@ def _dense_gemm_launch_functional_op(
         out.zero_()
     elif split_k_output:
         split_storage = torch.empty(
-            (split_k_slices, m, n),
+            (l * split_k_slices, m, n),
             dtype=torch.float32,
             device=a_tensor_gpu.device,
         )
@@ -378,14 +392,20 @@ def _dense_gemm_launch_functional_op(
         alpha_is_one,
         None,
         stream_int,
+        swizzle_cap,
+        split_k_all_m,
     )
     if split_k_output and not split_k_atomic_bf16:
         if split_k_slices == 2:
-            _reduce_split_k2_bf16(c_tensor_gpu, out, m=m, n=n)
+            _reduce_split_k2_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
         elif split_k_slices == 4:
-            _reduce_split_k4_bf16(c_tensor_gpu, out, m=m, n=n)
+            _reduce_split_k4_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
+        elif split_k_slices == 5:
+            _reduce_split_k5_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
+        elif split_k_slices == 8:
+            _reduce_split_k8_bf16(c_tensor_gpu, out, m=m, n=n, l=l)
         else:
-            raise ValueError("FP32 split-K reduction requires two or four slices")
+            raise ValueError("FP32 split-K reduction requires 2, 4, 5, or 8 slices")
     return out
 
 
@@ -425,6 +445,8 @@ def _dense_gemm_launch_functional_fake(
     sfb_k_reuse: bool,
     alpha_is_one: bool,
     stream_int: Optional[int],
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> torch.Tensor:
     del (
         b_tensor_gpu,
@@ -457,6 +479,8 @@ def _dense_gemm_launch_functional_fake(
         sfb_k_reuse,
         alpha_is_one,
         stream_int,
+        swizzle_cap,
+        split_k_all_m,
     )
     return _empty_dense_gemm_output(
         int(a_tensor_gpu.shape[0]),

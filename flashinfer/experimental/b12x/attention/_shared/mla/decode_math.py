@@ -66,10 +66,14 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.packed import (
     byte_perm,
+    e4m3x4_to_bf16x2_quad_sm120,
     half2_mul,
+    mxfp8_dual_pair_word_scales_to_bf16x2_sm120,
     mxfp8_pair_to_bf16x2_sm120,
+    nvfp4_dual_pair_word_scales_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
+    ue8m0x4_to_bf16x2_quad_sm120,
 )
 from b12x._lib.intrinsics.conversion import (
     cvt_f32_to_e4m3,
@@ -1134,23 +1138,40 @@ def s1_qk_dsv41_source_decode(
             sc_words = (sw0, sw1, sw2, sw3)
             lane_data_base = row_addr + tid * Int32(2)
             for blk in cutlass.range_constexpr(num_scales):
-                for ks in cutlass.range_constexpr(quant_tile // 16):
-                    ko_imm = blk * quant_tile + ks * 16
-                    scale_idx = blk * 2 + (ks // 2)
-                    scale_byte = _extract_u8(sc_words[scale_idx // 4], scale_idx % 4)
-                    p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
-                    p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale_byte, swa=True)
-                    if not valid:
-                        b0 = Uint32(0)
-                        b1 = Uint32(0)
-                    a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
-                        Int32(ko_imm) + a_col
-                    ) * Int32(2)
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_bf16_base_addr + a_byte)
-                    q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
-                        q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                if cutlass.const_expr(quant_tile == 64 and (blk % 2) == 0):
+                    sf0, sf1, sf2, sf3 = ue8m0x4_to_bf16x2_quad_sm120(
+                        sc_words[blk // 2]
                     )
+                    swa_quad = (sf0, sf1, sf2, sf3)
+                for ks_pair in cutlass.range_constexpr(quant_tile // 32):
+                    if cutlass.const_expr(quant_tile == 64):
+                        factors = swa_quad[(blk % 2) * 2 + ks_pair]
+                    else:
+                        scale_idx = blk * 2 + ks_pair
+                        scale_byte = _extract_u8(
+                            sc_words[scale_idx // 4], scale_idx % 4
+                        )
+                        factors = _scale_u8_to_bf16x2_sm120(scale_byte, swa=True)
+                    for sub in cutlass.range_constexpr(2):
+                        ks = ks_pair * 2 + sub
+                        ko_imm = blk * quant_tile + ks * 16
+                        p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
+                        p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
+                        b0, b1 = _mixed_pairs_to_bf16x2_with_factors_sm120(
+                            p0, p1, factors, swa=True
+                        )
+                        if not valid:
+                            b0 = Uint32(0)
+                            b1 = Uint32(0)
+                        a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                            Int32(ko_imm) + a_col
+                        ) * Int32(2)
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                            q_nope_bf16_base_addr + a_byte
+                        )
+                        q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
+                            q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                        )
         else:
             sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
             sw4, sw5, sw6, sw7 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
@@ -1160,13 +1181,23 @@ def s1_qk_dsv41_source_decode(
             sc_words = (sw0, sw1, sw2, sw3, sw4, sw5, sw6, sw7)
             lane_data_base = row_addr + tid
             for blk in cutlass.range_constexpr(num_scales):
+                if cutlass.const_expr(quant_tile == 64):
+                    ef0, ef1, ef2, ef3 = e4m3x4_to_bf16x2_quad_sm120(sc_words[blk])
+                    nvfp4_quad = (ef0, ef1, ef2, ef3)
                 for ks in cutlass.range_constexpr(quant_tile // 16):
                     ko_imm = blk * quant_tile + ks * 16
                     byte_imm = blk * 32 + ks * 8
-                    scale_byte = _extract_u8(sc_words[blk], ks)
                     p0 = ld_shared_u8_offset(lane_data_base, byte_imm)
                     p1 = ld_shared_u8_offset(lane_data_base, byte_imm + 4)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale_byte, swa=False)
+                    if cutlass.const_expr(quant_tile == 64):
+                        b0, b1 = _mixed_pairs_to_bf16x2_with_factors_sm120(
+                            p0, p1, nvfp4_quad[ks], swa=False
+                        )
+                    else:
+                        scale_byte = _extract_u8(sc_words[blk], ks)
+                        b0, b1 = _mixed_pairs_to_bf16x2_sm120(
+                            p0, p1, scale_byte, swa=False
+                        )
                     if not valid:
                         b0 = Uint32(0)
                         b1 = Uint32(0)
@@ -1881,6 +1912,85 @@ def _mixed_pairs_to_bf16x2_sm120(
     )
 
 
+@dsl_user_op
+def _scale_u8_to_bf16x2_sm120(
+    scale: Uint32,
+    *,
+    swa: bool,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Convert one UE8M0 (SWA) or E4M3 (NVFP4) scale byte into duplicated bf16x2 factors."""
+    scale_type = "ue8m0x2" if swa else "e4m3x2"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(scale).ir_value(loc=loc, ip=ip)],
+            f"""
+            {{
+                .reg .b16 sf;
+                .reg .b32 sf_pair;
+                shl.b32 sf_pair, $1, 8;
+                or.b32 sf_pair, $1, sf_pair;
+                cvt.u16.u32 sf, sf_pair;
+                cvt.rn.bf16x2.{scale_type} $0, sf;
+            }}
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _mixed_pairs_to_bf16x2_with_factors_sm120(
+    packed0: Uint32,
+    packed1: Uint32,
+    factors: Uint32,
+    *,
+    swa: bool,
+    loc=None,
+    ip=None,
+):
+    """Decode two pairs using pre-converted bf16x2 scale factors (bit-exact with _mixed_pairs_to_bf16x2_sm120)."""
+    value_type = "e4m3x2" if swa else "e2m1x2"
+    source_bits = 16 if swa else 8
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [
+            Uint32(packed0).ir_value(loc=loc, ip=ip),
+            Uint32(packed1).ir_value(loc=loc, ip=ip),
+            Uint32(factors).ir_value(loc=loc, ip=ip),
+        ],
+        f"""
+        {{
+            .reg .b{source_bits} q0, q1;
+            .reg .b32 v0, v1;
+            cvt.u{source_bits}.u32 q0, $2;
+            cvt.u{source_bits}.u32 q1, $3;
+            cvt.rn.bf16x2.{value_type} v0, q0;
+            cvt.rn.bf16x2.{value_type} v1, q1;
+            mul.bf16x2 $0, v0, $4;
+            mul.bf16x2 $1, v1, $4;
+        }}
+        """,
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _dsv41_qk_bfloat2x2_source(
     base: Int32,
@@ -2036,6 +2146,27 @@ def _nvfp4_pair_bfloat2(
 
 
 @cute.jit
+def _f16x2_to_e4m3x2_u16_zext(scaled_h2: Uint32) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [scaled_h2.ir_value()],
+            """
+            {
+                .reg .b16 out;
+                cvt.rn.satfinite.e4m3x2.f16x2 out, $1;
+                cvt.u32.u16 $0, out;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@cute.jit
 def s0_normalize_dsv41_kv_to_fp8(
     kv_base_addr: Int32,
     ratio_base_addr: Int32,
@@ -2052,70 +2183,110 @@ def s0_normalize_dsv41_kv_to_fp8(
     The IO producer owns the native-scale reduction and publishes one FP16
     native-to-canonical ratio for every original 16-dimensional group in the
     row sidecar.  This consumer only applies those already-rounded ratios.
+    Each lane owns one 16-element group (1 ratio, 1x v4_u32 / v2_u32 SMEM op,
+    and 1 single sync_warp() per indexed row instead of 16).
     """
     for row_iter in cutlass.range(bi // math_warps, unroll=1):
         entry = warp_id + Int32(row_iter * math_warps)
         row = kv_base_addr + entry * Int32(kv_smem_stride)
         ratio_row = ratio_base_addr + entry * Int32(ratio_smem_stride)
         tag = ld_shared_u32(row + Int32(528)).to(Int32)
-        if tag == Int32(1):
-            for blk in cutlass.range_constexpr(8):
-                dim = Int32(blk * 64) + lane * Int32(2)
-                ratio = _ld_u16_zext(ratio_row, (dim // Int32(16)) * Int32(2))
+        if cutlass.const_expr(kv_smem_stride % 16 == 0):
+            if tag == Int32(1):
+                ratio = _ld_u16_zext(ratio_row, lane * Int32(2))
                 if ratio != Uint32(0x3C00):
-                    native_h2 = _cvt_e4m3x2_to_f16x2(_ld_u16_zext(row, dim))
+                    ratio_h2 = ratio | (ratio << Uint32(16))
+                    w0, w1, w2, w3 = ld_shared_v4_u32(row + lane * Int32(16))
+                    ws = (w0, w1, w2, w3)
+                    out_w = []
+                    for j in cutlass.range_constexpr(4):
+                        wj = ws[j]
+                        lo_h2 = half2_mul(
+                            _cvt_e4m3x2_to_f16x2(wj & Uint32(0xFFFF)), ratio_h2
+                        )
+                        hi_h2 = half2_mul(
+                            _cvt_e4m3x2_to_f16x2(wj >> Uint32(16)), ratio_h2
+                        )
+                        enc_lo = _f16x2_to_e4m3x2_u16_zext(lo_h2)
+                        enc_hi = _f16x2_to_e4m3x2_u16_zext(hi_h2)
+                        out_w.append(enc_lo | (enc_hi << Uint32(16)))
+                    st_shared_v4_u32(
+                        row + lane * Int32(16), out_w[0], out_w[1], out_w[2], out_w[3]
+                    )
+            elif tag == Int32(0):
+                ratio = _ld_u16_zext(ratio_row, lane * Int32(2))
+                ratio_h2 = ratio | (ratio << Uint32(16))
+                fp4_lo, fp4_hi = ld_shared_v2_u32(row + lane * Int32(8))
+                # Single warp sync ensures all 32 lanes finished reading bytes
+                # [0, 256) before any lane expands into [0, 512).
+                cute.arch.sync_warp()
+                b0 = fp4_lo & Uint32(0xFF)
+                b1 = (fp4_lo >> Uint32(8)) & Uint32(0xFF)
+                b2 = (fp4_lo >> Uint32(16)) & Uint32(0xFF)
+                b3 = fp4_lo >> Uint32(24)
+                b4 = fp4_hi & Uint32(0xFF)
+                b5 = (fp4_hi >> Uint32(8)) & Uint32(0xFF)
+                b6 = (fp4_hi >> Uint32(16)) & Uint32(0xFF)
+                b7 = fp4_hi >> Uint32(24)
+                o0 = _f16x2_to_e4m3x2_u16_zext(
+                    half2_mul(fp4_decode_2(b0), ratio_h2)
+                ) | (
+                    _f16x2_to_e4m3x2_u16_zext(half2_mul(fp4_decode_2(b1), ratio_h2))
+                    << Uint32(16)
+                )
+                o1 = _f16x2_to_e4m3x2_u16_zext(
+                    half2_mul(fp4_decode_2(b2), ratio_h2)
+                ) | (
+                    _f16x2_to_e4m3x2_u16_zext(half2_mul(fp4_decode_2(b3), ratio_h2))
+                    << Uint32(16)
+                )
+                o2 = _f16x2_to_e4m3x2_u16_zext(
+                    half2_mul(fp4_decode_2(b4), ratio_h2)
+                ) | (
+                    _f16x2_to_e4m3x2_u16_zext(half2_mul(fp4_decode_2(b5), ratio_h2))
+                    << Uint32(16)
+                )
+                o3 = _f16x2_to_e4m3x2_u16_zext(
+                    half2_mul(fp4_decode_2(b6), ratio_h2)
+                ) | (
+                    _f16x2_to_e4m3x2_u16_zext(half2_mul(fp4_decode_2(b7), ratio_h2))
+                    << Uint32(16)
+                )
+                st_shared_v4_u32(row + lane * Int32(16), o0, o1, o2, o3)
+            else:
+                st_shared_v4_u32(
+                    row + lane * Int32(16),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+        else:
+            if tag == Int32(1):
+                for blk in cutlass.range_constexpr(8):
+                    dim = Int32(blk * 64) + lane * Int32(2)
+                    ratio = _ld_u16_zext(ratio_row, (dim // Int32(16)) * Int32(2))
+                    if ratio != Uint32(0x3C00):
+                        native_h2 = _cvt_e4m3x2_to_f16x2(_ld_u16_zext(row, dim))
+                        ratio_h2 = ratio | (ratio << Uint32(16))
+                        scaled_h2 = half2_mul(native_h2, ratio_h2)
+                        encoded = _f16x2_to_e4m3x2_u16_zext(scaled_h2)
+                        _st_shared_u16(row + dim, encoded)
+            elif tag == Int32(0):
+                for rev in cutlass.range_constexpr(8):
+                    blk = 7 - rev
+                    dim = Int32(blk * 64) + lane * Int32(2)
+                    ratio = _ld_u16_zext(ratio_row, (dim // Int32(16)) * Int32(2))
+                    native_h2 = fp4_decode_2(_ld_u8_zext(row, dim // Int32(2)))
                     ratio_h2 = ratio | (ratio << Uint32(16))
                     scaled_h2 = half2_mul(native_h2, ratio_h2)
-                    encoded = Uint32(
-                        llvm.inline_asm(
-                            T.i32(),
-                            [scaled_h2.ir_value()],
-                            """
-                            {
-                                .reg .b16 out;
-                                cvt.rn.satfinite.e4m3x2.f16x2 out, $1;
-                                cvt.u32.u16 $0, out;
-                            }
-                            """,
-                            "=r,r",
-                            has_side_effects=False,
-                            is_align_stack=False,
-                            asm_dialect=llvm.AsmDialect.AD_ATT,
-                        )
-                    )
+                    encoded = _f16x2_to_e4m3x2_u16_zext(scaled_h2)
+                    cute.arch.sync_warp()
                     _st_shared_u16(row + dim, encoded)
-        elif tag == Int32(0):
-            # Descending expansion cannot clobber a later FP4 source block.
-            for rev in cutlass.range_constexpr(8):
-                blk = 7 - rev
-                dim = Int32(blk * 64) + lane * Int32(2)
-                ratio = _ld_u16_zext(ratio_row, (dim // Int32(16)) * Int32(2))
-                native_h2 = fp4_decode_2(_ld_u8_zext(row, dim // Int32(2)))
-                ratio_h2 = ratio | (ratio << Uint32(16))
-                scaled_h2 = half2_mul(native_h2, ratio_h2)
-                encoded = Uint32(
-                    llvm.inline_asm(
-                        T.i32(),
-                        [scaled_h2.ir_value()],
-                        """
-                        {
-                            .reg .b16 out;
-                            cvt.rn.satfinite.e4m3x2.f16x2 out, $1;
-                            cvt.u32.u16 $0, out;
-                        }
-                        """,
-                        "=r,r",
-                        has_side_effects=False,
-                        is_align_stack=False,
-                        asm_dialect=llvm.AsmDialect.AD_ATT,
-                    )
-                )
-                cute.arch.sync_warp()
-                _st_shared_u16(row + dim, encoded)
-                cute.arch.sync_warp()
-        else:
-            for blk in cutlass.range_constexpr(8):
-                _st_shared_u16(row + Int32(blk * 64) + lane * Int32(2), Uint32(0))
+                    cute.arch.sync_warp()
+            else:
+                for blk in cutlass.range_constexpr(8):
+                    _st_shared_u16(row + Int32(blk * 64) + lane * Int32(2), Uint32(0))
 
 
 @cute.jit
@@ -2503,35 +2674,32 @@ def s5_fill_sm_p_full(
     hpb: cutlass.Constexpr,  # 16
     num_threads: cutlass.Constexpr,  # 256
     barrier_id: cutlass.Constexpr,
+    zero_w_head_sc: cutlass.Constexpr = True,
 ):
-    """S5: store warp-rescaled P (bf16) to sm_p_full; zero w_head_sc. The caller
+    """S5: store warp-rescaled P (bf16) to sm_p_full; optionally zero w_head_sc. The caller
     barriers AFTER this so S6/S6b read coherent sm_p_full / w_head_sc."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     cand_col_base = warp_id * Int32(8)  # ENTRIES_PER_WARP = 8 (DSV4_QK_N_TILES=1)
     c0 = cand_col_base + tid * Int32(2)
-    c1 = c0 + Int32(1)
-    # sm_p_full[head][cand] bf16.
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (gid * Int32(sm_p_stride) + c0) * Int32(2), w_pre[0]
+    # sm_p_full[head][cand] bf16: c0 is always even and sm_p_stride is even -> 4B-aligned bf16x2.
+    st_shared_bf16x2_from_f32(
+        sm_p_full_addr + (gid * Int32(sm_p_stride) + c0) * Int32(2),
+        w_pre[0],
+        w_pre[1],
     )
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (gid * Int32(sm_p_stride) + c1) * Int32(2), w_pre[1]
-    )
-    st_shared_bf16_from_f32(
+    st_shared_bf16x2_from_f32(
         sm_p_full_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c0) * Int32(2),
         w_pre[2],
-    )
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c1) * Int32(2),
         w_pre[3],
     )
 
-    # zero-init w_head_sc (cooperative; covered by the caller's barrier).
-    i = tid_flat
-    while i < Int32(n_v_chunks * hpb):
-        w_head_sc_view[i] = Float32(0.0)
-        i += Int32(num_threads)
+    if cutlass.const_expr(zero_w_head_sc):
+        # zero-init w_head_sc (cooperative; covered by the caller's barrier).
+        i = tid_flat
+        while i < Int32(n_v_chunks * hpb):
+            w_head_sc_view[i] = Float32(0.0)
+            i += Int32(num_threads)
 
 
 # =============================================================================
@@ -3131,6 +3299,14 @@ def s6_xv_dsv41_source_decode(
         scale_row_base = row0_base + (warp_id >> Int32(1))
 
     if not none_valid:
+        # Hoist the BI/16=4 sm_p_full ldmatrix fragments once outside the V-chunk
+        # loop (8x fewer ldmatrix instructions while preserving exact per-vc
+        # xv=0; for ks: mma; acc += xv FP32 accumulation order -> 0-ULP exact).
+        p_frags = []
+        for ks_p in cutlass.range_constexpr(bi // 16):
+            a_byte = (a_row * Int32(p_stride) + (Int32(ks_p * 16) + a_col)) * Int32(2)
+            p_frags.append(ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte))
+        dual_byte_sel = Uint32(0x0040)
         for vc in cutlass.range_constexpr(n_v_chunks):
             for nt in cutlass.range_constexpr(nt_per_warp_xv):
                 xv0 = Float32(0.0)
@@ -3146,19 +3322,21 @@ def s6_xv_dsv41_source_decode(
                         s_imm = 512 + (vc * v_chunk + nt * n_warps * 8) // 32
                         p0 = ld_shared_u16_offset(data_row_base, r0_imm + d_imm)
                         sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
-                        pair0 = mxfp8_pair_to_bf16x2_sm120(p0, sc0)
                         p8 = ld_shared_u16_offset(data_row_base, r8_imm + d_imm)
                         sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
-                        pair8 = mxfp8_pair_to_bf16x2_sm120(p8, sc8)
+                        pair0, pair8 = mxfp8_dual_pair_word_scales_to_bf16x2_sm120(
+                            p0, p8, sc0, sc8, dual_byte_sel
+                        )
                     else:
                         d_imm = (vc * v_chunk + nt * n_warps * 8) // 2
                         s_imm = 256 + (vc * v_chunk + nt * n_warps * 8) // 16
                         p0 = ld_shared_u8_offset(data_row_base, r0_imm + d_imm)
                         sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
-                        pair0 = nvfp4_pair_to_bf16x2_sm120(p0, sc0)
                         p8 = ld_shared_u8_offset(data_row_base, r8_imm + d_imm)
                         sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
-                        pair8 = nvfp4_pair_to_bf16x2_sm120(p8, sc8)
+                        pair0, pair8 = nvfp4_dual_pair_word_scales_to_bf16x2_sm120(
+                            p0, p8, sc0, sc8, dual_byte_sel
+                        )
                     if (valid_mask & Uint32(1 << (ks * 2))) == Uint32(0):
                         pair0 = Uint32(0)
                     if (valid_mask & Uint32(1 << (ks * 2 + 1))) == Uint32(0):
@@ -3168,10 +3346,7 @@ def s6_xv_dsv41_source_decode(
                     b0 = byte_perm(pair0, peer0, pair_selector)
                     b1 = byte_perm(pair8, peer8, pair_selector)
 
-                    a_byte = (
-                        a_row * Int32(p_stride) + (Int32(ks * 16) + a_col)
-                    ) * Int32(2)
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
+                    a0, a1, a2, a3 = p_frags[ks]
                     xv0, xv1, xv2, xv3 = mma_m16n8k16_f32_bf16(
                         xv0, xv1, xv2, xv3, a0, a1, a2, a3, b0, b1
                     )
@@ -3392,6 +3567,7 @@ def s6_xv_nope_dsv4_h8_swap_ab(
     barrier_id: cutlass.Constexpr,
     barrier_threads: cutlass.Constexpr = 0,  # barrier width override (0 -> num_threads)
     packed_footer_words: cutlass.Constexpr = False,
+    write_sm_p_full: cutlass.Constexpr = True,
 ):
     """DSV4 H8 PV fed directly by the swapped score fragment.
 
@@ -3412,18 +3588,19 @@ def s6_xv_nope_dsv4_h8_swap_ab(
     cand1 = cand0 + Int32(8)
 
     # Swapped score-fragment ownership -> ordinary [head, candidate] staging.
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand0) * Int32(2), w_pre[0]
-    )
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand0) * Int32(2), w_pre[1]
-    )
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand1) * Int32(2), w_pre[2]
-    )
-    st_shared_bf16_from_f32(
-        sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand1) * Int32(2), w_pre[3]
-    )
+    if cutlass.const_expr(write_sm_p_full):
+        st_shared_bf16_from_f32(
+            sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand0) * Int32(2), w_pre[0]
+        )
+        st_shared_bf16_from_f32(
+            sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand0) * Int32(2), w_pre[1]
+        )
+        st_shared_bf16_from_f32(
+            sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand1) * Int32(2), w_pre[2]
+        )
+        st_shared_bf16_from_f32(
+            sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand1) * Int32(2), w_pre[3]
+        )
 
     i = tid_flat
     while i < Int32(n_v_chunks * hpb):
@@ -3462,14 +3639,23 @@ def s6_xv_nope_dsv4_h8_swap_ab(
         else:
             vsc0 = _vsc(cand0, vc)
             vsc1 = _vsc(cand1, vc)
-        atomic_max_shared_f32(
-            scale_base + (Int32(vc) * Int32(hpb) + head0) * Int32(4),
-            fmax_f32(fabs_f32(w_pre[0] * vsc0), fabs_f32(w_pre[2] * vsc1)),
-        )
-        atomic_max_shared_f32(
-            scale_base + (Int32(vc) * Int32(hpb) + head1) * Int32(4),
-            fmax_f32(fabs_f32(w_pre[1] * vsc0), fabs_f32(w_pre[3] * vsc1)),
-        )
+        m0 = fmax_f32(fabs_f32(w_pre[0] * vsc0), fabs_f32(w_pre[2] * vsc1))
+        m1 = fmax_f32(fabs_f32(w_pre[1] * vsc0), fabs_f32(w_pre[3] * vsc1))
+        m0 = fmax_f32(m0, cute.arch.shuffle_sync_bfly(m0, offset=4))
+        m1 = fmax_f32(m1, cute.arch.shuffle_sync_bfly(m1, offset=4))
+        m0 = fmax_f32(m0, cute.arch.shuffle_sync_bfly(m0, offset=8))
+        m1 = fmax_f32(m1, cute.arch.shuffle_sync_bfly(m1, offset=8))
+        m0 = fmax_f32(m0, cute.arch.shuffle_sync_bfly(m0, offset=16))
+        m1 = fmax_f32(m1, cute.arch.shuffle_sync_bfly(m1, offset=16))
+        if gid == Int32(0):
+            atomic_max_shared_f32(
+                scale_base + (Int32(vc) * Int32(hpb) + head0) * Int32(4),
+                m0,
+            )
+            atomic_max_shared_f32(
+                scale_base + (Int32(vc) * Int32(hpb) + head1) * Int32(4),
+                m1,
+            )
     cute.arch.barrier(**bar_kw)
 
     # Lower slots hold the dequant scale; upper slots hold its reciprocal.
@@ -3484,17 +3670,10 @@ def s6_xv_nope_dsv4_h8_swap_ab(
         i += Int32(num_threads)
     cute.arch.barrier(**bar_kw)
 
-    quant_footer0_lo = Uint32(0)
-    quant_footer0_hi = Uint32(0)
-    quant_footer1_lo = Uint32(0)
-    quant_footer1_hi = Uint32(0)
-    if cutlass.const_expr(packed_footer_words):
-        quant_footer0_lo, quant_footer0_hi = ld_shared_v2_u32(
-            kv_sc_base_addr + cand0 * Int32(scale_bytes_per_token)
-        )
-        quant_footer1_lo, quant_footer1_hi = ld_shared_v2_u32(
-            kv_sc_base_addr + cand1 * Int32(scale_bytes_per_token)
-        )
+    quant_footer0_lo = max_footer0_lo
+    quant_footer0_hi = max_footer0_hi
+    quant_footer1_lo = max_footer1_lo
+    quant_footer1_hi = max_footer1_hi
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
     a_col = (lane >> Int32(4)) * Int32(16)
     # W columns follow the permuted K axis of _d2_load_b_fp8_perm.
