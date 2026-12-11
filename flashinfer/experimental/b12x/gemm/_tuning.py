@@ -777,7 +777,6 @@ def validate_config(query, config, device):
                 query.in_features,
                 query.expected_m,
                 query.sm_count if query.sm_count is not None else device.sm_count,
-                batch=query.batch,
             )
         )
         if config.tile_k != tile_k:
@@ -898,6 +897,9 @@ def default_config(query, device):
                 swap_ab=p.swap_ab,
                 b_tile_major=p.b_tile_major,
             )
+    default_large_m_unroll = (
+        p.policy.large_m_unroll if fp8 and query.batch == 1 else None
+    )
     return DenseGemmConfig(
         backend="cutedsl",
         tile_m=p.mma_tiler_mn[0],
@@ -908,7 +910,7 @@ def default_config(query, device):
         split_k_slices=p.policy.split_k_slices
         if query.recipe in ("mxfp8", "block_fp8")
         else None,
-        large_m_unroll=p.policy.large_m_unroll if fp8 and query.batch == 1 else None,
+        large_m_unroll=default_large_m_unroll,
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
@@ -927,7 +929,14 @@ def default_config(query, device):
             and not p.swap_ab
         ),
         preserve_raster=(
-            bool(p.policy.preserve_raster)
+            bool(
+                p.policy.preserve_raster
+                and p.mma_tiler_mn in ((128, 128), (128, 256))
+                and p.tile_k == 64
+                and not p.swap_ab
+                and p.policy.split_k_slices == 1
+                and default_large_m_unroll is not False
+            )
             if (query.recipe == "mxfp8" and query.max_rows >= 512)
             else None
         ),

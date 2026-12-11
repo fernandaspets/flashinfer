@@ -218,9 +218,7 @@ def _lower_dense_gemm(
         is_mxfp6 = False
         mma_k = 32
         tile_k = (
-            128
-            if block_fp8
-            else _select_mxfp8_tile_k(m, n, k, expected_m, sm_count, batch=l)
+            128 if block_fp8 else _select_mxfp8_tile_k(m, n, k, expected_m, sm_count)
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
         is_mxfp8 = False
@@ -496,7 +494,6 @@ def _lower_dense_gemm(
                 and l == 1
                 and (n < 64 or output_requires_swapped_store)
             ),
-            batch=l,
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn

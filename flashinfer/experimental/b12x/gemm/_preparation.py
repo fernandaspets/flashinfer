@@ -119,14 +119,10 @@ def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
         and p.prefill_streamk is not False
     ):
         from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-        from b12x._lib.dense_gemm.config import (
-            _prefill_128x256_streamk_enabled,
-            _prefill_128x256_v15_enabled,
-        )
+        from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
 
-        if _prefill_128x256_v15_enabled() and (
-            p.prefill_streamk is True or _prefill_128x256_streamk_enabled()
-        ):
+        use_sk, _ = resolve_prefill_128x256_flags(p)
+        if use_sk:
             sk_bytes = streamk_required_bytes(
                 p.m,
                 p.n,
@@ -199,7 +195,10 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
     def memory(config, device):
         p = lower(config, device)
         needed = _split_k_elements(
-            p, allow_streamk_scratch=(query.workspace_form == "provided")
+            p,
+            allow_streamk_scratch=(
+                query.workspace_form == "provided" or p.prefill_streamk is True
+            ),
         )
         scratch = ()
         if query.workspace_form == "provided" and needed:
@@ -251,7 +250,9 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
         core = _materialize_dense(p, resolved_device)
         workspace = None
         if query.workspace_form == "owned":
-            needed = _split_k_elements(p)
+            needed = _split_k_elements(
+                p, allow_streamk_scratch=(p.prefill_streamk is True)
+            )
             if needed:
                 existing = current_prepared_state()
                 previous = None if existing is None else existing.workspace
