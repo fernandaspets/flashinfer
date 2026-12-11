@@ -119,7 +119,25 @@ def _representative(query: CacheWriterQuery, ordinal: int):
     )
 
 
-@program_cache(scope="preparation")
+def _cache_writer_pdl_key(query_payload, ordinal):
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
+
+    query = dict(query_payload)
+    if (
+        not query.get("snapshot_tokens")
+        and query.get("cache_format", "deepseek_v41") != "deepseek_v41"
+    ):
+        return (False,)
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_KV_CACHE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_cache_writer_pdl_key)
 def compile_cache_writer(query_payload, ordinal):
     """Compiler-pool factory; intentionally private to the public API."""
     query = CacheWriterQuery(**dict(query_payload))

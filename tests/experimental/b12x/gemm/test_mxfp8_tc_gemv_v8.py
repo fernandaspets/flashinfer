@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -30,8 +31,26 @@ RTX_5090 = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
 GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
 
+def _exc_chain_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(str(cur))
+        cur = cur.__cause__ or cur.__context__
+    return "\n".join(parts)
+
+
 def _offline_compile_sm120(kernel: MXFP8MultiRowTCGemvKernel, tmpdir: str):
     """Compile MXFP8MultiRowTCGemvKernel offline for sm_120a without touching any GPU."""
+    cuobjdump = shutil.which("cuobjdump") or (
+        "/usr/local/cuda/bin/cuobjdump"
+        if os.path.exists("/usr/local/cuda/bin/cuobjdump")
+        else None
+    )
+    if cuobjdump is None:
+        pytest.skip("cuobjdump unavailable")
     fake = (
         make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
@@ -44,7 +63,14 @@ def _offline_compile_sm120(kernel: MXFP8MultiRowTCGemvKernel, tmpdir: str):
         cuda.CUstream(0),
     )
     opts = f"--gpu-arch=sm_120a --keep-cubin --keep-ptx --dump-dir={tmpdir}"
-    cute.compile(kernel, *fake, options=opts)
+    try:
+        cute.compile(kernel, *fake, options=opts)
+    except Exception as exc:
+        if "Unexpected instruction types specified for 'cvt'" in _exc_chain_text(exc):
+            pytest.skip(
+                "ptxas >= 13 (nvidia-cutlass-dsl[cu13]) required for SM120a blockscaled cvt"
+            )
+        raise
     cubins = [
         os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.endswith(".cubin")
     ]
@@ -52,7 +78,7 @@ def _offline_compile_sm120(kernel: MXFP8MultiRowTCGemvKernel, tmpdir: str):
     assert cubins, f"no cubin produced in {tmpdir}"
     assert ptxs, f"no ptx produced in {tmpdir}"
     out = subprocess.check_output(
-        ["cuobjdump", "--dump-resource-usage", cubins[0]], text=True
+        [cuobjdump, "--dump-resource-usage", cubins[0]], text=True
     )
     m_reg = re.search(r"REG:(\d+)", out)
     m_stack = re.search(r"STACK:(\d+)", out)

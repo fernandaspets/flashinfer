@@ -147,7 +147,9 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
     rep = prepared._impl.representation
     native = None if rep is None else rep.value
     a16 = mode is ActivationMode.A16
-    destination = 1 if a16 else 0 if nvfp4 else 3 if n % 128 == 64 else 2
+    destination = (
+        1 if a16 else 0 if nvfp4 else 3 if getattr(native, "n64_repack", False) else 2
+    )
     if (
         a16
         and not nvfp4

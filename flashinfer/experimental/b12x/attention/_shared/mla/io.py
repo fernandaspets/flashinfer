@@ -47,6 +47,7 @@ import cutlass.cute as cute
 from cutlass import Boolean, Int32, Int64, Uint32
 
 from b12x._lib.intrinsics.memory import (
+    cp_async_bulk_g2s_mbar,
     cp_async_bulk_g2s_mbar_l2hint,
     create_l2_evict_first_policy,
     get_ptr_as_int64,
@@ -499,6 +500,144 @@ def io_issue_gather(
         cute.arch.sync_warp()
         if (io_lane & Int32(31)) == Int32(0):
             cute.arch.mbarrier_arrive(full_mbar_ptr)
+        return
+
+    # Single-pass overlapped DSV4.1 BF16 gather: resolves each index once (eliminating
+    # Pass-2 global reload of _section_idx and 64-bit div/rem for power-of-2 page sizes),
+    # skips bulk DMA for out-of-range tail entries (entry >= tile_valid), and overlaps
+    # cp.async.bulk payload transfers (with L2::evict_first hint) with token_idx_view +
+    # source_tag SMEM writes.
+    overlap_dsv41_bf16 = cutlass.const_expr(
+        bool(dsv41)
+        and not bool(dsv41_fp8)
+        and (int(io_threads) == 32 or bool(split_mbar_arrival))
+    )
+    if cutlass.const_expr(overlap_dsv41_bf16):
+        tile_valid = g_end - g_start
+        if tile_valid < Int32(0):
+            tile_valid = Int32(0)
+        if tile_valid > Int32(bi):
+            tile_valid = Int32(bi)
+        if cutlass.const_expr(split_mbar_arrival):
+            # Split valid entries across warp 0 ([0..31]) and warp 1 ([32..63])
+            warp_valid = tile_valid
+            if io_lane >= Int32(32):
+                warp_valid = tile_valid - Int32(32)
+                if warp_valid < Int32(0):
+                    warp_valid = Int32(0)
+            else:
+                if warp_valid > Int32(32):
+                    warp_valid = Int32(32)
+            if (io_lane & Int32(31)) == Int32(0):
+                cute.arch.mbarrier_expect_tx(full_mbar_ptr, warp_valid * _NOPE)
+        else:
+            if io_lane == Int32(0):
+                cute.arch.mbarrier_expect_tx(full_mbar_ptr, tile_valid * _NOPE)
+        cute.arch.sync_warp()
+
+        full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+        _dsv41_tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
+        pbs_is_128 = _section_pbs == Int32(128)
+        pbs_is_64 = _section_pbs == Int32(64)
+        if cutlass.const_expr(mapping_page_table is not None):
+            mp_is_128 = Int32(mapping_page_size) == Int32(128)
+            mp_is_64 = Int32(mapping_page_size) == Int32(64)
+
+        eo = Int32(0)
+        for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
+            entry = eo + io_lane
+            if entry < Int32(bi):
+                cand_pos = g_start + entry
+                idx_raw = Int32(-1)
+                if entry < tile_valid:
+                    idx_raw = Int32(_section_idx[cand_pos])
+                    if cutlass.const_expr(mapping_page_table is not None):
+                        logical = Int64(idx_raw)
+                        idx_raw = Int32(-1)
+                        if logical >= Int64(0):
+                            if mapping_table_width < Int32(0):
+                                idx_raw = Int32(logical)
+                            else:
+                                page = Int64(0)
+                                off_in_page = Int64(0)
+                                if mp_is_128:
+                                    page = logical >> Int64(7)
+                                    off_in_page = logical & Int64(127)
+                                elif mp_is_64:
+                                    page = logical >> Int64(6)
+                                    off_in_page = logical & Int64(63)
+                                else:
+                                    page = logical // Int64(mapping_page_size)
+                                    off_in_page = logical % Int64(mapping_page_size)
+                                if page < Int64(mapping_table_width):
+                                    pid = Int64(
+                                        mapping_page_table[mapping_table_offset + page]
+                                    )
+                                    if (pid >= Int64(0)) & (pid < mapping_num_pages):
+                                        slot = Int64(0)
+                                        if mp_is_128:
+                                            slot = (pid << Int64(7)) + off_in_page
+                                        elif mp_is_64:
+                                            slot = (pid << Int64(6)) + off_in_page
+                                        else:
+                                            slot = (
+                                                pid * Int64(mapping_page_size)
+                                                + off_in_page
+                                            )
+                                        if slot <= Int64(2147483647):
+                                            idx_raw = Int32(slot)
+                    idx = idx_raw
+                    if idx < Int32(0):
+                        idx = Int32(0)
+                    block_idx = Int32(0)
+                    local_idx = Int32(0)
+                    if pbs_is_128:
+                        block_idx = idx >> Int32(7)
+                        local_idx = idx & Int32(127)
+                    elif pbs_is_64:
+                        block_idx = idx >> Int32(6)
+                        local_idx = idx & Int32(63)
+                    else:
+                        block_idx = idx // _section_pbs
+                        local_idx = idx - block_idx * _section_pbs
+                    data_base_off = (
+                        Int64(block_idx) * _section_stride + Int64(local_idx) * _IOS
+                    )
+                    if cutlass.const_expr(dsv41_swa):
+                        # SWA window is tiny (~67 KB) and reused across batch rows
+                        # and head groups; keep it resident in L2 instead of evicting.
+                        cp_async_bulk_g2s_mbar(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                            get_ptr_as_int64(_section_kv, data_base_off),
+                            _NOPE,
+                            full_mbar_u32,
+                        )
+                    else:
+                        cp_async_bulk_g2s_mbar_l2hint(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                            get_ptr_as_int64(_section_kv, data_base_off),
+                            _NOPE,
+                            full_mbar_u32,
+                            evict_policy,
+                        )
+                token_idx_view[entry] = idx_raw
+                source_tag = Uint32(1 if dsv41_swa else 0)
+                if idx_raw < Int32(0):
+                    source_tag = Uint32(2)
+                st_shared_u32(
+                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _dsv41_tag_off,
+                    source_tag,
+                )
+            eo += Int32(io_threads)
+
+        cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
+        if cutlass.const_expr(split_mbar_arrival):
+            if (io_lane & Int32(31)) == Int32(0):
+                cute.arch.mbarrier_arrive(full_mbar_ptr)
+        else:
+            if io_lane == Int32(0):
+                cute.arch.mbarrier_arrive(full_mbar_ptr)
         return
 
     # DSV4.1 FP8 mode overlaps the bulk payload copy (bytes [0, 528) or [0, 288))

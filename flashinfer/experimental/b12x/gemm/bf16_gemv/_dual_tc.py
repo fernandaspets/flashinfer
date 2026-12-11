@@ -37,7 +37,7 @@ from b12x._lib.utils.dsmem import (
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 
 from ._tensor_core import (
@@ -700,7 +700,11 @@ def compile_dual_tc_projection(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BF16_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        )
         if use_pdl is None
         else bool(use_pdl)
     )
