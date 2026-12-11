@@ -1,4 +1,4 @@
-"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, and draft (M <= 256).
+"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, draft, and prefill (M <= 4096).
 
 In lagged hyperconnections, the branch input ``y = RMSNorm(contract(pre_mix, residual_out))``
 depends only on ``residual_out`` and ``pre_mix`` — not on ``fn @ residual_out`` or the
@@ -84,9 +84,9 @@ from ._kernels import (
     _warp_quad_allreduce_sum,
 )
 
-SPLIT_LAGGED_MAX_TOKENS = 256
+SPLIT_LAGGED_MAX_TOKENS = 4096
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
-CLUSTER_AR_MHC_MAX_TOKENS = 256
+CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
@@ -239,7 +239,7 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
 
     For TP2 (where 1-hop and 2-hop move identical byte volume) or single-token
     batches (``tokens <= 1``), 1-hop ``"oneshot"`` minimizes round-trip latency.
-    For multi-token batches (``2 <= tokens <= 256``) with ``world_size >= 3``,
+    For multi-token batches (``2 <= tokens <= 4096``) with ``world_size >= 3``,
     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
