@@ -26,6 +26,9 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 
+_MAX_ZERO_SCATTER_CTAS = 512
+_MAX_ROUTE_CTAS = 256
+
 
 class PrequantRoutePlanCute:
     """Four-stage PDL-chained CuTe route planner for prequantized W4A8 MoE."""
@@ -66,15 +69,45 @@ class PrequantRoutePlanCute:
         p2_task_head: cute.Tensor,
         gate_tile_cnt: Int32,
         stream: cuda.CUstream,
+        live_tokens: cute.Tensor | None = None,
+        has_live_tokens: Int32 = Int32(0),
     ):
         num_experts = Int32(row_counts.shape[0])
         live_routes = Int32(topk_ids.shape[0])
-        use_fused_single = (
-            cutlass.const_expr(not self.zero_scatter)
-            and num_experts <= Int32(512)
-            and live_routes <= Int32(2048)
+        max_tokens = live_routes // Int32(self.num_topk)
+        has_live_arg = cutlass.const_expr(live_tokens is not None)
+        live_t = live_tokens if has_live_arg else row_counts
+        max_fused_routes = (
+            Int32(512) if cutlass.const_expr(self.zero_scatter) else Int32(2048)
         )
+        use_fused_single = num_experts <= Int32(512) and live_routes <= max_fused_routes
         if use_fused_single:
+            if cutlass.const_expr(self.zero_scatter):
+                scatter_rows = Int32(scatter_output.shape[0])
+                scatter_cols = Int32(scatter_output.shape[1])
+                scatter_elems = scatter_rows * scatter_cols
+                vec8 = (scatter_elems + Int32(7)) // Int32(8)
+                zero_blocks = cutlass.min(
+                    Int32(_MAX_ZERO_SCATTER_CTAS),
+                    cutlass.max(Int32(1), (vec8 + Int32(255)) // Int32(256)),
+                )
+                scatter_flat = cute.make_tensor(
+                    scatter_output.iterator, cute.make_layout((scatter_elems,))
+                )
+                self.zero_scatter_kernel(
+                    scatter_flat,
+                    live_t,
+                    scatter_rows,
+                    scatter_cols,
+                    has_live_tokens,
+                    has_live_arg,
+                ).launch(
+                    grid=(zero_blocks, 1, 1),
+                    block=(256, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+
             self.fused_single_cta_kernel(
                 topk_ids,
                 topk_weights,
@@ -85,9 +118,13 @@ class PrequantRoutePlanCute:
                 task_valid_rows,
                 task_head,
                 p2_task_head,
+                live_t,
                 live_routes,
+                max_tokens,
                 num_experts,
                 gate_tile_cnt,
+                has_live_tokens,
+                has_live_arg,
             ).launch(
                 grid=(1, 1, 1),
                 block=(256, 1, 1),
@@ -95,34 +132,50 @@ class PrequantRoutePlanCute:
                 use_pdl=self.use_pdl,
             )
         else:
-            route_blocks = cutlass.max(
-                Int32(1), (live_routes + Int32(255)) // Int32(256)
-            )
-
-            self.init_kernel(
-                row_counts,
-                expert_write_rows,
-                task_head,
-                p2_task_head,
-                num_experts,
-            ).launch(
-                grid=(1, 1, 1),
-                block=(256, 1, 1),
-                stream=stream,
-                use_pdl=self.use_pdl,
+            route_blocks = cutlass.min(
+                Int32(_MAX_ROUTE_CTAS),
+                cutlass.max(Int32(1), (live_routes + Int32(255)) // Int32(256)),
             )
 
             if cutlass.const_expr(self.zero_scatter):
-                scatter_elems = Int32(scatter_output.shape[0]) * Int32(
-                    scatter_output.shape[1]
-                )
+                scatter_rows = Int32(scatter_output.shape[0])
+                scatter_cols = Int32(scatter_output.shape[1])
+                scatter_elems = scatter_rows * scatter_cols
                 vec8 = (scatter_elems + Int32(7)) // Int32(8)
-                zero_blocks = cutlass.max(Int32(1), (vec8 + Int32(255)) // Int32(256))
+                zero_blocks = cutlass.min(
+                    Int32(_MAX_ZERO_SCATTER_CTAS),
+                    cutlass.max(Int32(1), (vec8 + Int32(255)) // Int32(256)),
+                )
                 scatter_flat = cute.make_tensor(
                     scatter_output.iterator, cute.make_layout((scatter_elems,))
                 )
-                self.zero_scatter_kernel(scatter_flat, scatter_elems).launch(
+                self.init_and_zero_scatter_kernel(
+                    row_counts,
+                    expert_write_rows,
+                    task_head,
+                    p2_task_head,
+                    scatter_flat,
+                    live_t,
+                    num_experts,
+                    scatter_rows,
+                    scatter_cols,
+                    has_live_tokens,
+                    has_live_arg,
+                ).launch(
                     grid=(zero_blocks, 1, 1),
+                    block=(256, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.init_kernel(
+                    row_counts,
+                    expert_write_rows,
+                    task_head,
+                    p2_task_head,
+                    num_experts,
+                ).launch(
+                    grid=(1, 1, 1),
                     block=(256, 1, 1),
                     stream=stream,
                     use_pdl=self.use_pdl,
@@ -131,8 +184,12 @@ class PrequantRoutePlanCute:
             self.hist_kernel(
                 topk_ids,
                 row_counts,
+                live_t,
                 live_routes,
+                max_tokens,
                 num_experts,
+                has_live_tokens,
+                has_live_arg,
             ).launch(
                 grid=(route_blocks, 1, 1),
                 block=(256, 1, 1),
@@ -161,9 +218,13 @@ class PrequantRoutePlanCute:
                 token_weights,
                 task_expert,
                 task_valid_rows,
+                live_t,
                 live_routes,
+                max_tokens,
                 num_experts,
                 gate_tile_cnt,
+                has_live_tokens,
+                has_live_arg,
             ).launch(
                 grid=(route_blocks, 1, 1),
                 block=(256, 1, 1),
@@ -198,46 +259,127 @@ class PrequantRoutePlanCute:
     def zero_scatter_kernel(
         self,
         scatter_flat: cute.Tensor,
-        num_elems: Int32,
+        live_tokens: cute.Tensor,
+        max_rows: Int32,
+        row_cols: Int32,
+        has_live_tokens: Int32,
+        has_live_arg: cutlass.Constexpr[bool],
     ):
         tx_u, _, _ = cute.arch.thread_idx()
         bx_u, _, _ = cute.arch.block_idx()
+        gdim_u, _, _ = cute.arch.grid_dim()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        active_rows = max_rows
+        if cutlass.const_expr(has_live_arg):
+            if has_live_tokens != Int32(0):
+                raw_live = live_tokens[Int32(0)].to(Int32)
+                active_rows = cutlass.max(Int32(0), cutlass.min(raw_live, max_rows))
+        num_elems = active_rows * row_cols
+        stride = Int32(gdim_u) * Int32(256) * Int32(8)
         elem = (Int32(bx_u) * Int32(256) + Int32(tx_u)) * Int32(8)
-        if elem + Int32(8) <= num_elems:
-            addr = get_ptr_as_int64(scatter_flat, Int64(elem))
-            if (addr & Int64(15)) == Int64(0):
-                st_global_v4_u32(addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+        while elem < num_elems:
+            if elem + Int32(8) <= num_elems:
+                addr = get_ptr_as_int64(scatter_flat, Int64(elem))
+                if (addr & Int64(15)) == Int64(0):
+                    st_global_v4_u32(addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                else:
+                    for j in cutlass.range_constexpr(8):
+                        scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
             else:
                 for j in cutlass.range_constexpr(8):
-                    scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
-        else:
-            for j in cutlass.range_constexpr(8):
-                if elem + Int32(j) < num_elems:
-                    scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
+                    if elem + Int32(j) < num_elems:
+                        scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
+            elem += stride
+
+    @cute.kernel
+    def init_and_zero_scatter_kernel(
+        self,
+        row_counts: cute.Tensor,
+        expert_write_rows: cute.Tensor,
+        task_head: cute.Tensor,
+        p2_task_head: cute.Tensor,
+        scatter_flat: cute.Tensor,
+        live_tokens: cute.Tensor,
+        num_experts: Int32,
+        max_rows: Int32,
+        row_cols: Int32,
+        has_live_tokens: Int32,
+        has_live_arg: cutlass.Constexpr[bool],
+    ):
+        tx_u, _, _ = cute.arch.thread_idx()
+        bx_u, _, _ = cute.arch.block_idx()
+        gdim_u, _, _ = cute.arch.grid_dim()
+        tid = Int32(tx_u)
+        bx = Int32(bx_u)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        if bx == Int32(0):
+            e = tid
+            while e < num_experts:
+                row_counts[e] = Int32(0)
+                expert_write_rows[e] = Int32(0)
+                e += Int32(256)
+            if tid == Int32(0):
+                task_head[Int32(0)] = Int32(0)
+                p2_task_head[Int32(0)] = Int32(0)
+        active_rows = max_rows
+        if cutlass.const_expr(has_live_arg):
+            if has_live_tokens != Int32(0):
+                raw_live = live_tokens[Int32(0)].to(Int32)
+                active_rows = cutlass.max(Int32(0), cutlass.min(raw_live, max_rows))
+        num_elems = active_rows * row_cols
+        stride = Int32(gdim_u) * Int32(256) * Int32(8)
+        elem = (bx * Int32(256) + tid) * Int32(8)
+        while elem < num_elems:
+            if elem + Int32(8) <= num_elems:
+                addr = get_ptr_as_int64(scatter_flat, Int64(elem))
+                if (addr & Int64(15)) == Int64(0):
+                    st_global_v4_u32(addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                else:
+                    for j in cutlass.range_constexpr(8):
+                        scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
+            else:
+                for j in cutlass.range_constexpr(8):
+                    if elem + Int32(j) < num_elems:
+                        scatter_flat[elem + Int32(j)] = cutlass.BFloat16(0.0)
+            elem += stride
 
     @cute.kernel
     def hist_kernel(
         self,
         topk_ids: cute.Tensor,
         row_counts: cute.Tensor,
+        live_tokens: cute.Tensor,
         live_routes: Int32,
+        max_tokens: Int32,
         num_experts: Int32,
+        has_live_tokens: Int32,
+        has_live_arg: cutlass.Constexpr[bool],
     ):
         tx_u, _, _ = cute.arch.thread_idx()
         bx_u, _, _ = cute.arch.block_idx()
+        gdim_u, _, _ = cute.arch.grid_dim()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        active_routes = live_routes
+        if cutlass.const_expr(has_live_arg):
+            if has_live_tokens != Int32(0):
+                raw_live = live_tokens[Int32(0)].to(Int32)
+                n_live = cutlass.max(Int32(0), cutlass.min(raw_live, max_tokens))
+                active_routes = n_live * Int32(self.num_topk)
+        stride = Int32(gdim_u) * Int32(256)
         idx = Int32(bx_u) * Int32(256) + Int32(tx_u)
-        if idx < live_routes:
+        while idx < active_routes:
             raw = local_expert_id(topk_ids[idx], num_experts)
             if raw >= Int32(0):
                 atomic_add_global_i32(
                     get_ptr_as_int64(row_counts, Int64(raw)), Int32(1)
                 )
+            idx += stride
 
     @cute.kernel
     def prefix_kernel(
@@ -319,17 +461,29 @@ class PrequantRoutePlanCute:
         token_weights: cute.Tensor,
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
+        live_tokens: cute.Tensor,
         live_routes: Int32,
+        max_tokens: Int32,
         num_experts: Int32,
         gate_tile_cnt: Int32,
+        has_live_tokens: Int32,
+        has_live_arg: cutlass.Constexpr[bool],
     ):
         tx_u, _, _ = cute.arch.thread_idx()
         bx_u, _, _ = cute.arch.block_idx()
+        gdim_u, _, _ = cute.arch.grid_dim()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        active_routes = live_routes
+        if cutlass.const_expr(has_live_arg):
+            if has_live_tokens != Int32(0):
+                raw_live = live_tokens[Int32(0)].to(Int32)
+                n_live = cutlass.max(Int32(0), cutlass.min(raw_live, max_tokens))
+                active_routes = n_live * Int32(self.num_topk)
+        stride = Int32(gdim_u) * Int32(256)
         idx = Int32(bx_u) * Int32(256) + Int32(tx_u)
-        if idx < live_routes:
+        while idx < active_routes:
             raw = local_expert_id(topk_ids[idx], num_experts)
             if raw >= Int32(0):
                 w = topk_weights[idx]
@@ -353,6 +507,7 @@ class PrequantRoutePlanCute:
                     meta_idx = phys_tile * gate_tile_cnt
                     task_expert[meta_idx] = raw
                     task_valid_rows[meta_idx] = valid_rows
+            idx += stride
 
     @cute.kernel
     def fused_single_cta_kernel(
@@ -366,9 +521,13 @@ class PrequantRoutePlanCute:
         task_valid_rows: cute.Tensor,
         task_head: cute.Tensor,
         p2_task_head: cute.Tensor,
+        live_tokens: cute.Tensor,
         live_routes: Int32,
+        max_tokens: Int32,
         num_experts: Int32,
         gate_tile_cnt: Int32,
+        has_live_tokens: Int32,
+        has_live_arg: cutlass.Constexpr[bool],
     ):
         """Fused single-CTA SMEM init + hist + prefix + scatter for E<=512, routes<=2048."""
         tx_u, _, _ = cute.arch.thread_idx()
@@ -384,12 +543,16 @@ class PrequantRoutePlanCute:
             write_rows: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 512], 16]
             tile_base: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 512], 16]
             warp_sums: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 16], 16]
+            active_routes_smem: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, 4], 16
+            ]
 
         storage = smem.allocate(Storage)
         rc_base = shared_ptr_to_u32(storage.row_counts.data_ptr())
         wr_base = shared_ptr_to_u32(storage.write_rows.data_ptr())
         tb_base = shared_ptr_to_u32(storage.tile_base.data_ptr())
         ws_base = shared_ptr_to_u32(storage.warp_sums.data_ptr())
+        ar_base = shared_ptr_to_u32(storage.active_routes_smem.data_ptr())
 
         # Zero SMEM counters while previous kernel (e.g., quant or router) finishes.
         e = tid
@@ -403,11 +566,24 @@ class PrequantRoutePlanCute:
         if tid == Int32(0):
             task_head[Int32(0)] = Int32(0)
             p2_task_head[Int32(0)] = Int32(0)
+            if cutlass.const_expr(has_live_arg):
+                ar_val = live_routes
+                if has_live_tokens != Int32(0):
+                    raw_live = live_tokens[Int32(0)].to(Int32)
+                    n_live = cutlass.max(Int32(0), cutlass.min(raw_live, max_tokens))
+                    ar_val = n_live * Int32(self.num_topk)
+                st_shared_u32(ar_base, ar_val.to(Uint32))
         cute.arch.sync_threads()
+
+        active_routes = (
+            ld_shared_u32(ar_base).to(Int32)
+            if cutlass.const_expr(has_live_arg)
+            else live_routes
+        )
 
         # Phase 1: SMEM histogram of routed experts.
         idx = tid
-        while idx < live_routes:
+        while idx < active_routes:
             raw = local_expert_id(topk_ids[idx], num_experts)
             if raw >= Int32(0):
                 atomic_add_shared_i32(rc_base + (raw << Int32(2)), Int32(1))
@@ -462,7 +638,7 @@ class PrequantRoutePlanCute:
 
         # Phase 3: Scatter token_map, token_weights, and per-tile metadata using SMEM cursors.
         idx = tid
-        while idx < live_routes:
+        while idx < active_routes:
             raw = local_expert_id(topk_ids[idx], num_experts)
             if raw >= Int32(0):
                 w = topk_weights[idx]
