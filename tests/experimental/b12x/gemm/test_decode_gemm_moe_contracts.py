@@ -349,11 +349,11 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert not hasattr(wo_tc, "_WOA_FLAGS_CACHE")
     assert not hasattr(wo_tc, "cached_wo_a16_tc_gemv_flags")
 
-    # bf16_gemv split-K declares scratch memory (not persistent memory).
+    # bf16_gemv split-K declares scratch memory (not persistent memory) when DSMEM is not used (max_rows > 16).
     query = GemvQuery(
         source_dtype="bfloat16",
         weight_dtype="bfloat16",
-        max_rows=16,
+        max_rows=32,
         in_features=2048,
         out_features=128,
         source_contiguous=True,
@@ -372,7 +372,7 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert mem.persistent == ()
     assert len(mem.scratch) == 1
     assert mem.scratch[0].name == "bf16_gemv.tc_splitk"
-    assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(16, 128, 4)
+    assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(32, 128, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -880,7 +880,7 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
         pipeline_stages=2,
     )
     assert fc1_2stage.stages == 2 and fc1_2stage.min_blocks_per_mp == 2
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert split_lagged_partials_shape(256, 5120) == (256, 160, 32)
 
 
