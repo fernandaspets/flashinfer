@@ -31,6 +31,11 @@ This stdlib-only AST check enforces across all of ``flashinfer/experimental/b12x
     ``mbarrier_arrive_and_expect_tx`` followed by multi-lane
     ``cp_async_bulk_g2s_mbar*`` outside that lane guard emits
     ``cute.arch.sync_warp()`` strictly between ``expect_tx`` and the bulk copy.
+  - Every producer-warp multi-lane SMEM write or
+    ``fence_proxy("async.shared", space="cta")`` ahead of a lane-guarded
+    ``cp_async_bulk_g2s_mbar*`` or ``cute.copy(..., tma_bar_ptr=...)`` doorbell
+    emits ``fence_proxy("async.shared", space="cta")`` followed by
+    ``cute.arch.sync_warp()`` (or a CTA barrier) before the doorbell.
 """
 
 from __future__ import annotations
@@ -2072,14 +2077,97 @@ def _is_full_mbarrier_arrive_or_expect_call(node: ast.AST) -> bool:
     return False
 
 
+_LANE_OR_THREAD_IDS = frozenset(
+    {"lane", "io_lane", "lane_id", "lane_idx", "tid", "tidx", "thread"}
+)
+_INT_CAST_NAMES = frozenset({"Int32", "Uint32", "Int64", "Uint64", "int"})
+_BOOL_CAST_NAMES = frozenset({"Boolean", "bool"})
+_WARP_WIDTH_NAMES = frozenset({"num_threads_per_warp", "warp_size", "WARP_SIZE"})
+
+
+def _unwrap_int_cast(node: ast.AST) -> ast.AST:
+    while (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and (_dotted_name(node.func) or "").rsplit(".", 1)[-1] in _INT_CAST_NAMES
+    ):
+        node = node.args[0]
+    return node
+
+
+def _is_int_constant(node: ast.AST, expected: int) -> bool:
+    inner = _unwrap_int_cast(node)
+    return (
+        isinstance(inner, ast.Constant)
+        and type(inner.value) is int
+        and inner.value == expected
+    )
+
+
+def _is_warp_width_expr(node: ast.AST) -> bool:
+    inner = _unwrap_int_cast(node)
+    if _is_int_constant(inner, 32):
+        return True
+    dotted = _dotted_name(inner) or ""
+    return dotted.rsplit(".", 1)[-1] in _WARP_WIDTH_NAMES
+
+
+def _contains_lane_or_thread_id(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, ast.Name) and sub.id in _LANE_OR_THREAD_IDS
+        for sub in ast.walk(node)
+    )
+
+
+def _is_single_lane_expr(node: ast.AST) -> bool:
+    expr = _unwrap_int_cast(node)
+    if isinstance(expr, ast.Name):
+        return expr.id in _LANE_OR_THREAD_IDS
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+        lhs = _unwrap_int_cast(expr.left)
+        return (
+            isinstance(lhs, ast.Name)
+            and lhs.id in _LANE_OR_THREAD_IDS
+            and _is_warp_width_expr(expr.right)
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+        lhs = _unwrap_int_cast(expr.left)
+        rhs = _unwrap_int_cast(expr.right)
+        return (
+            isinstance(lhs, ast.Name)
+            and lhs.id in _LANE_OR_THREAD_IDS
+            and _is_int_constant(rhs, 31)
+        ) or (
+            isinstance(rhs, ast.Name)
+            and rhs.id in _LANE_OR_THREAD_IDS
+            and _is_int_constant(lhs, 31)
+        )
+    return False
+
+
 def _is_lane_leader_guard(test: ast.AST) -> bool:
     """Return True for single-lane / warp-leader predicates (e.g. io_lane == 0 or (io_lane & 31) == 0)."""
+    if (
+        isinstance(test, ast.Call)
+        and len(test.args) == 1
+        and not test.keywords
+        and (_dotted_name(test.func) or "").rsplit(".", 1)[-1] in _BOOL_CAST_NAMES
+    ):
+        return _is_lane_leader_guard(test.args[0])
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_is_lane_leader_guard(v) for v in test.values)
+    if isinstance(test, ast.BinOp) and isinstance(test.op, ast.BitAnd):
+        return _is_lane_leader_guard(test.left) or _is_lane_leader_guard(test.right)
     if not isinstance(test, ast.Compare) or len(test.ops) != 1:
         return False
     if not isinstance(test.ops[0], ast.Eq):
         return False
-    names = {sub.id for sub in ast.walk(test) if isinstance(sub, ast.Name)}
-    return bool(names & {"lane", "io_lane", "lane_id", "lane_idx", "tid", "tidx"})
+    lhs = test.left
+    rhs = test.comparators[0]
+    return (_is_single_lane_expr(lhs) and not _contains_lane_or_thread_id(rhs)) or (
+        _is_single_lane_expr(rhs) and not _contains_lane_or_thread_id(lhs)
+    )
 
 
 def _is_bulk_g2s_mbar_call(node: ast.AST, helper_names: set[str]) -> bool:
@@ -2448,7 +2536,743 @@ def test_producer_warp_sync_scanner_catches_regressions() -> None:
             "    cute.arch.sync_warp()\n"
             "    cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
         ),
+        # Multi-lane sub-warp guard (lane % 4 == 0) must still be walked, not skipped as leader-only.
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0):\n"
+            "        st_shared_u32(dst, val)\n"
+            "        cute.arch.fence_acq_rel_cta()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
+        # Warp-selection guard (tid // 32 == 0) must still be walked, not skipped as leader-only.
+        (
+            "def producer():\n"
+            "    if tid // Int32(32) == Int32(0):\n"
+            "        st_shared_u32(dst, val)\n"
+            "        cute.arch.fence_acq_rel_cta()\n"
+            "        if lane == Int32(0):\n"
+            "            cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
+        # Bitwise & compound lane-leader guard after fence_acq_rel_cta without sync_warp.
+        (
+            "def producer():\n"
+            "    st_shared_u32(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    if (io_lane == Int32(0)) & valid:\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
     ]
     for sample in bad_samples:
         _, _, errs = scan_source_for_producer_warp_sync(sample)
         assert errs, f"Expected producer-warp violation for:\n{sample}"
+
+
+def _is_cpasync_const_expr_guard(test: ast.AST) -> bool:
+    if not isinstance(test, ast.Call):
+        return False
+    if (
+        _dotted_name(test.func) not in {"const_expr", "cutlass.const_expr"}
+        or not test.args
+    ):
+        return False
+    cond = test.args[0]
+    return (
+        isinstance(cond, ast.Compare)
+        and len(cond.ops) == 1
+        and isinstance(cond.ops[0], ast.Eq)
+        and len(cond.comparators) == 1
+        and isinstance(cond.comparators[0], ast.Constant)
+        and cond.comparators[0].value == "cpasync"
+    )
+
+
+def _is_exact_fence_proxy_async_shared_cta(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.arch.fence_proxy"
+        and _is_async_shared_cta_fence_call(node)
+    )
+
+
+def _is_tma_copy_with_bar_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.copy"
+        and any(kw.arg == "tma_bar_ptr" for kw in node.keywords)
+    )
+
+
+def _is_named_barrier_sync_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    dotted = _dotted_name(node.func) or ""
+    return dotted.endswith((".arrive_and_wait", ".wait_unaligned"))
+
+
+def _is_producer_acquire_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    dotted = _dotted_name(node.func) or ""
+    return dotted.endswith(".producer_acquire")
+
+
+def _is_pipeline_stage_loop(stmt: ast.For | ast.While, bulk_helpers: set[str]) -> bool:
+    for sub in ast.walk(stmt):
+        if isinstance(sub, ast.Call) and (
+            _is_producer_acquire_call(sub)
+            or _is_tma_copy_with_bar_call(sub)
+            or _is_bulk_g2s_mbar_call(sub, bulk_helpers)
+            or _is_mbarrier_use_call(sub)
+            or (_dotted_name(sub.func) or "") == "cute.arch.cp_async_wait_group"
+        ):
+            return True
+    return False
+
+
+def _collect_smem_tensor_names(fn_node: ast.AST) -> set[str]:
+    names = {"sA", "sB", "sSFA", "sSFB", "sC", "shared_a", "shared_b"}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(fn_node):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                tgt = node.targets[0].id
+                if tgt in names:
+                    continue
+                val = node.value
+                if isinstance(val, ast.Call):
+                    callee = _dotted_name(val.func) or ""
+                    if (
+                        callee.startswith("storage.") and callee.endswith(".get_tensor")
+                    ) or callee.endswith(".allocate_tensor"):
+                        names.add(tgt)
+                        changed = True
+                    elif callee == "cute.make_tensor":
+                        used = {
+                            sub.id for sub in ast.walk(val) if isinstance(sub, ast.Name)
+                        }
+                        if used & names:
+                            names.add(tgt)
+                            changed = True
+    return names
+
+
+def _find_generic_smem_write_line(stmt: ast.stmt, smem_names: set[str]) -> int | None:
+    for sub in ast.walk(stmt):
+        if isinstance(sub, ast.Call):
+            leaf = (_dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+            if leaf.startswith("st_shared"):
+                return sub.lineno
+        elif isinstance(sub, ast.Assign):
+            for target in sub.targets:
+                if isinstance(target, ast.Subscript):
+                    base = target.value
+                    while isinstance(base, ast.Subscript):
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in smem_names:
+                        return sub.lineno
+    return None
+
+
+def scan_source_for_proxy_fenced_bulk_doorbells(
+    source: str, filename: str = "<string>"
+) -> tuple[int, int, list[str]]:
+    """Enforce ``fence_proxy("async.shared", space="cta")`` + ``sync_warp()`` before TMA doorbells.
+
+    Under SM120/SM121 Independent Thread Scheduling, when a producer warp writes
+    shared memory across multiple lanes (``st_shared_*`` or SMEM tensor stores)
+    and relies on a lane-guarded ``cp_async_bulk_g2s_mbar*`` or
+    ``cute.copy(..., tma_bar_ptr=...)`` transfer to complete the pipeline
+    mbarrier:
+      1. Every generic SMEM write must be ordered by an unconditional
+         ``cute.arch.fence_proxy("async.shared", space="cta")`` (or
+         ``cute.arch.fence_view_async_shared()``) before a pure async-proxy
+         doorbell, or by a CTA/proxy fence when the leader guard also emits
+         ``mbarrier_arrive*``.
+      2. Every ``cute.arch.fence_proxy("async.shared", space="cta")`` (and any
+         post-write ``fence_view_async_shared()`` or ``fence_acq_rel_cta()``)
+         must be separated from a subsequent lane-guarded
+         ``cp_async_bulk_g2s_mbar*`` or ``cute.copy(..., tma_bar_ptr=...)``
+         doorbell by ``cute.arch.sync_warp()`` (or a CTA barrier).
+    """
+    tree = ast.parse(source, filename=filename)
+    bulk_doorbell_sites = 0
+    tma_copy_sites = 0
+    violations: list[str] = []
+
+    def _check_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        bulk_helpers = _collect_local_bulk_helpers(fn_node)
+        smem_names = _collect_smem_tensor_names(fn_node)
+
+        def _walk(
+            stmts: list[ast.stmt],
+            *,
+            smem_unproxied: frozenset[int],
+            smem_unfenced: frozenset[int],
+            proxy_unsynced: frozenset[int],
+            cta_fenced: frozenset[int],
+        ) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[int]]:
+            nonlocal bulk_doorbell_sites, tma_copy_sites
+            su = smem_unproxied
+            sf = smem_unfenced
+            pu = proxy_unsynced
+            cf = cta_fenced
+
+            def _check_doorbell(
+                line: int, kind: str, *, has_arrive: bool, is_tma_copy: bool
+            ) -> None:
+                nonlocal bulk_doorbell_sites, tma_copy_sites
+                if is_tma_copy:
+                    tma_copy_sites += 1
+                else:
+                    bulk_doorbell_sites += 1
+                if has_arrive:
+                    for wline in sorted(sf):
+                        violations.append(
+                            f"{filename}:{line}: {kind} after multi-lane SMEM write "
+                            f"(line {wline}) lacks fence + cute.arch.sync_warp()"
+                        )
+                else:
+                    for wline in sorted(su):
+                        violations.append(
+                            f"{filename}:{line}: {kind} after multi-lane SMEM write "
+                            f'(line {wline}) lacks fence_proxy("async.shared", '
+                            'space="cta") + cute.arch.sync_warp()'
+                        )
+                for pline in sorted(pu):
+                    violations.append(
+                        f"{filename}:{line}: {kind} after "
+                        f'fence_proxy("async.shared", space="cta") (line {pline}) '
+                        "lacks intervening cute.arch.sync_warp()"
+                    )
+                for cline in sorted(cf):
+                    violations.append(
+                        f"{filename}:{line}: {kind} after fence_acq_rel_cta() "
+                        f"(line {cline}) lacks intervening cute.arch.sync_warp()"
+                    )
+
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_producer_acquire_call):
+                    su = sf = pu = cf = frozenset()
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_fence_acq_rel_cta_call):
+                    cf = frozenset({stmt.lineno})
+                    sf = frozenset()
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_exact_fence_proxy_async_shared_cta):
+                    pu = frozenset({stmt.lineno})
+                    su = sf = frozenset()
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_async_shared_cta_fence_call):
+                    if su or sf:
+                        pu = frozenset({stmt.lineno})
+                        su = sf = frozenset()
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_sync_warp_call):
+                    pu = cf = frozenset()
+                    continue
+
+                if _is_direct_call_stmt(
+                    stmt, _is_cta_barrier_call
+                ) or _is_direct_call_stmt(stmt, _is_named_barrier_sync_call):
+                    su = sf = pu = cf = frozenset()
+                    continue
+
+                if isinstance(stmt, ast.If) and _is_lane_leader_guard(stmt.test):
+                    has_bulk = any(
+                        _is_bulk_g2s_mbar_call(sub, bulk_helpers)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    has_tma_copy = any(
+                        _is_tma_copy_with_bar_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    if has_bulk or has_tma_copy:
+                        has_arrive = any(
+                            _is_full_mbarrier_arrive_or_expect_call(sub)
+                            for s in stmt.body
+                            for sub in ast.walk(s)
+                        )
+                        if has_bulk:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "lane-guarded cp_async_bulk_g2s_mbar*",
+                                has_arrive=has_arrive,
+                                is_tma_copy=False,
+                            )
+                        if has_tma_copy:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "lane-guarded cute.copy(..., tma_bar_ptr=...)",
+                                has_arrive=has_arrive,
+                                is_tma_copy=True,
+                            )
+                    if stmt.orelse:
+                        e_su, e_sf, e_pu, e_cf = _walk(
+                            stmt.orelse,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                        b_falls = not (
+                            stmt.body and isinstance(stmt.body[-1], ast.Return)
+                        )
+                        e_falls = not isinstance(stmt.orelse[-1], ast.Return)
+                        su = (su if b_falls else frozenset()) | (
+                            e_su if e_falls else frozenset()
+                        )
+                        sf = (sf if b_falls else frozenset()) | (
+                            e_sf if e_falls else frozenset()
+                        )
+                        pu = (pu if b_falls else frozenset()) | (
+                            e_pu if e_falls else frozenset()
+                        )
+                        cf = (cf if b_falls else frozenset()) | (
+                            e_cf if e_falls else frozenset()
+                        )
+                    continue
+
+                if _is_elect_one_with(stmt):
+                    has_bulk = any(
+                        _is_bulk_g2s_mbar_call(sub, bulk_helpers)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    has_tma_copy = any(
+                        _is_tma_copy_with_bar_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    if has_bulk or has_tma_copy:
+                        has_arrive = any(
+                            _is_full_mbarrier_arrive_or_expect_call(sub)
+                            for s in stmt.body
+                            for sub in ast.walk(s)
+                        )
+                        if has_bulk:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "elect_one() cp_async_bulk_g2s_mbar*",
+                                has_arrive=has_arrive,
+                                is_tma_copy=False,
+                            )
+                        if has_tma_copy:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "elect_one() cute.copy(..., tma_bar_ptr=...)",
+                                has_arrive=has_arrive,
+                                is_tma_copy=True,
+                            )
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_tma_copy_with_bar_call):
+                    _check_doorbell(
+                        stmt.lineno,
+                        "cute.copy(..., tma_bar_ptr=...)",
+                        has_arrive=False,
+                        is_tma_copy=True,
+                    )
+                    continue
+
+                if isinstance(stmt, ast.If):
+                    if _is_cpasync_const_expr_guard(stmt.test):
+                        # Validate the cpasync branch internally without leaking
+                        # non-TMA cpasync state into mutually exclusive TMA blocks.
+                        _walk(
+                            stmt.body,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                        if stmt.orelse:
+                            su, sf, pu, cf = _walk(
+                                stmt.orelse,
+                                smem_unproxied=su,
+                                smem_unfenced=sf,
+                                proxy_unsynced=pu,
+                                cta_fenced=cf,
+                            )
+                        continue
+                    b_su, b_sf, b_pu, b_cf = _walk(
+                        stmt.body,
+                        smem_unproxied=su,
+                        smem_unfenced=sf,
+                        proxy_unsynced=pu,
+                        cta_fenced=cf,
+                    )
+                    e_su, e_sf, e_pu, e_cf = _walk(
+                        stmt.orelse,
+                        smem_unproxied=su,
+                        smem_unfenced=sf,
+                        proxy_unsynced=pu,
+                        cta_fenced=cf,
+                    )
+                    b_falls = not (stmt.body and isinstance(stmt.body[-1], ast.Return))
+                    e_falls = not (
+                        stmt.orelse and isinstance(stmt.orelse[-1], ast.Return)
+                    )
+
+                    def _merge(
+                        orig: frozenset[int],
+                        bv: frozenset[int],
+                        ev: frozenset[int],
+                    ) -> frozenset[int]:
+                        res: set[int] = set()
+                        if b_falls:
+                            res.update(bv)
+                        if e_falls:
+                            res.update(ev)
+                        if not stmt.orelse:
+                            res.update(orig)
+                        return frozenset(res)
+
+                    su = _merge(su, b_su, e_su)
+                    sf = _merge(sf, b_sf, e_sf)
+                    pu = _merge(pu, b_pu, e_pu)
+                    cf = _merge(cf, b_cf, e_cf)
+                    continue
+
+                if isinstance(stmt, (ast.For, ast.While)):
+                    if _is_pipeline_stage_loop(stmt, bulk_helpers):
+                        _walk(
+                            stmt.body,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                        su = sf = pu = cf = frozenset()
+                    else:
+                        b_su, b_sf, b_pu, b_cf = _walk(
+                            stmt.body,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                        su = su | b_su
+                        sf = sf | b_sf
+                        pu = pu | b_pu
+                        cf = cf | b_cf
+                    continue
+
+                wline = _find_generic_smem_write_line(stmt, smem_names)
+                if wline is not None:
+                    su = frozenset({wline})
+                    sf = frozenset({wline})
+                    continue
+
+                for attr in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, attr, None)
+                    if isinstance(child, list):
+                        _walk(
+                            child,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                if isinstance(stmt, ast.Try):
+                    for handler in stmt.handlers:
+                        _walk(
+                            handler.body,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+            return su, sf, pu, cf
+
+        _walk(
+            fn_node.body,
+            smem_unproxied=frozenset(),
+            smem_unfenced=frozenset(),
+            proxy_unsynced=frozenset(),
+            cta_fenced=frozenset(),
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_fn(node)
+
+    return bulk_doorbell_sites, tma_copy_sites, violations
+
+
+def test_all_b12x_producer_warps_fence_and_sync_before_bulk_doorbells() -> None:
+    total_bulk = 0
+    total_tma = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        b_cnt, t_cnt, errs = scan_source_for_proxy_fenced_bulk_doorbells(
+            path.read_text(encoding="utf-8"), filename=str(rel)
+        )
+        total_bulk += b_cnt
+        total_tma += t_cnt
+        violations.extend(errs)
+    assert total_bulk >= 8, (
+        "Expected >=8 lane-guarded cp_async_bulk_g2s_mbar* doorbell sites in b12x, "
+        f"found {total_bulk}"
+    )
+    assert total_tma >= 15, (
+        "Expected >=15 TMA cute.copy(..., tma_bar_ptr=...) sites in b12x, "
+        f"found {total_tma}"
+    )
+    assert not violations, (
+        "Producer-warp fence_proxy/sync_warp violation(s) ahead of bulk/TMA "
+        "doorbell(s) in b12x:\n  " + "\n  ".join(violations)
+    )
+
+
+def test_proxy_fenced_bulk_doorbell_scanner_catches_regressions() -> None:
+    good_samples = [
+        # Multi-lane SMEM write -> fence_proxy("async.shared", space="cta") -> sync_warp -> lane-0 bulk.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar_l2hint(dst, src, Int32(16), mbar_u32, pol)\n"
+        ),
+        # Multi-lane st_shared_u16 -> fence_proxy -> sync_warp -> cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    st_shared_u16(dst, pair)\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    cute.copy(tma_atom_b, src, dst, tma_bar_ptr=mbar)\n"
+        ),
+        # Conditional const_expr branch properly fenced and warp-synced before lane-0 bulk.
+        (
+            "def producer():\n"
+            "    if cutlass.const_expr(use_m1):\n"
+            "        for i in cutlass.range_constexpr(4):\n"
+            "            sA[(0, lane + i * 32, stg)] = gA[(0, lane + i * 32)]\n"
+            '        cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "        cute.arch.sync_warp()\n"
+            "    if cutlass.const_expr(direct_sfb):\n"
+            "        if lane == Int32(0):\n"
+            "            cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Leader-guarded mbarrier_arrive_and_expect_tx + bulk after fence_acq_rel_cta + sync_warp.
+        (
+            "def producer():\n"
+            "    st_shared_u8(m_dst + lane, m4)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, tx, full_mbar_u32)\n"
+        ),
+        # Post-acquire fence_view_async_shared() with no preceding SMEM writes.
+        (
+            "def producer():\n"
+            "    mainloop_pipeline.producer_acquire(state)\n"
+            "    cute.arch.fence_view_async_shared()\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(128), mbar_u32)\n"
+        ),
+        # Properly fenced + warp-synced cute.copy(..., tma_bar_ptr=...) inside lane-0 / elect_one.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    with cute.arch.elect_one():\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+    ]
+    for sample in good_samples:
+        _, _, errs = scan_source_for_proxy_fenced_bulk_doorbells(sample)
+        assert not errs, f"Unexpected bulk-doorbell violation for:\n{sample}\n{errs}"
+
+    # Guarded TMA copy sites must also be counted in tma_copy_sites.
+    for sample in good_samples[-2:]:
+        _, t_cnt, errs = scan_source_for_proxy_fenced_bulk_doorbells(sample)
+        assert t_cnt == 1 and not errs, (
+            f"Expected 1 guarded TMA copy site and 0 violations for:\n{sample}\n"
+            f"got t_cnt={t_cnt}, errs={errs}"
+        )
+
+    bad_samples = [
+        # Missing sync_warp between fence_proxy("async.shared", space="cta") and lane-0 bulk.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar_l2hint(dst, src, Int32(16), mbar_u32, pol)\n"
+        ),
+        # Missing sync_warp between fence_proxy and tidx % 32 == 0 bulk copy.
+        (
+            "def producer():\n"
+            "    st_shared_u16(dst, pair)\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if Int32(tidx % self.num_threads_per_warp) == 0:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(512), mbar_u32)\n"
+        ),
+        # Missing BOTH fence_proxy and sync_warp after multi-lane sA write (use_m1_non_tma_a bug).
+        (
+            "def producer():\n"
+            "    if cutlass.const_expr(use_m1_non_tma_a):\n"
+            "        for a_iter in cutlass.range_constexpr(4):\n"
+            "            sA[(0, lane + a_iter * 32, stg)] = directA[(0, k, 0)]\n"
+            "    if cutlass.const_expr(direct_sfb):\n"
+            "        if lane == Int32(0):\n"
+            "            cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # sync_warp without fence_proxy after multi-lane SMEM write before pure bulk doorbell.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Misordered: sync_warp placed BEFORE fence_proxy("async.shared", space="cta").
+        (
+            "def producer():\n"
+            "    sSFA[(0, lane, stage)] = val\n"
+            "    cute.arch.sync_warp()\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Missing sync_warp between fence_proxy and cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    st_shared_u8(dst, code)\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        # Missing sync_warp before lane-guarded cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        # Missing sync_warp before elect_one() cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    with cute.arch.elect_one():\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        # Missing sync_warp before elect_one() cp_async_bulk_g2s_mbar.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    with cute.arch.elect_one():\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Missing sync_warp after fence_proxy when lane-0 guard has extra condition.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0) and valid:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Missing sync_warp before bitwise & compound lane-0 guard.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if (lane == Int32(0)) & valid:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside else arm of a lane-leader if.
+        (
+            "def producer():\n"
+            "    if lane == Int32(0):\n"
+            "        pass\n"
+            "    else:\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unsynced fence_proxy before doorbell in elif arm of a lane-leader if.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        pass\n"
+            "    elif lane == Int32(1):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside sub-warp modulo guard (lane % 4 == 0).
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0):\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside compound sub-warp modulo guard.
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0) and column < width:\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside sub-warp bitmask guard (lane & 3 == 0).
+        (
+            "def producer():\n"
+            "    if (lane & Int32(3)) == Int32(0):\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside warp-selection floor-div guard (tid // 32 == 0).
+        (
+            "def producer():\n"
+            "    if tid // Int32(32) == Int32(0):\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside warp-selection shift guard ((tid >> 5) == 0).
+        (
+            "def producer():\n"
+            "    if (tid >> Int32(5)) == Int32(0):\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+    ]
+    for sample in bad_samples:
+        _, _, errs = scan_source_for_proxy_fenced_bulk_doorbells(sample)
+        assert errs, f"Expected bulk-doorbell violation for:\n{sample}"

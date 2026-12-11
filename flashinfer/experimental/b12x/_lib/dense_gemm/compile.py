@@ -832,7 +832,7 @@ def _get_compiled_dense_gemm_mxfp6(
         *_make_runtime_pointers(None),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense.mxfp6", 3, compile_key),
+        compile_spec=KernelCompileSpec.from_key("gemm.dense.mxfp6", 4, compile_key),
     )
 
     def tensor_api(
@@ -1084,7 +1084,7 @@ def _get_compiled_dense_gemm_fused_quant_a(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "gemm.dense_fused_quant_a", 5, compile_key
+            "gemm.dense_fused_quant_a", 6, compile_key
         ),
     )
 
@@ -1400,7 +1400,7 @@ def _get_compiled_dense_gemm_fused_quant_a_grouped(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "gemm.dense_fused_quant_a_grouped", 3, compile_key
+            "gemm.dense_fused_quant_a_grouped", 4, compile_key
         ),
     )
 
@@ -1903,7 +1903,7 @@ def _get_compiled_dense_gemm(
         *_make_runtime_pointers(None),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense", 7, compile_key),
+        compile_spec=KernelCompileSpec.from_key("gemm.dense", 8, compile_key),
     )
 
     def tensor_api(
