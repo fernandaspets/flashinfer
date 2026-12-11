@@ -276,7 +276,9 @@ class SourceDependencyTests(unittest.TestCase):
                 "install_lazy_api(globals(), META)\n"
             ),
         )
-        self.write("kernel.py", "def run():\n from .op import helper\n return helper()\n")
+        self.write(
+            "kernel.py", "def run():\n from .op import helper\n return helper()\n"
+        )
         self.write("meta_only.py", "from .op import META\n")
 
         cold_key = self.key("b12x.kernel")
@@ -328,7 +330,9 @@ class SourceDependencyTests(unittest.TestCase):
                 " return getattr(import_module(mod, __name__), attr)\n"
             ),
         )
-        self.write("kernel.py", "def run():\n from .root_pkg import ALIAS\n return ALIAS\n")
+        self.write(
+            "kernel.py", "def run():\n from .root_pkg import ALIAS\n return ALIAS\n"
+        )
         self.write("eager.py", "from .pkg import _EAGER\n")
 
         resolver = dependencies.SourceDependencies(self.root)
