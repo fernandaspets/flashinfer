@@ -682,22 +682,64 @@ def test_multiquery_prefilter_and_merge_split_policy(monkeypatch):
 def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch):
     from types import SimpleNamespace
 
+    from b12x._lib.utils.pdl import sm120_decode_pdl_default
     from b12x.attention.dsa_indexer import _mxfp4_preparation as mxfp4_prep
     from b12x.attention.dsa_indexer import _preparation as dsa_prep
     from b12x.preparation import FrozenMapping
 
     monkeypatch.delenv("B12X_DSA_HIER_PREFILTER", raising=False)
     monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
+    monkeypatch.delenv("B12X_DSA_SORT_PDL", raising=False)
+    monkeypatch.delenv("B12X_DSA_QUANT_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
+    default_pdl = sm120_decode_pdl_default(torch.device("cuda", 0))
     mxfp4_payload = (("cache_format", "mxfp4"),)
     fp8_payload = (("cache_format", "fp8"),)
     assert dsa_prep._compile_indexer_context_key(fp8_payload, (), 0) == ()
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, True)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        True,
+        default_pdl,
+        default_pdl,
+        default_pdl,
+    )
 
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        False,
+        default_pdl,
+        default_pdl,
+        default_pdl,
+    )
     monkeypatch.setenv("B12X_DSA_HIER_PREFILTER", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (False, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        False,
+        False,
+        default_pdl,
+        default_pdl,
+        default_pdl,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+        mp.setenv("B12X_DSA_QUANT_PDL", "0")
+        assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+            False,
+            False,
+            True,
+            True,
+            False,
+        )
+        mp.setenv("B12X_DSA_QUANT_PDL", "1")
+        assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+            False,
+            False,
+            True,
+            True,
+            True,
+        )
 
     # Verify MXFP4PreparedState rejects stale merge_splits facts rather than sizing
     # a smaller scratch buffer than the compiled kernel expects.
