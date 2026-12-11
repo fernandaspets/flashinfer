@@ -9,7 +9,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -33,8 +33,16 @@ def _dtype_name(dtype: torch.dtype) -> str:
 def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
     del caps, prefill_mg_enabled
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_DECODE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_MERGE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 
