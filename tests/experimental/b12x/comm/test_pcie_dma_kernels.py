@@ -297,6 +297,7 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
         ch._fp8 = ""
         ch._fp8_stage = None
         ch._fp8_stage_stride = 0
+        ch.device = torch.device("cpu")
         ch._pieces_override = 1
         ch._a2a_chunks_override = 0
         ch._closed = False
@@ -307,6 +308,9 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
+        ch._wait_done_base = ch._wait_done.data_ptr()
         ch._copy_stream = _St("copy", logs[r])
         ch._flag_stream = _St("flag", logs[r])
         ch._ag_copy_stream = _St("local", logs[r])
@@ -402,14 +406,14 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
                     "wait_prev_flag",
                     "main",
                     channels[r]._flag_ptr(r, done_slot),
-                    channels[r]._counter_ptr(channels[r]._wait_counters, done_slot),
+                    channels[r]._wait_counter_ptr(done_slot),
                 )
                 assert logs[r][1] == ("record_event", "main", "input_ready")
                 assert logs[r][-1] == (
                     "set_flag",
                     "main",
                     channels[r]._flag_ptr((r - 1) % world, done_slot),
-                    channels[r]._counter_ptr(channels[r]._send_counters, done_slot),
+                    channels[r]._send_counter_ptr(done_slot),
                 )
                 _exec_flag("wait_prev_flag", logs[r][0][2], logs[r][0][3])
             for r in range(world):
@@ -417,3 +421,187 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
             for r in range(world):
                 assert int(channels[r]._send_counters[done_slot].item()) == ring_ops_run
                 assert int(channels[r]._wait_counters[done_slot].item()) == ring_ops_run
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_non_16_world_counters_live_in_ipc_slab_and_reset_with_slab(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+) -> None:
+    """Non-TP16 monotonic counters must live in the IPC slab so zeroing peer
+    storage resets flags and counters together for entry dma_wait_prev_flag."""
+    import ctypes
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie._dma_preparation import _DmaExecutionState
+    from b12x.comm.pcie.pcie_dma import (
+        FLAG_SLOTS,
+        FLAG_STRIDE,
+        SCRATCH_ALIGN,
+        PCIeDmaAllReduce,
+        _align_up,
+    )
+
+    shard_elems = 16
+    max_bytes = world_size * shard_elems * 2
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
+    header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
+    slabs: list[torch.Tensor] = []
+    channels: list[PCIeDmaAllReduce] = []
+    states: list[_DmaExecutionState] = []
+    logs: list[list[tuple]] = [[] for _ in range(world_size)]
+    active: list[object | None] = [None] * world_size
+
+    class _Ev:
+        def record(self, _stream):
+            pass
+
+    class _St:
+        def wait_event(self, _ev):
+            pass
+
+        def wait_stream(self, _other):
+            pass
+
+    class _RecKernels:
+        dma_quant = None
+        dma_dequant_store = None
+        dma_dequant_add_quant = None
+
+        def __init__(self, log):
+            self._log = log
+
+        def dma_copy(self, *_args):
+            pass
+
+        def dma_set_flag(self, fptr, cptr):
+            self._log.append(("set_flag", fptr, cptr))
+
+        def dma_wait_flag(self, fptr, cptr):
+            self._log.append(("wait_flag", fptr, cptr))
+
+        def dma_wait_prev_flag(self, fptr, cptr):
+            self._log.append(("wait_prev_flag", fptr, cptr))
+
+        def dma_add(self, *_args, wait=None):
+            if wait is not None:
+                self._log.append(("wait_flag", wait[0], wait[1]))
+
+    expected_shard_cap = _align_up(
+        (max_bytes + world_size - 1) // world_size, SCRATCH_ALIGN
+    )
+    expected_slab_bytes = header_bytes + 2 * (world_size - 1) * expected_shard_cap
+    slabs = [
+        torch.zeros(expected_slab_bytes, dtype=torch.uint8) for _ in range(world_size)
+    ]
+    peer_ptrs = [s.data_ptr() for s in slabs]
+
+    cur_rank = [0]
+    monkeypatch.setattr(pcie_dma.dist, "get_rank", lambda group: cur_rank[0])
+    monkeypatch.setattr(pcie_dma.dist, "get_world_size", lambda group: world_size)
+    monkeypatch.setattr(
+        pcie_dma, "_load_kernels", lambda _ipc: _RecKernels(logs[cur_rank[0]])
+    )
+    monkeypatch.setattr(pcie_dma, "_create_high_priority_stream", lambda _dev: _St())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: _Ev())
+
+    def _alloc_shared(_grp, nbytes, zero_fill=True, ipc=None):
+        assert nbytes == expected_slab_bytes
+        return SimpleNamespace(
+            local_ptr=peer_ptrs[cur_rank[0]],
+            peer_ptrs=list(peer_ptrs),
+            nbytes=nbytes,
+        )
+
+    monkeypatch.setattr(
+        pcie_dma.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(_alloc_shared),
+    )
+
+    for r in range(world_size):
+        cur_rank[0] = r
+        ch = PCIeDmaAllReduce(
+            exchange_group=object(),
+            device=f"cuda:{r}",
+            max_bytes=max_bytes,
+            fp8="",
+            ipc=object(),
+        )
+        assert ch._slab_nbytes == expected_slab_bytes
+        assert header_bytes % SCRATCH_ALIGN == 0
+        assert ch._send_counters is None
+        assert ch._wait_counters is None
+        assert ch._wait_done is None
+        local = peer_ptrs[r]
+        counter_lo = local + flags_bytes
+        counter_hi = local + header_bytes
+        assert ch._scratch_base == [ptr + header_bytes for ptr in peer_ptrs]
+        seen_addrs: set[int] = set()
+        for slot in range(FLAG_SLOTS):
+            for addr in (
+                ch._send_counter_ptr(slot),
+                ch._wait_counter_ptr(slot),
+                ch._wait_done_ptr(slot),
+            ):
+                assert counter_lo <= addr <= counter_hi - 4
+                assert addr not in seen_addrs
+                seen_addrs.add(addr)
+        ch.device = torch.device("cpu")
+        ch._pieces_override = 1
+        channels.append(ch)
+        states.append(
+            _DmaExecutionState(
+                query=SimpleNamespace(rank=r, world_size=world_size),
+                runtime=ch,
+                launchers=None,
+            )
+        )
+
+    @contextmanager
+    def _fake_ctx(stream):
+        r = cur_rank[0]
+        prev = active[r]
+        active[r] = stream
+        try:
+            yield
+        finally:
+            active[r] = prev
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: active[cur_rank[0]])
+    monkeypatch.setattr(torch.cuda, "stream", _fake_ctx)
+
+    def _run_one_all_reduce(expected_done: int) -> None:
+        for r in range(world_size):
+            logs[r].clear()
+            cur_rank[0] = r
+            active[r] = _St()
+            states[r].run(
+                torch.zeros(world_size * shard_elems, dtype=torch.bfloat16),
+                out=torch.zeros(world_size * shard_elems, dtype=torch.bfloat16),
+            )
+        for r in range(world_size):
+            op, fptr, cptr = logs[r][0]
+            assert op == "wait_prev_flag"
+            c = ctypes.c_uint32.from_address(cptr)
+            f = ctypes.c_uint32.from_address(fptr)
+            assert c.value == expected_done
+            assert f.value == expected_done
+            c.value += 1
+        for r in range(world_size):
+            op, fptr, cptr = logs[r][-1]
+            assert op == "set_flag"
+            c = ctypes.c_uint32.from_address(cptr)
+            f = ctypes.c_uint32.from_address(fptr)
+            c.value += 1
+            f.value = c.value
+
+    _run_one_all_reduce(expected_done=0)
+    _run_one_all_reduce(expected_done=1)
+    # Simulate export-time peer storage reset (zeroing each rank's IPC slab).
+    for slab in slabs:
+        slab.zero_()
+    _run_one_all_reduce(expected_done=0)
