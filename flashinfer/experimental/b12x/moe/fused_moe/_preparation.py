@@ -17,7 +17,7 @@ from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
     FrozenMapping,
@@ -42,6 +42,10 @@ from ._tuning import (
     MoeNvfp4DecodeTcDirectPoolQuery,
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
+    contract_for_query,
+    _is_ep_world_size,
+    _is_valid_single_rank_ep,
+    route_contract_for_query,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 from .planning import _packed_recipe
@@ -81,6 +85,8 @@ class RouteTopKInvocation:
     topk_row_stride: int | None = None
     ids_row_stride: int | None = None
     weights_row_stride: int | None = None
+    ep_world_size: int = 1
+    ep_layout: str = "interleaved"
 
     def query(self):
         from ._tuning import MoeRouteQuery
@@ -101,6 +107,12 @@ class RouteTopKInvocation:
             topk_row_stride=self.topk_row_stride or self.top_k,
             ids_row_stride=self.ids_row_stride or self.top_k,
             weights_row_stride=self.weights_row_stride or self.top_k,
+            ep_world_size=self.ep_world_size,
+            ep_layout=(
+                "interleaved"
+                if _is_valid_single_rank_ep(self.ep_world_size, self.ep_layout)
+                else self.ep_layout
+            ),
         )
 
 
@@ -322,6 +334,7 @@ def _query(
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
+        ep_local_world_size=capacity.ep_local_world_size,
     )
 
 
@@ -358,6 +371,7 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
     """Encode kernel inputs without search-effort policy."""
     payload = query.to_dict()
     payload.pop("autotune_effort")
+    payload.pop("ep_local_world_size", None)
     return payload
 
 
@@ -1042,8 +1056,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     n64_repacked = bool(
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and int(n) % 128 == 64
-        and _impl.is_gated_moe_activation(plan.activation)
+        and _impl._uses_w4a8_n64_repack(n, plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)
@@ -1177,11 +1190,13 @@ def _nvfp4_decode_tc_launches(plan, caps):
 
 
 def _compact_launches(plan, caps):
+    from . import _impl
+
     if not (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.n % 128 == 64
+        and _impl._uses_w4a8_n64_repack(plan.n, plan.activation)
     ):
         return None
     from b12x._lib.quant.mxfp8_rows import (
@@ -1196,6 +1211,11 @@ def _compact_launches(plan, caps):
     ordinal = plan.device.index
     sms = get_active_sm_count(plan.device)
     subgroup, threads = mxfp8_rows_quant_launch_options(m, "linear")
+    compact_pdl = sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_W4A8_COMPACT_PDL",
+        default=(sm120_decode_pdl_default(ordinal) or get_sm_version(ordinal) == 121),
+    )
     quantize = _get_compiled_mxfp8_rows_quant(
         plan.k,
         torch.bfloat16,
@@ -1204,6 +1224,7 @@ def _compact_launches(plan, caps):
         "linear",
         device_ordinal=ordinal,
         sm_count=sms,
+        release_dependents=compact_pdl,
     )
     kernels = {
         dtype: _compiled_direct_w4a8_compact(
@@ -1407,6 +1428,86 @@ def _program_carriers(
             # The A operands come from the fused boundary, not from the
             # kernel its run launches.
             trellis_options["trellis_pre_quantized_a"] = True
+        selected_tile_m = _impl._select_dynamic_tile_mn(
+            plan.routed_rows,
+            dynamic["n"],
+            plan.quant_mode,
+            num_experts=plan.weight_E,
+            activation=plan.activation,
+            planned_tile_m=dynamic["planned_tile_m"],
+        )[0]
+        core_plan = getattr(scratch, "_core_workspace_plan", None)
+        scratch_bytes = (
+            {
+                spec.name: math.prod(spec.shape) * spec.dtype.itemsize
+                for spec in core_plan.tensor_specs
+                if spec.name in ("packed_input", "packed_input_scale")
+            }
+            if core_plan is not None
+            else {}
+        )
+        materialize_intermediate = bool(
+            not dynamic["raw_routes"]
+            and (
+                dynamic["w4a8_n64_repacked"]
+                or _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=plan.quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=dynamic["n"],
+                    w4a8_repacked=dynamic["w4a8_repacked"],
+                    share_input_across_experts=dynamic["share_input_across_experts"],
+                    deterministic_output=plan.deterministic_output,
+                    planned_tile_m=dynamic["planned_tile_m"],
+                    trellis_codebook=trellis_codebook,
+                )
+            )
+        )
+        bf16_fast_prequant = _impl._w4a8_bf16_fast_prequant_eligible(
+            prequantized_input=dynamic["prequantized_input"],
+            external_route_plan=dynamic["external_route_plan"],
+            raw_routes=dynamic["raw_routes"],
+            quant_mode=plan.quant_mode,
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            materialize_intermediate=materialize_intermediate,
+            selected_tile_m=selected_tile_m,
+            direct_routing=dynamic["direct_routing"],
+            w4a8_trellis=bool(caps.weight_plan.trellis_bits or 0),
+            m=exact_m,
+            k=plan.k,
+            input_dtype=getattr(plan, "dtype", None),
+            packed_a_bytes=scratch_bytes.get("packed_input", 0),
+            scale_bytes=scratch_bytes.get("packed_input_scale", 0),
+        )
+        effective_prequant = bool(dynamic["prequantized_input"] or bf16_fast_prequant)
+        if bf16_fast_prequant:
+            from b12x._lib.quant.mxfp8_rows import (
+                _get_compiled_mxfp8_rows_quant,
+                mxfp8_rows_quant_launch_options,
+            )
+
+            subgroup_width, threads = mxfp8_rows_quant_launch_options(exact_m, "linear")
+            use_phase_pdl = sm120_consumer_pdl_enabled(
+                plan.device,
+                env_var="B12X_MOE_PHASE_PDL",
+                default=sm120_decode_pdl_default(plan.device),
+            )
+            launches.append(
+                _get_compiled_mxfp8_rows_quant(
+                    plan.k,
+                    torch.bfloat16,
+                    subgroup_width,
+                    threads,
+                    "linear",
+                    0.0,
+                    release_dependents=use_phase_pdl,
+                    device_ordinal=plan.device.index,
+                )
+            )
         for dtype in (torch.int32, torch.int64):
             launch, _ = _impl._get_dynamic_kernel(
                 plan.weight_E,
@@ -1436,7 +1537,7 @@ def _program_carriers(
                 direct_routing=dynamic["direct_routing"],
                 external_route_plan=dynamic["external_route_plan"],
                 share_input_across_experts=dynamic["share_input_across_experts"],
-                prequantized_input=dynamic["prequantized_input"],
+                prequantized_input=effective_prequant,
                 deterministic_output=plan.deterministic_output,
                 raw_routes=dynamic["raw_routes"],
                 split_fc1_scales=caps.split_fc1_scales,
@@ -1467,39 +1568,57 @@ def _program_carriers(
                 for dtype in (torch.int32, torch.int64)
             )
         if plan.deterministic_output:
-            from b12x.moe._shared.kernels.w4a16.kernel.sum import (
-                _select_w4a16_topk_sum_vec8_tiles_h,
-            )
-            from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
-                compile_w4a16_topk_sum,
-            )
-
-            # The dynamic kernel writes one result per routed pair. Its
-            # deterministic reduction is a separate retained launch. Warm every
-            # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
-            # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
-            element_dtype = _impl._w4a16_element_dtype(plan.dtype)
-            seen_tiles_h: set[int | None] = set()
-            for sum_m in (1, exact_m):
-                tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
-                    m=sum_m,
-                    topk=plan.num_topk,
-                    hidden_size=plan.k,
+            if plan.weight_E > 0 and plan.k % 256 == 0 and plan.dtype == torch.bfloat16:
+                use_sum_pdl = sm120_consumer_pdl_enabled(
+                    plan.device,
+                    env_var="B12X_MOE_PHASE_PDL",
+                    default=sm120_decode_pdl_default(plan.device),
                 )
-                if tiles_h in seen_tiles_h:
-                    continue
-                seen_tiles_h.add(tiles_h)
-                for dtype in (torch.int32, torch.int64):
+                for ids_dtype in (torch.int32, torch.int64):
                     launches.append(
-                        compile_w4a16_topk_sum(
-                            m=sum_m,
-                            topk=plan.num_topk,
-                            hidden_size=plan.k,
-                            element_dtype=element_dtype,
-                            apply_topk_weights=False,
-                            route_ids_dtype=dtype,
+                        _impl._get_compact_topk_sum_launcher(
+                            k=plan.k,
+                            num_topk=plan.num_topk,
+                            num_experts=plan.weight_E,
+                            ids_dtype=ids_dtype,
+                            use_pdl=use_sum_pdl,
+                            device=plan.device,
                         )
                     )
+            else:
+                from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+                    _select_w4a16_topk_sum_vec8_tiles_h,
+                )
+                from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+                    compile_w4a16_topk_sum,
+                )
+
+                # The dynamic kernel writes one result per routed pair. Its
+                # deterministic reduction is a separate retained launch. Warm every
+                # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
+                # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
+                element_dtype = _impl._w4a16_element_dtype(plan.dtype)
+                seen_tiles_h: set[int | None] = set()
+                for sum_m in (1, exact_m):
+                    tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
+                        m=sum_m,
+                        topk=plan.num_topk,
+                        hidden_size=plan.k,
+                    )
+                    if tiles_h in seen_tiles_h:
+                        continue
+                    seen_tiles_h.add(tiles_h)
+                    for dtype in (torch.int32, torch.int64):
+                        launches.append(
+                            compile_w4a16_topk_sum(
+                                m=sum_m,
+                                topk=plan.num_topk,
+                                hidden_size=plan.k,
+                                element_dtype=element_dtype,
+                                apply_topk_weights=False,
+                                route_ids_dtype=dtype,
+                            )
+                        )
     return tuple(launches)
 
 
@@ -1559,8 +1678,19 @@ def _fused_moe_pdl_key(
 ):
     del query_payload, config_payload, weight_payload, scale_counts
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_W4A8_COMPACT_PDL",
+            default=(
+                sm120_decode_pdl_default(ordinal) or get_sm_version(ordinal) == 121
+            ),
+        ),
         sm120_consumer_pdl_enabled(ordinal, default=True),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MOE_PHASE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 
@@ -1889,6 +2019,7 @@ class _FusedMoeState:
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+    ep_local_world_size: int = 1
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -2133,6 +2264,8 @@ class _FusedMoeState:
                 route_pack.max_route_blocks,
             ):
                 binding = replace(binding, csf_route_pack=True)
+        if self.ep_local_world_size > 1:
+            binding = replace(binding, ep_local_world_size=self.ep_local_world_size)
         return binding
 
     def run(self, binding):
@@ -2799,10 +2932,11 @@ def plan(
                 else None,
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 csf_inline_validation_cache=csf_inline_validation_cache,
+                ep_local_world_size=query.ep_local_world_size,
             )
 
         return Plan(
-            contract=TUNING,
+            contract=contract_for_query(query),
             query=query,
             invocation=declaration_invocation,
             override=override,
@@ -2903,6 +3037,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                         "num_topk": int(plan.num_topk),
                         "full_route_plan": full_route_plan,
                         "store_pair_idx": bool(det or raw_routes),
+                        "live_tokens_v1": True,
                     }
                 )
         return tuple(payloads)
@@ -2943,8 +3078,21 @@ def compile_dynamic_route_plan(payload, ordinal):
         full_route_plan = bool(payload["full_route_plan"])
         store_pair_idx = bool(payload["store_pair_idx"])
         rows = _impl._DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+        max_tokens = max(1, rows // max(1, num_topk))
         compiled = []
         with torch.cuda.device(ordinal):
+            if full_route_plan and not store_pair_idx:
+                compiled.append(
+                    _impl._prequant_zero_scatter_live_kernel.warmup(
+                        MockTensor(torch.int64, (max_tokens * 640,)),
+                        MockTensor(torch.int32, (1,)),
+                        max_tokens,
+                        640,
+                        BLOCK_I64=1024,
+                        num_warps=4,
+                        grid=(1,),
+                    )
+                )
             compiled.append(
                 _impl._prequant_route_init_zero_kernel.warmup(
                     MockTensor(torch.int32, (num_experts,)),
@@ -2965,7 +3113,11 @@ def compile_dynamic_route_plan(payload, ordinal):
                     MockTensor(ids_dtype, (rows,)),
                     MockTensor(torch.int32, (num_experts,)),
                     rows,
+                    MockTensor(torch.int32, (1,)),
+                    1,
+                    max_tokens,
                     NUM_EXPERTS=num_experts,
+                    NUM_TOPK=num_topk,
                     BLOCK_ROUTES=_impl._PREQUANT_ROUTE_HIST_BLOCK,
                     num_warps=4,
                     grid=(1,),
@@ -2996,6 +3148,9 @@ def compile_dynamic_route_plan(payload, ordinal):
                         MockTensor(torch.int32, (rows,)),
                         rows,
                         5,
+                        MockTensor(torch.int32, (1,)),
+                        1,
+                        max_tokens,
                         NUM_EXPERTS=num_experts,
                         NUM_TOPK=num_topk,
                         TILE_M=tile_m,
@@ -3032,49 +3187,95 @@ def compile_dynamic_route_plan(payload, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _route_topk_pdl_key(query_payload, ordinal):
+    del query_payload
+    return sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_ROUTE_TOPK_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
+
+
+@program_cache(scope="preparation", context_key=_route_topk_pdl_key)
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton
-    from b12x.moe._shared.routing import _route_topk_kernel
+    from b12x.moe._shared.routing import (
+        _route_topk_ep_local_kernel,
+        _route_topk_kernel,
+    )
     from ._tuning import MoeRouteQuery
 
     query = MoeRouteQuery(**dict(query_payload))
-    ROUTE_TUNING.validate_query(query, None)
+    route_contract_for_query(query).validate_query(query, None)
+    logits_dtype = getattr(torch, query.logits_dtype)
+    from b12x.moe._shared.routing_cute import (
+        compile_cute_route_topk,
+        supports_cute_route_topk,
+    )
+
+    if query.ep_world_size == 1 and supports_cute_route_topk(
+        score_func=query.score_func,
+        num_experts=query.num_experts,
+        top_k=query.top_k,
+        logits_dtype=logits_dtype,
+    ):
+        return compile_cute_route_topk(
+            ordinal=ordinal,
+            logits_dtype=logits_dtype,
+            num_experts=query.num_experts,
+            top_k=query.top_k,
+            num_tokens=query.num_tokens,
+            renormalize=query.renormalize,
+            has_correction_bias=query.has_correction_bias,
+            has_image_bias=(query.has_image_correction_bias and query.has_image_mask),
+            has_valid_tokens=query.has_valid_tokens,
+        )
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     use_pdl = get_sm_version(ordinal) >= 120
+    base_args = (
+        getattr(torch, query.logits_dtype),
+        torch.float32,
+        torch.int32,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.bool if query.has_image_mask else torch.float32,
+        query.logits_row_stride,
+        query.topk_row_stride,
+        query.ids_row_stride,
+        query.weights_row_stride,
+        1 if query.has_correction_bias else 0,
+        1 if query.has_image_correction_bias else 0,
+        1 if query.has_image_mask else 0,
+        query.routed_scaling_factor,
+        query.num_experts,
+        torch.int32,
+    )
+    warmup_kwargs = {
+        "BLOCK_E": block_e,
+        "TOP_K": query.top_k,
+        "TOPK_BLOCK": topk_block,
+        "RENORMALIZE": query.renormalize,
+        "SCORE_FUNC": query.score_func,
+        "HAS_CORRECTION_BIAS": query.has_correction_bias,
+        "HAS_IMAGE_BIAS": query.has_image_correction_bias,
+        "HAS_VALID_TOKENS": query.has_valid_tokens,
+        "USE_PDL": use_pdl,
+        "num_warps": 4 if block_e <= 512 else 8,
+        "grid": (query.num_tokens,),
+    }
     with torch.cuda.device(ordinal):
-        return _route_topk_kernel.warmup(
-            getattr(torch, query.logits_dtype),
-            torch.float32,
-            torch.int32,
-            torch.float32,
-            torch.float32,
-            torch.float32,
-            torch.bool if query.has_image_mask else torch.float32,
-            query.logits_row_stride,
-            query.topk_row_stride,
-            query.ids_row_stride,
-            query.weights_row_stride,
-            1 if query.has_correction_bias else 0,
-            1 if query.has_image_correction_bias else 0,
-            1 if query.has_image_mask else 0,
-            query.routed_scaling_factor,
-            query.num_experts,
-            torch.int32,
-            BLOCK_E=block_e,
-            TOP_K=query.top_k,
-            TOPK_BLOCK=topk_block,
-            RENORMALIZE=query.renormalize,
-            SCORE_FUNC=query.score_func,
-            HAS_CORRECTION_BIAS=query.has_correction_bias,
-            HAS_IMAGE_BIAS=query.has_image_correction_bias,
-            HAS_VALID_TOKENS=query.has_valid_tokens,
-            USE_PDL=use_pdl,
-            num_warps=4 if block_e <= 512 else 8,
-            grid=(query.num_tokens,),
-        )
+        if _is_ep_world_size(query.ep_world_size):
+            return _route_topk_ep_local_kernel.warmup(
+                *base_args,
+                torch.int32,
+                EP_WORLD_SIZE=query.ep_world_size,
+                EP_CONTIGUOUS=(query.ep_layout == "contiguous"),
+                **warmup_kwargs,
+            )
+        return _route_topk_kernel.warmup(*base_args, **warmup_kwargs)
 
 
 @dataclass(frozen=True)
@@ -3107,6 +3308,7 @@ class _RouteTopKState:
         image_correction_bias = kwargs.pop("image_correction_bias", None)
         image_mask = kwargs.pop("image_mask", None)
         num_valid_tokens = kwargs.pop("num_valid_tokens", None)
+        ep_rank = kwargs.pop("ep_rank", None)
         if (num_valid_tokens is not None) != self.query.has_valid_tokens:
             raise ValueError(
                 "valid-token count differs from the prepared route invocation"
@@ -3123,6 +3325,10 @@ class _RouteTopKState:
             raise ValueError(
                 "image routing controls differ from the prepared route invocation"
             )
+        if (ep_rank is not None) != _is_ep_world_size(self.query.ep_world_size):
+            raise ValueError(
+                "EP rank tensor presence differs from the prepared route invocation"
+            )
         route_topk(
             router_logits,
             topk_logits,
@@ -3135,6 +3341,9 @@ class _RouteTopKState:
             image_mask=image_mask,
             num_valid_tokens=num_valid_tokens,
             routed_scaling_factor=self.query.routed_scaling_factor,
+            ep_world_size=self.query.ep_world_size,
+            ep_layout=self.query.ep_layout,
+            ep_rank=ep_rank,
             _launcher=self.launcher,
             **kwargs,
         )
@@ -3175,24 +3384,25 @@ def plan_route_topk(
     if not isinstance(invocation, RouteTopKInvocation):
         raise TypeError("route_topk preparation requires RouteTopKInvocation")
     query = invocation.query()
+    contract = route_contract_for_query(query)
     declaration_invocation = FrozenMapping(declaration_invocation)
 
     def jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.moe.fused_moe._preparation:compile_route_topk",
-                ROUTE_TUNING.encode_query(query),
+                contract.encode_query(query),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, device):
         return _RouteTopKState(
-            query, compile_route_topk(ROUTE_TUNING.encode_query(query), device.ordinal)
+            query, compile_route_topk(contract.encode_query(query), device.ordinal)
         )
 
     return Plan(
-        contract=ROUTE_TUNING,
+        contract=contract,
         query=query,
         invocation=declaration_invocation,
         override=override,

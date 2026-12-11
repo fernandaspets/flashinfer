@@ -62,8 +62,8 @@ def _assert_bf16_parity(
 
 @pytest.mark.parametrize("identity", [IDENTITY_SM120, IDENTITY_SM121])
 def test_nvfp4_tc_gemv_tuning_contracts_and_defaults(identity):
-    # M <= 32 without activation scale -> defaults to tc_gemv.
-    for m in (1, 7, 8, 14, 16, 28, 32):
+    # M <= 64 without activation scale -> defaults to tc_gemv.
+    for m in (1, 7, 8, 14, 16, 28, 32, 48, 56, 64):
         q = BlockscaledQuery(
             recipe="nvfp4",
             num_tokens=m,
@@ -95,17 +95,17 @@ def test_nvfp4_tc_gemv_tuning_contracts_and_defaults(identity):
     q_m9 = replace(q_m8, num_tokens=9)
     assert TUNING.default_config(q_m9, identity).mode == "quantized"
 
-    # M = 33 -> falls back to TMA DenseGemmKernel.
-    q_m33 = BlockscaledQuery(
+    # M = 65 -> falls back to TMA DenseGemmKernel.
+    q_m65 = BlockscaledQuery(
         recipe="nvfp4",
-        num_tokens=33,
+        num_tokens=65,
         in_features=5120,
         padded_in_features=5120,
         out_features=32320,
         activation_mode="a16",
     )
-    assert not nvfp4_a16_tc_gemv_eligible(q_m33, identity)
-    assert TUNING.default_config(q_m33, identity).a16_backend == "auto"
+    assert not nvfp4_a16_tc_gemv_eligible(q_m65, identity)
+    assert TUNING.default_config(q_m65, identity).a16_backend == "auto"
 
     # Non-K64-aligned K=96 -> ineligible for tc_gemv, falls back to TMA.
     q_k96 = BlockscaledQuery(

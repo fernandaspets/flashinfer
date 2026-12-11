@@ -1104,7 +1104,35 @@ def test_sm121_small_and_medium_n_decode_defaults():
                 TUNING.validate_config(q, default, gb10)
                 choices = {c for _, c in TUNING.choices(q, gb10)}
                 off_choices = {
-                    c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+                    c
+                    for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
                 }
                 assert default in choices
                 assert off_choices == {default}
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32])
+def test_router_tc_split_k_skips_sparse_second_wave_on_188_sms(rows):
+    # N=384 -> 24 column blocks: split_k=8 launches 192 CTAs, a 4-CTA second wave
+    # on 188 SMs, while split_k=4/5 fit one wave above the DRAM CTA floor.
+    q = replace(query(), max_rows=rows, in_features=5120, out_features=384)
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    tc_splits = {c.split_k for _, c in TUNING.choices(q, rtx) if c.backend == "tc"}
+    assert 8 not in tc_splits
+    assert {4, 5} <= tc_splits
+    assert any(
+        c == GemvConfig(backend="tc", split_k=8) for _, c in TUNING.choices(q, None)
+    )
+
+
+def test_wide_n_tc_split_k_pruned_and_default_in_space():
+    for sms in (188, 256):
+        dev = DeviceIdentity("nvidia", (12, 0), sms, f"SM120-{sms}")
+        for n in (384, 512, 1024, 1536, 2048, 4096):
+            for rows in (1, 8, 16):
+                q = replace(query(), max_rows=rows, in_features=5120, out_features=n)
+                default = TUNING.default_config(q, dev)
+                choices = {c for _, c in TUNING.choices(q, dev)}
+                assert default in choices
+                if n >= 1536:
+                    assert all(c.split_k == 1 for c in choices if c.backend == "tc")

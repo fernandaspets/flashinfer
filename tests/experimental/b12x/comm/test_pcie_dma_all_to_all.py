@@ -343,6 +343,8 @@ def _execute_simulated_all_to_all(
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
         ch._copy_stream = _FakeStream("copy", per_rank_events[r])
         ch._flag_stream = _FakeStream("flag", per_rank_events[r])
         ch._input_ready = _FakeEvent("input_ready")

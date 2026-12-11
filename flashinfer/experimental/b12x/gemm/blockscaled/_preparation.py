@@ -22,7 +22,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
@@ -35,6 +35,7 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
+    prefill_variant_flags,
     quantized_expected_m,
     quantized_query,
 )
@@ -61,10 +62,19 @@ def _lower_dense_with_hint(query, config, device, expected_m):
 
     inner = quantized_query(query, expected_m=expected_m)
     if config.dense_config is not None:
-        return _configured_lowering(
+        lowering = _configured_lowering(
             inner, DENSE_TUNING.decode_config(config.dense_config), device.identity
         )
-    return _default_lowering(inner, device.identity)
+    else:
+        lowering = _default_lowering(inner, device.identity)
+    if config.prefill_variant is not None and lowering.mma_tiler_mn == (128, 256):
+        atom_241, use_sk = prefill_variant_flags(config.prefill_variant)
+        lowering = replace(
+            lowering,
+            prefill_atom_241=atom_241,
+            prefill_streamk=use_sk,
+        )
+    return lowering
 
 
 def _has_mxfp8_prefill_regime(query):
@@ -86,7 +96,7 @@ def _short_dense_lowering(query, config, device):
     if not _has_mxfp8_prefill_regime(query):
         return None
     return _lower_dense_with_hint(
-        query, replace(config, dense_config=None), device, None
+        query, replace(config, dense_config=None, prefill_variant=None), device, None
     )
 
 
@@ -125,9 +135,25 @@ def _packed_pdl_key(
         capability,
     )
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MXFP8_TC_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_NVFP4_TC_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BLOCKSCALED_QUANT_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        sm120_dsmem_context_key(
+            ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=True
+        ),
     )
 
 
@@ -154,9 +180,18 @@ def compile_packed(
             from b12x.norm.hyperconnection import _cute as activation
 
             activation_program["swiglu"] = activation._compile(
-                ("blockscaled_swiglu_bf16", query.in_features),
+                (
+                    "blockscaled_swiglu_bf16",
+                    query.in_features,
+                    query.swiglu_limit,
+                    query.round_silu,
+                ),
                 activation._Pointwise(
-                    "swiglu", cutlass.BFloat16, query.in_features, float("inf"), True
+                    "swiglu",
+                    cutlass.BFloat16,
+                    query.in_features,
+                    float("inf") if query.swiglu_limit is None else query.swiglu_limit,
+                    query.round_silu,
                 ),
                 3,
                 torch.device("cuda", ordinal),
@@ -306,7 +341,15 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
-            programs["quantize"] = _quantize._quantize.warmup(
+            quant_pdl = bool(
+                query.num_tokens <= 64
+                and sm120_consumer_pdl_enabled(
+                    ordinal,
+                    env_var="B12X_BLOCKSCALED_QUANT_PDL",
+                    default=sm120_decode_pdl_default(ordinal),
+                )
+            )
+            programs["quantize"] = _quantize._blockscaled_quantize_kernel.warmup(
                 torch.bfloat16,
                 torch.uint8 if fp4 else torch.float8_e4m3fn,
                 torch.uint8,
@@ -327,6 +370,9 @@ def compile_packed(
                         dense_payload
                     ),
                 ),
+                PDL=quant_pdl,
+                SWIGLU_LIMIT=query.swiglu_limit,
+                ROUND_SILU=query.round_silu,
                 grid=(
                     query.num_tokens,
                     triton.cdiv(query.padded_in_features // group, 16),
@@ -335,7 +381,9 @@ def compile_packed(
                 num_warps=4,
                 num_stages=1,
                 enable_fp_fusion=False,
+                launch_pdl=quant_pdl,
             )
+            programs["quantize_pdl"] = quant_pdl
         return programs
 
 
@@ -373,6 +421,57 @@ def _workspace_bytes(query, config, device=None):
     )
 
 
+def _streamk_workspace_bytes(query, config, device) -> int:
+    """Transient Stream-K scratch for Prefill128x256 (0 B for owned/non-128x256)."""
+    if (
+        query.workspace_form != "provided"
+        or config.mode == "a16"
+        or query.recipe != "mxfp8"
+        or config.dense_config is None
+    ):
+        return 0
+    if (
+        config.dense_config.get("tile_m") != 128
+        or config.dense_config.get("tile_n") != 256
+        or (config.dense_config.get("split_k_slices") or 1) != 1
+        or config.dense_config.get("swap_ab")
+    ):
+        return 0
+    if config.prefill_variant in ("v15_421_dp", "v15_241_dp"):
+        return 0
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        streamk_required_bytes,
+        streamk_should_auto_enable,
+    )
+    from b12x._lib.dense_gemm.config import (
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+    )
+
+    if not (_prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled()):
+        return 0
+    sm_count = (
+        int(device.sm_count)
+        if device is not None and getattr(device, "sm_count", None)
+        else 188
+    )
+    if config.prefill_variant is None and not streamk_should_auto_enable(
+        query.num_tokens,
+        query.out_features,
+        1,
+        query.padded_in_features,
+        sm_count,
+    ):
+        return 0
+    return streamk_required_bytes(
+        query.num_tokens,
+        query.out_features,
+        1,
+        query.padded_in_features,
+        sm_count,
+    )
+
+
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
         if config.a16_backend == "tc_gemv":
@@ -401,11 +500,12 @@ def _projection_workspace_bytes(query, config, device):
             return max(partials, query.out_features * query.in_features * 2)
         return partials
     if functional_mxfp8_quantization(query, config):
+        base_bytes = 0
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
             slices = _quantized_workspace_slices(query, config, device)
             if slices > 1:
-                return slices * query.num_tokens * query.out_features * 4
-        return 0
+                base_bytes = slices * query.num_tokens * query.out_features * 4
+        return max(base_bytes, _streamk_workspace_bytes(query, config, device))
     return _quantized_layout(query, config, device)[-1]
 
 
@@ -423,7 +523,7 @@ def _quantized_workspace_slices(query, config, device):
 def _quantized_layout(query, config, device):
     from ._a16 import _layout
 
-    return _layout(
+    scale_start, alpha_start, partial_start, needed = _layout(
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
@@ -431,6 +531,10 @@ def _quantized_layout(query, config, device):
         (64, 64, _quantized_workspace_slices(query, config, device)),
         group=16 if query.recipe == "nvfp4" else 32,
     )
+    sk_bytes = _streamk_workspace_bytes(query, config, device)
+    if sk_bytes > 0:
+        needed = max(needed, partial_start + sk_bytes)
+    return scale_start, alpha_start, partial_start, needed
 
 
 @dataclass(frozen=True)
@@ -447,7 +551,7 @@ class _PackedExecutionState:
     mxfp8_bases: tuple | None = None
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
-    tc_flags: torch.Tensor | None = None
+    tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
 
     @property
     def owned_nbytes(self) -> int:
@@ -697,6 +801,7 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                 if nvfp4:
                     self.programs["gemm"](
                         src_2d,
@@ -704,12 +809,11 @@ class _PackedExecutionState:
                         scale_bytes,
                         global_scale,
                         out.view(m, q.out_features),
-                        workspace if config.split_k > 1 else None,
-                        self.tc_flags,
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
                 else:
-                    uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                     self.programs["gemm"](
                         src_2d,
                         values,
@@ -778,6 +882,9 @@ class _PackedExecutionState:
                 16,
                 config.fuse_swiglu,
                 _pad_activation_scale_rows(q, core.lowering),
+                self.programs["quantize_pdl"],
+                q.swiglu_limit,
+                q.round_silu,
             )
             grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
             self.programs["quantize"][grid](
@@ -849,10 +956,21 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if (
             config.mode != "a16"
             or config.a16_backend != "tc_gemv"
-            or query.recipe == "nvfp4"
             or config.split_k <= 1
         ):
             return False
+        if query.recipe == "nvfp4":
+            from ._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
+
+            return _nvfp4_tc_gemv_auto_dsmem(
+                ordinal,
+                query.out_features,
+                config.split_k,
+                config.tile_n or 16,
+                max_rows=query.num_tokens,
+                warps=config.mma_warps or 4,
+                padded_k=query.padded_in_features,
+            )
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(
@@ -981,7 +1099,6 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         gemm_uses_dsmem = bool(
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and query.recipe != "nvfp4"
             and config.split_k > 1
             and getattr(programs.get("gemm"), "use_dsmem", False)
         )
@@ -1078,6 +1195,8 @@ def _query_bf16_from_call(
     *,
     allow_bf16_atomic_reduction=True,
     source_activation="identity",
+    swiglu_limit=None,
+    round_silu=True,
     activation_mode="auto",
     activation_global_scale=None,
     out=None,
@@ -1121,6 +1240,8 @@ def _query_bf16_from_call(
         out_features=weight.out_features,
         activation_mode=activation_mode,
         source_activation=source_activation,
+        swiglu_limit=swiglu_limit,
+        round_silu=round_silu,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
         activation_scale_available=activation_global_scale is not None,
         global_scale_kind=weight.global_scale_kind if fp4 else "none",
@@ -1782,6 +1903,8 @@ def query_from_call(
     weight,
     *,
     source_activation="identity",
+    swiglu_limit=None,
+    round_silu=True,
     activation_mode="auto",
     activation_global_scale=None,
     out=None,
@@ -1811,14 +1934,18 @@ def query_from_call(
             weight,
             activation_mode=activation_mode,
             source_activation=source_activation,
+            swiglu_limit=swiglu_limit,
+            round_silu=round_silu,
             allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
             activation_global_scale=activation_global_scale,
             out=out,
             workspace=workspace,
             expected_m=expected_m,
         )
-    if source_activation != "identity":
-        raise ValueError("source activation requires a packed BF16 NVFP4 projection")
+    if source_activation != "identity" or swiglu_limit is not None or not round_silu:
+        raise ValueError(
+            "source activation requires a packed BF16 NVFP4 or MXFP8 projection"
+        )
     if isinstance(source, tuple) and isinstance(weight, tuple) and source[0].ndim == 3:
         from b12x.gemm._tuning import query_from_call as dense_query
 

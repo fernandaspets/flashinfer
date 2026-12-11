@@ -31,6 +31,10 @@ _OP_MODULES = (
 _FUNCTIONS = {
     "mm": ("._preparation", "mm"),
     "mxfp8_mm_bases": ("._preparation", "mxfp8_mm_bases"),
+    "MXFP8_MM_BASES_SUPPORTS_STRIDED_A": (
+        "._preparation",
+        "MXFP8_MM_BASES_SUPPORTS_STRIDED_A",
+    ),
     "plan": ("._preparation", "plan"),
     "DenseGemmQuery": ("._tuning", "DenseGemmQuery"),
     "DenseGemmConfig": ("._tuning", "DenseGemmConfig"),

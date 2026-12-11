@@ -2,12 +2,14 @@
 
 Every completed race appends one record to the ``ledger_v1`` table of the
 race-progress database that sits next to the selection cache. A record holds
-the component, encoded query, invocation, pin and dependencies; the effort and
-coverage; the measurement protocol; every candidate with its assignment,
-lowered configuration, program keys, the lowest autotune effort that admits it,
-and its per-round timings; the batches that compared candidates; the rejected
+the component, encoded query, invocation, pin, dependency names and selected
+dependency payloads, and a collective race's members; the effort and coverage;
+the measurement protocol; every candidate with its assignment, lowered
+configuration, program keys, the lowest autotune effort that admits it, and its
+per-round timings; the batches that compared candidates; the rejected
 candidates; and the wall seconds of each phase. Records are append-only, so
 repeated tunings of one query accumulate as replications of the same race.
+Each record also feeds per-candidate restore rows (``_restore``).
 
 ``b12x.tools.tuning_ledger`` reads the records and reports default regret,
 pruning regret per effort level, winner margins, round-to-round noise, and
@@ -62,6 +64,19 @@ def admission_levels(space, candidates, *, cartesian_count=None):
             for effort in EFFORT_LEVELS
         }
     return levels, counts
+
+
+def measurement_protocol(session):
+    """The measurement settings a recorded latency depends on."""
+    return {
+        "rounds": session.rounds,
+        "samples": session.samples,
+        "race_batch": session.race_batch,
+        "cache_policy": session.cache_policy,
+        "elimination_margin": ELIMINATION_MARGIN,
+        "survivor_rounds": SURVIVOR_ROUNDS,
+        "round_budget_us": ROUND_BUDGET_US,
+    }
 
 
 class RaceLedger:
@@ -169,7 +184,20 @@ class RaceLedger:
                 champion_index=champion_index,
                 rejected_count=rejected_count,
             )
-            cache_factory().append_ledger(
+            cache = cache_factory()
+            local = set(self.local_indices)
+            self.job._record_artifact_digests(
+                cache,
+                {
+                    program
+                    for index, (_, config) in enumerate(self.obligation.candidates)
+                    if index in local
+                    for program in self.obligation.programs.get(
+                        self.job._payload(self.obligation, config), ()
+                    )
+                },
+            )
+            cache.append_ledger(
                 self.obligation.key,
                 shard_index=self.shard_index,
                 shard_count=self.shard_count,
@@ -237,22 +265,21 @@ class RaceLedger:
             "key": obligation.key,
             "request": request.name,
             "component_id": plan.component_id,
+            "query_schema_version": contract.query_schema_version,
+            "config_schema_version": contract.config_schema_version,
+            "semantic_version": contract.semantic_version,
             "query": configuration.encoded_query.to_dict(),
             "invocation": plan.invocation.to_dict(),
             "pin": None
             if configuration.pinned is None
             else contract.config_payload(configuration.pinned).to_dict(),
             "dependencies": list(request.dependencies),
+            "dependency_selections": obligation.dependency_selections,
+            "members": obligation.restore_members,
             "effort": space.autotune_effort.value,
             "protocol": {
-                "rounds": session.rounds,
-                "samples": session.samples,
-                "race_batch": session.race_batch,
-                "cache_policy": session.cache_policy,
+                **measurement_protocol(session),
                 "compile_workers": session.compile_workers,
-                "elimination_margin": ELIMINATION_MARGIN,
-                "survivor_rounds": SURVIVOR_ROUNDS,
-                "round_budget_us": ROUND_BUDGET_US,
             },
             "shard": {
                 "index": self.shard_index,

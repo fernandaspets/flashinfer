@@ -227,7 +227,147 @@ def io_issue_gather_glm_mg(
     active_lanes, active_warps, entries_per_warp = _validate_prefill_io_geometry(
         int(bi), int(io_threads)
     )
-    if cutlass.const_expr(dsv41):
+    if cutlass.const_expr(dsv41 and not dsv41_fp8):
+        _ios = Int64(528 if dsv41_swa else 288)
+        _nope = Int32(528 if dsv41_swa else 288)
+        _tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
+        tile_valid = g_end - g_start
+        if tile_valid < Int32(0):
+            tile_valid = Int32(0)
+        if tile_valid > Int32(bi):
+            tile_valid = Int32(bi)
+        # Single-pass DSV4.1 BF16 gather: resolve each index once, write source_tag,
+        # publish via CTA fence + per-lane mbarrier arrive (with each active warp's
+        # lane 0 registering that warp's exact valid copy bytes and syncing the warp
+        # before any lane issues cp.async.bulk), then reuse the register index.
+        pbs_is_128 = page_block_size == Int32(128)
+        pbs_is_64 = page_block_size == Int32(64)
+        arrive_lanes = active_lanes
+        n_iters = int(bi) // active_lanes
+        full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+        if cutlass.const_expr(n_iters == 1):
+            bf16_entry = io_lane
+            bf16_idx_raw = Int32(-1)
+            if bf16_entry < Int32(bi):
+                if bf16_entry < tile_valid:
+                    bf16_idx_raw = Int32(topk_indices[g_start + bf16_entry])
+                bf16_tag = Uint32(2)
+                if bf16_idx_raw >= Int32(0):
+                    bf16_tag = Uint32(1 if dsv41_swa else 0)
+                st_shared_u32(
+                    kv_fp8_dst_addr + bf16_entry * Int32(kv_smem_stride) + _tag_off,
+                    bf16_tag,
+                )
+            cute.arch.fence_acq_rel_cta()
+            if io_lane < Int32(arrive_lanes):
+                cute.arch.sync_warp()
+                if cutlass.const_expr(active_warps == 1):
+                    warp_valid = tile_valid
+                else:
+                    warp_base = io_lane - (io_lane & Int32(31))
+                    warp_valid = tile_valid - warp_base
+                    if warp_valid < Int32(0):
+                        warp_valid = Int32(0)
+                    if warp_valid > Int32(32):
+                        warp_valid = Int32(32)
+                if (io_lane & Int32(31)) == Int32(0):
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        full_mbar_ptr, warp_valid * _nope
+                    )
+                else:
+                    cute.arch.mbarrier_arrive(full_mbar_ptr)
+                cute.arch.sync_warp()
+            if bf16_entry < tile_valid:
+                bf16_idx = bf16_idx_raw
+                if bf16_idx < Int32(0):
+                    bf16_idx = Int32(0)
+                bf16_blk = Int32(0)
+                bf16_loc = Int32(0)
+                if pbs_is_128:
+                    bf16_blk = bf16_idx >> Int32(7)
+                    bf16_loc = bf16_idx & Int32(127)
+                elif pbs_is_64:
+                    bf16_blk = bf16_idx >> Int32(6)
+                    bf16_loc = bf16_idx & Int32(63)
+                else:
+                    bf16_blk = bf16_idx // page_block_size
+                    bf16_loc = bf16_idx - bf16_blk * page_block_size
+                bf16_off = Int64(bf16_blk) * stride_kv_block + Int64(bf16_loc) * _ios
+                cp_async_bulk_g2s_mbar(
+                    kv_fp8_dst_addr + bf16_entry * Int32(kv_smem_stride),
+                    get_ptr_as_int64(kv_cache_u8, bf16_off),
+                    _nope,
+                    full_mbar_u32,
+                )
+            return
+        bf16_eo = Int32(0)
+        for _ in cutlass.range_constexpr(n_iters):
+            bf16_e = bf16_eo + io_lane
+            if bf16_e < Int32(bi):
+                bf16_ir = Int32(-1)
+                if bf16_e < tile_valid:
+                    bf16_ir = Int32(topk_indices[g_start + bf16_e])
+                bf16_tg = Uint32(2)
+                if bf16_ir >= Int32(0):
+                    bf16_tg = Uint32(1 if dsv41_swa else 0)
+                st_shared_u32(
+                    kv_fp8_dst_addr + bf16_e * Int32(kv_smem_stride) + _tag_off,
+                    bf16_tg,
+                )
+            bf16_eo += Int32(io_threads)
+        cute.arch.fence_acq_rel_cta()
+        if io_lane < Int32(arrive_lanes):
+            cute.arch.sync_warp()
+            if cutlass.const_expr(active_warps == 1):
+                warp_valid = tile_valid
+            else:
+                warp_base = io_lane - (io_lane & Int32(31))
+                warp_valid = Int32(0)
+                for pass_idx in cutlass.range_constexpr(n_iters):
+                    pass_valid = tile_valid - (
+                        Int32(pass_idx * int(io_threads)) + warp_base
+                    )
+                    if pass_valid < Int32(0):
+                        pass_valid = Int32(0)
+                    if pass_valid > Int32(32):
+                        pass_valid = Int32(32)
+                    warp_valid = warp_valid + pass_valid
+            if (io_lane & Int32(31)) == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, warp_valid * _nope
+                )
+            else:
+                cute.arch.mbarrier_arrive(full_mbar_ptr)
+            cute.arch.sync_warp()
+        bf16_eo = Int32(0)
+        for _ in cutlass.range_constexpr(n_iters):
+            bf16_e = bf16_eo + io_lane
+            if bf16_e < tile_valid:
+                bf16_i = Int32(topk_indices[g_start + bf16_e])
+                if bf16_i < Int32(0):
+                    bf16_i = Int32(0)
+                bf16_b = Int32(0)
+                bf16_l = Int32(0)
+                if pbs_is_128:
+                    bf16_b = bf16_i >> Int32(7)
+                    bf16_l = bf16_i & Int32(127)
+                elif pbs_is_64:
+                    bf16_b = bf16_i >> Int32(6)
+                    bf16_l = bf16_i & Int32(63)
+                else:
+                    bf16_b = bf16_i // page_block_size
+                    bf16_l = bf16_i - bf16_b * page_block_size
+                bf16_o = Int64(bf16_b) * stride_kv_block + Int64(bf16_l) * _ios
+                cp_async_bulk_g2s_mbar(
+                    kv_fp8_dst_addr + bf16_e * Int32(kv_smem_stride),
+                    get_ptr_as_int64(kv_cache_u8, bf16_o),
+                    _nope,
+                    full_mbar_u32,
+                )
+            bf16_eo += Int32(io_threads)
+        return
+
+    elif cutlass.const_expr(dsv41):
         _ios = Int64(528 if dsv41_swa else 288)
         _nope = Int32(528 if dsv41_swa else 288)
         _tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
@@ -305,72 +445,6 @@ def io_issue_gather_glm_mg(
             eo += Int32(io_threads)
         cute.arch.fence_acq_rel_cta()
         cute.arch.sync_warp()
-
-    if cutlass.const_expr(dsv41 and not dsv41_fp8):
-        tile_valid = g_end - g_start
-        if tile_valid < Int32(0):
-            tile_valid = Int32(0)
-        if tile_valid > Int32(bi):
-            tile_valid = Int32(bi)
-        # Every tag-writer lane arrives directly on full_mbar_ptr after its
-        # source_tag store + CTA fence so math's mbarrier_wait observes all
-        # BI tags even when out-of-range tail bulk gathers (entry >= tile_valid)
-        # are skipped, without a blocking IO bar.sync. Each active warp's lane 0
-        # registers that warp's exact valid copy bytes and syncs the warp before
-        # any lane issues cp.async.bulk.
-        n_iters = int(bi) // active_lanes
-        arrive_lanes = active_lanes
-        if io_lane < Int32(arrive_lanes):
-            if cutlass.const_expr(active_warps == 1):
-                warp_valid = tile_valid
-            elif cutlass.const_expr(n_iters == 1):
-                warp_base = io_lane - (io_lane & Int32(31))
-                warp_valid = tile_valid - warp_base
-                if warp_valid < Int32(0):
-                    warp_valid = Int32(0)
-                if warp_valid > Int32(32):
-                    warp_valid = Int32(32)
-            else:
-                warp_base = io_lane - (io_lane & Int32(31))
-                warp_valid = Int32(0)
-                for pass_idx in cutlass.range_constexpr(n_iters):
-                    pass_valid = tile_valid - (
-                        Int32(pass_idx * int(io_threads)) + warp_base
-                    )
-                    if pass_valid < Int32(0):
-                        pass_valid = Int32(0)
-                    if pass_valid > Int32(32):
-                        pass_valid = Int32(32)
-                    warp_valid = warp_valid + pass_valid
-            if (io_lane & Int32(31)) == Int32(0):
-                cute.arch.mbarrier_arrive_and_expect_tx(
-                    full_mbar_ptr, warp_valid * _nope
-                )
-            else:
-                cute.arch.mbarrier_arrive(full_mbar_ptr)
-            cute.arch.sync_warp()
-
-        full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
-        eo = Int32(0)
-        for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
-            entry = eo + io_lane
-            if entry < tile_valid:
-                idx = Int32(topk_indices[g_start + entry])
-                if idx < Int32(0):
-                    idx = Int32(0)
-                block_idx = idx // page_block_size
-                local_idx = idx - block_idx * page_block_size
-                data_base_off = (
-                    Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-                )
-                cp_async_bulk_g2s_mbar(
-                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
-                    get_ptr_as_int64(kv_cache_u8, data_base_off),
-                    _nope,
-                    full_mbar_u32,
-                )
-            eo += Int32(io_threads)
-        return
 
     if io_lane < Int32(active_lanes):
         if (io_lane & Int32(31)) == Int32(0):

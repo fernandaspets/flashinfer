@@ -23,6 +23,12 @@ from .pcie_dcp_topk import (
 from .pcie_dma import (
     PCIeDmaAllReduce as DmaAllReduce,
 )
+from .pcie_ep_a2a import (
+    EpDispatchResult,
+    EpSlabLayout,
+    PCIeEpAllToAll as EpAllToAll,
+    ep_all_to_all_reference,
+)
 from .pcie_oneshot import (
     PCIeOneshotAllReduce as OneshotAllReduce,
 )
@@ -111,6 +117,10 @@ __all__ = [
     "OneshotAllReduce",
     "OneshotAllReducePool",
     "DmaAllReduce",
+    "EpAllToAll",
+    "EpDispatchResult",
+    "EpSlabLayout",
+    "ep_all_to_all_reference",
     "PCIeTwoShotBF16",
     "TwoShotReduceScatter",
     "DcpAllToAll",

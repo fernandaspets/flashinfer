@@ -1341,10 +1341,12 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
     monkeypatch.setattr(_dma_kernels, "current_cuda_stream", lambda: fake_stream)
     add_calls: list[tuple[object, ...]] = []
     wait_add_calls: list[tuple[object, ...]] = []
+    wait_prev_calls: list[tuple[object, ...]] = []
     dma = _dma_kernels.DmaKernels.__new__(_dma_kernels.DmaKernels)
     dma._launchers = SimpleNamespace(
         add=(lambda *args: add_calls.append(args),),
         wait_add=(lambda *args: wait_add_calls.append(args),),
+        wait_prev_flag=lambda *args: wait_prev_calls.append(args),
     )
 
     active_sms["value"] = 1
@@ -1359,12 +1361,27 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
     assert len(wait_add_calls) == 1
     assert seen_streams[-1] is fake_stream
 
+    with track_capture_min_compute_sms() as wait_prev_tracker:
+        dma.dma_wait_prev_flag(64, 128)
+    assert wait_prev_tracker["min_compute_sms"] == 1
+    assert len(wait_prev_calls) == 1
+    assert wait_prev_calls[0][-1] is fake_stream
+    assert seen_streams[-1] is fake_stream
+
     active_sms["value"] = 0
     with track_capture_min_compute_sms() as wait_add_rej_tracker:
         with pytest.raises(ValueError, match="co-resident SMs"):
             dma.dma_add(1024, 2048, 3072, 64, 0, wait=(64, 128, 192))
     assert wait_add_rej_tracker["min_compute_sms"] == 0
     assert len(wait_add_calls) == 1
+
+    with track_capture_min_compute_sms() as wait_prev_rej_tracker:
+        with pytest.raises(
+            ValueError, match="PCIe DMA wait_prev_flag.*co-resident SMs"
+        ):
+            dma.dma_wait_prev_flag(64, 128)
+    assert wait_prev_rej_tracker["min_compute_sms"] == 0
+    assert len(wait_prev_calls) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

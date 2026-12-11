@@ -946,6 +946,37 @@ def st_global_cs_v4_u32(
 
 
 @dsl_user_op
+def st_global_relaxed_gpu_v4_u32(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 128 bits (4 x uint32) to global memory with GPU-scope relaxed ordering."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.relaxed.gpu.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def smem_ptr_to_addr(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
     """Convert a generic/smem pointer to a shared-memory u32 address for PTX."""
     generic_addr = llvm.ptrtoint(T.i64(), ptr.llvm_ptr, loc=loc, ip=ip)
@@ -1354,6 +1385,79 @@ def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-normal policy for multi-tile reused cache lines."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def create_l2_evict_last_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-last policy for heavily reused activation cache lines."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def prefetch_global_l2_evict_last(gmem_addr: Int64, *, loc=None, ip=None) -> None:
+    """Issue a non-faulting L2::evict_last prefetch hint (safe on SM120 / ptxas 12.9)."""
+    llvm.inline_asm(
+        None,
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2::evict_last [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async4_shared_global_l2_256b(
+    smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None
+) -> None:
+    """16-byte `cp.async.cg.shared.global.L2::256B` copy (no cache_hint desc reg)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::256B [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def cp_async_bulk_g2s_mbar_l2hint(
     smem_dst_u32: Int32,
     gmem_src_i64: Int64,
@@ -1539,6 +1643,9 @@ def cp_async_u32_shared_global_l2hint(
     ip=None,
 ):
     """4-byte `cp.async.ca.shared.global.L2::cache_hint` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
     llvm.inline_asm(
         None,
         [
@@ -1546,7 +1653,7 @@ def cp_async_u32_shared_global_l2hint(
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
             Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global.L2::cache_hint [$0], [$1], 4, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.ca.shared.global.L2::cache_hint [sm], [$1], 4, $2; }",
         "r,l,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -1628,6 +1735,9 @@ def cp_async4_shared_global_l2hint(
     ip=None,
 ):
     """16-byte `cp.async.cg.shared.global.L2::cache_hint` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
     llvm.inline_asm(
         None,
         [
@@ -1635,7 +1745,7 @@ def cp_async4_shared_global_l2hint(
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
             Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::cache_hint [sm], [$1], 16, $2; }",
         "r,l,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -1743,4 +1853,100 @@ def elem_offset_4d_i64(tensor: cute.Tensor, i0, i1, i2, i3) -> Int64:
         + Int64(i1) * Int64(tensor.stride[1])
         + Int64(i2) * Int64(tensor.stride[2])
         + Int64(i3) * Int64(tensor.stride[3])
+    )
+
+
+@dsl_user_op
+def ld_global_evict_l2hint_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits coherently from global memory with L1 evict_first and L2 cache policy."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.L1::evict_first.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits via .nc with L1 evict_first and L2 cache policy."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L1::evict_first.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_l2hint_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits (4 x uint32) via .nc with L1 evict_first and L2 cache policy."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_u16(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 16 bits zero-extended to uint32 via .nc with L1 evict_first and L2 policy."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L1::evict_first.L2::cache_hint.u16 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )

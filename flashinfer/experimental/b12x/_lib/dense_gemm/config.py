@@ -74,6 +74,80 @@ _B12X_TIMING_THRESHOLD_MS = float(
 
 _B12X_DENSE_SPLITK_TURBO = os.getenv("B12X_DENSE_SPLITK_TURBO", "1") == "1"
 
+# SM120 MXFP8 prefill defaults (capability-driven, no experimental env sprawl).
+_DENSE_GEMM_BK64_MIN_K = 768
+_DENSE_GEMM_EXACT_SWIZZLE = True
+_DENSE_GEMM_OOB_TILE_SKIP = True
+_PREFILL_128X256_QUANTIZE_C = True
+_PREFILL_128X256_V15 = True
+_PREFILL_128X256_ATOM241_RACE = True
+_PREFILL_128X256_STREAMK = True
+
+PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+
+
+def prefill_variant_flags(variant: str | None) -> tuple[bool | None, bool | None]:
+    """Map a Prefill128x256 autotune variant to ``(prefill_atom_241, prefill_streamk)``."""
+    if variant is None:
+        return None, None
+    if variant == "v15_421_dp":
+        return False, False
+    if variant == "v15_241_dp":
+        return True, False
+    if variant == "v15_241_sk":
+        return True, True
+    raise ValueError(f"unknown prefill_variant: {variant!r}")
+
+
+def _prefill_128x256_v15_enabled() -> bool:
+    """Enable 288-thread Prefill128x256 v1.5 (TMA-first pair loads, K=128 SF reuse, hoisted tail, evict_first, non-pow2 swizzle)."""
+    return _PREFILL_128X256_V15
+
+
+def _prefill_128x256_atom241_race_enabled() -> bool:
+    """Include 288-thread atom_shape=(2,4,1) in Prefill128x256 candidate races."""
+    return _PREFILL_128X256_ATOM241_RACE
+
+
+def _prefill_128x256_streamk_enabled() -> bool:
+    """Enable 288-thread Hybrid DP + Tail/2-Wave Stream-K on Prefill128x256 v1.5 & quantize_c."""
+    return _PREFILL_128X256_STREAMK
+
+
+def _largest_pow2_divisor(n: int, cap: int) -> int:
+    """Largest power-of-2 divisor of ``n`` not exceeding ``cap`` (minimum 1)."""
+    if not isinstance(n, int) or n <= 0 or cap <= 1:
+        return 1
+    swiz = cap
+    while swiz > 1 and n % swiz != 0:
+        swiz //= 2
+    return swiz
+
+
+def _choose_nonpow2_swizzle_n(tiles_n: int, cap: int = 16) -> int:
+    """Choose an N-strip width <= ``cap`` for direct zero-phantom tile mapping.
+
+    Prefers exact divisors of ``tiles_n`` near the L2 A/B reuse sweet spot
+    (e.g. 25->5, 20->5, 16->8, 9->9, 8->8, 7->7, 6->6). Even for large primes
+    without a small divisor, the direct strip mapper clamps the final strip to
+    ``tiles_n - strip_start``, emitting zero phantom CTAs.
+    """
+    if tiles_n <= 1 or cap <= 1:
+        return 1
+    if tiles_n <= min(cap, 10):
+        return tiles_n
+    for d in range(min(cap, 8), 3, -1):
+        if tiles_n % d == 0:
+            return d
+    for d in range(min(cap, 12), 8, -1):
+        if tiles_n % d == 0:
+            return d
+    for d in (3, 2):
+        if d <= cap and tiles_n % d == 0:
+            return d
+    return min(tiles_n, min(cap, 8))
+
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 
@@ -409,6 +483,17 @@ def _dense_gemm_policy_for(
         and not direct_one_m_tile_scheduler
         and not use_m1_non_tma
     )
+    high_sm_bk64_unroll = (
+        generalize_mxfp8_split_k
+        and not _use_low_sm_dense_tactics(sm_count)
+        and mma_tiler_mn in ((128, 128), (128, 256))
+        and tile_k == 64
+        and expected_m is not None
+        and expected_m >= 512
+        and k >= _DENSE_GEMM_BK64_MIN_K
+    )
+    if high_sm_bk64_unroll:
+        use_large_m_unroll = True
     if (
         generalize_mxfp8_split_k
         and _use_low_sm_dense_tactics(sm_count)
@@ -438,23 +523,72 @@ def _dense_gemm_policy_for(
         # keeping two-way unroll and the 16-way scheduler swizzle avoids the
         # large-M cliff seen with the generic FP8 unroll threshold.
         use_large_m_unroll = False
+    large_m_unroll_flag = (
+        ab_dtype == cutlass.Float8E4M3FN
+        and use_large_m_unroll
+        and (l == 1 or high_sm_bk64_unroll)
+    )
     return _DenseGemmPolicy(
         single_work_tile_per_cta=single_work_tile_per_cta,
         direct_one_m_tile_scheduler=direct_one_m_tile_scheduler,
         use_m1_non_tma=use_m1_non_tma,
         split_k_slices=split_k_slices,
         split_k_atomic_bf16=(_B12X_DENSE_SPLITK_TURBO and allow_bf16_atomic_reduction),
-        large_m_unroll=(
-            ab_dtype == cutlass.Float8E4M3FN and use_large_m_unroll and l == 1
-        ),
+        large_m_unroll=large_m_unroll_flag,
         preserve_raster=(
             generalize_mxfp8_split_k
-            and mma_tiler_mn == (128, 128)
+            and (large_m_unroll_flag or mma_tiler_mn == (128, 128))
+            and mma_tiler_mn in ((128, 128), (128, 256))
             and tile_k == 64
             and expected_m is not None
             and expected_m >= 4096
         ),
     )
+
+
+def _select_sm120_mxfp8_multi_m_split_k(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    sm_count: int,
+    allow_bf16_atomic_reduction: bool = True,
+    workspace_nbytes: Optional[int] = None,
+) -> int:
+    """Select an SM120 split-K slice count for SM-starved multi-M MXFP8 GEMMs.
+
+    Targets high-SM SM120 GPUs (e.g. 170-188 SMs on RTX 5090 / RTX PRO 6000)
+    where narrow-output projections (e.g. qkv_a 1792x5120, shared.gate_up
+    1152x5120) at M=17..256 launch far fewer CTAs than available SMs.
+    """
+    if sm_count < 128 or m < 17 or m > 256 or tile_k != 128 or k < 4096 or n > 2560:
+        return 1
+    work_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n)
+    if work_tiles * 2 > sm_count:
+        return 1
+    for slices in (4, 2):
+        if work_tiles * slices > sm_count:
+            continue
+        if k % (tile_k * slices) != 0 or k // (tile_k * slices) < 4:
+            continue
+        if slices == 4 and allow_bf16_atomic_reduction and not _B12X_DENSE_SPLITK_TURBO:
+            continue
+        uses_atomic = (
+            slices in (2, 4)
+            and _B12X_DENSE_SPLITK_TURBO
+            and allow_bf16_atomic_reduction
+        )
+        if (
+            workspace_nbytes is not None
+            and not uses_atomic
+            and slices * m * n * 4 > workspace_nbytes
+        ):
+            continue
+        return slices
+    return 1
 
 
 def _select_block_fp8_decode_slices(

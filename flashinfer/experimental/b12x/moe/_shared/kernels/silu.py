@@ -89,6 +89,10 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool = True,
+        w4a8_l2_multitile: bool = True,
+        w4a8_p1_group_n: int = 12,
+        w4a8_p2_group_n: int = 8,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_exact_hadamard: bool = False,
@@ -109,6 +113,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         csf_inline_scales: bool = False,
         materialized_fc1_cta_budget: int = 2,
         use_pdl: bool = False,
+        phase_pdl: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -129,6 +134,10 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,
+            w4a8_n256_tma=w4a8_n256_tma,
+            w4a8_l2_multitile=w4a8_l2_multitile,
+            w4a8_p1_group_n=w4a8_p1_group_n,
+            w4a8_p2_group_n=w4a8_p2_group_n,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             trellis_exact_hadamard=trellis_exact_hadamard,
@@ -149,6 +158,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             csf_inline_scales=csf_inline_scales,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
             use_pdl=use_pdl,
+            phase_pdl=phase_pdl,
         )
 
 
@@ -229,6 +239,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        use_pdl: bool = False,
+        phase_pdl: bool = False,
     ):
         activation = SWIGLUOAI_UNINTERLEAVE
         super().__init__(
@@ -256,6 +268,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
                 activation, swiglu_alpha
             ),
             swiglu_beta=normalize_swiglu_beta_for_activation(activation, swiglu_beta),
+            use_pdl=use_pdl,
+            phase_pdl=phase_pdl,
         )
 
 

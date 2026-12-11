@@ -414,31 +414,64 @@ def test_changed_losing_candidate_retunes_and_reuses_unchanged_programs(
                     ),
                 )
             )
-            return result.selections["query"].source, result.benchmarked_candidates
+            records = session._race_progress_cache().ledger_records()
+            last.clear()
+            if records and result.selections["query"].source == "tuned":
+                last.update(
+                    {
+                        candidate["config"]["width"]: candidate
+                        for candidate in records[-1]["record"]["candidates"]
+                    }
+                )
+            return (
+                result.selections["query"].source,
+                result.benchmarked_candidates,
+                result.restored_candidates,
+            )
 
-    assert prepare() == ("tuned", 3)
+    # Latency is |3 * width - 6| + 1: widths 1, 2, 4 take 4, 1, 7 us.
+    last = {}
+    assert prepare() == ("tuned", 3, 0)
     assert set(built) == {"a-1", "a-2", "a-4"}
     assert sorted(described) == [1, 2, 4]
     built.clear()
     described.clear()
-    assert prepare(ordinal=1) == ("cached", 0)
+    assert prepare(ordinal=1) == ("cached", 0, 0)
     assert built == []
     assert sorted(described) == [1, 2, 4]
     # Width 4 lost the first race; changing only its program must still retune.
+    # Its measurement is fresh; the unchanged widths restore theirs.
     source_versions[4] = "b"
     built.clear()
     described.clear()
-    assert prepare() == ("tuned", 3)
+    assert prepare() == ("tuned", 1, 2)
     assert built == ["b-4"]
     assert sorted(described) == [1, 2, 4]
+    assert {width: c["restored"] for width, c in last.items()} == {
+        1: True,
+        2: True,
+        4: False,
+    }
+    assert last[4]["latency_us"] == pytest.approx(7.0)
+    assert last[4]["programs"] == [["cute", "b-4"]]
     built.clear()
     monkeypatch.setenv("B12X_UNUSED_SETTING", "different")
-    assert prepare() == ("cached", 0)
+    assert prepare() == ("cached", 0, 0)
     assert built == []
+    # Widths 1 and 2 change: both are measured fresh and width 4's "b-4"
+    # measurement restores.
     source_versions.update({1: "b", 2: "b"})
-    assert prepare() == ("tuned", 3)
+    assert prepare() == ("tuned", 2, 1)
     assert set(built) == {"b-1", "b-2"}
+    assert {width: c["restored"] for width, c in last.items()} == {
+        1: False,
+        2: False,
+        4: True,
+    }
+    assert last[1]["latency_us"] == pytest.approx(4.0)
+    assert last[2]["latency_us"] == pytest.approx(1.0)
+    # A new tuning cache version starts a new progress database: no restore.
     monkeypatch.setenv("B12X_TUNING_CACHE_VERSION", "2")
     built.clear()
-    assert prepare() == ("tuned", 3)
+    assert prepare() == ("tuned", 3, 0)
     assert built == []

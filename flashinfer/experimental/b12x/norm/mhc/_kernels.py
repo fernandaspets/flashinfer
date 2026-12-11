@@ -35,6 +35,7 @@ from b12x._lib.intrinsics.packed import (
     f32_to_raw_bits,
     f32_to_tf32_bits,
     pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_ieee,
 )
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -185,9 +186,17 @@ def _contract_four(
 class _MhcCollapse:
     """Standalone four-stream contraction; no projection or scratch."""
 
-    def __init__(self, hidden_size: int, weighted: bool) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        weighted: bool,
+        vec8: bool = False,
+        use_pdl: bool = False,
+    ) -> None:
         self.hidden_size = int(hidden_size)
         self.weighted = bool(weighted)
+        self.vec8 = bool(vec8) and (self.hidden_size % 8 == 0)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -198,43 +207,185 @@ class _MhcCollapse:
         tokens: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        if const_expr(self.vec8):
+            threads = 128
+            grid_x = (self.hidden_size // 8 + threads - 1) // threads
+        else:
+            threads = 256
+            grid_x = (self.hidden_size + 255) // 256
         self.kernel(state, pre_mix, out).launch(
-            grid=((self.hidden_size + 255) // 256, tokens, 1),
-            block=(256, 1, 1),
+            grid=(grid_x, tokens, 1),
+            block=(threads, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
     def kernel(self, state: cute.Tensor, pre_mix: cute.Tensor, out: cute.Tensor):
         tile, row, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         token = Int64(row)
-        h = Int64(tile) * Int64(256) + Int64(thread)
-        if h < Int64(self.hidden_size):
-            p0 = Float32(0.25)
-            p1 = Float32(0.25)
-            p2 = Float32(0.25)
-            p3 = Float32(0.25)
-            if const_expr(self.weighted):
-                p0 = Float32(pre_mix[token, 0])
-                p1 = Float32(pre_mix[token, 1])
-                p2 = Float32(pre_mix[token, 2])
-                p3 = Float32(pre_mix[token, 3])
-            out[token, h] = _contract_four(
-                p0,
-                p1,
-                p2,
-                p3,
-                Float32(state[token, 0, h]),
-                Float32(state[token, 1, h]),
-                Float32(state[token, 2, h]),
-                Float32(state[token, 3, h]),
-            ).to(cutlass.BFloat16)
+        p0 = Float32(0.25)
+        p1 = Float32(0.25)
+        p2 = Float32(0.25)
+        p3 = Float32(0.25)
+        if const_expr(self.weighted):
+            lane = Int32(thread) & Int32(31)
+            pm = Float32(0.0)
+            if lane < Int32(4):
+                pm = Float32(pre_mix[token, lane])
+            p0 = cute.arch.shuffle_sync(pm, Int32(0))
+            p1 = cute.arch.shuffle_sync(pm, Int32(1))
+            p2 = cute.arch.shuffle_sync(pm, Int32(2))
+            p3 = cute.arch.shuffle_sync(pm, Int32(3))
+        if const_expr(self.vec8):
+            h = (Int64(tile) * Int64(128) + Int64(thread)) * Int64(8)
+            if h < Int64(self.hidden_size):
+                state_base = Int64(state.iterator.toint())
+                out_base = Int64(out.iterator.toint())
+                if ((state_base | out_base) & Int64(15)) == Int64(0):
+                    hs = Int64(self.hidden_size)
+                    tok_off = token * Int64(4) * hs
+                    s0_0, s0_1, s0_2, s0_3 = ld_global_v4_u32(
+                        state_base + (tok_off + h) * Int64(2)
+                    )
+                    s1_0, s1_1, s1_2, s1_3 = ld_global_v4_u32(
+                        state_base + (tok_off + hs + h) * Int64(2)
+                    )
+                    s2_0, s2_1, s2_2, s2_3 = ld_global_v4_u32(
+                        state_base + (tok_off + Int64(2) * hs + h) * Int64(2)
+                    )
+                    s3_0, s3_1, s3_2, s3_3 = ld_global_v4_u32(
+                        state_base + (tok_off + Int64(3) * hs + h) * Int64(2)
+                    )
+                    w0 = pack_f32x2_to_bfloat2_ieee(
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_0 << Uint32(16)),
+                            u32_as_f32(s1_0 << Uint32(16)),
+                            u32_as_f32(s2_0 << Uint32(16)),
+                            u32_as_f32(s3_0 << Uint32(16)),
+                        ),
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_0 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s1_0 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s2_0 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s3_0 & Uint32(0xFFFF0000)),
+                        ),
+                    )
+                    w1 = pack_f32x2_to_bfloat2_ieee(
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_1 << Uint32(16)),
+                            u32_as_f32(s1_1 << Uint32(16)),
+                            u32_as_f32(s2_1 << Uint32(16)),
+                            u32_as_f32(s3_1 << Uint32(16)),
+                        ),
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_1 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s1_1 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s2_1 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s3_1 & Uint32(0xFFFF0000)),
+                        ),
+                    )
+                    w2 = pack_f32x2_to_bfloat2_ieee(
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_2 << Uint32(16)),
+                            u32_as_f32(s1_2 << Uint32(16)),
+                            u32_as_f32(s2_2 << Uint32(16)),
+                            u32_as_f32(s3_2 << Uint32(16)),
+                        ),
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_2 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s1_2 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s2_2 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s3_2 & Uint32(0xFFFF0000)),
+                        ),
+                    )
+                    w3 = pack_f32x2_to_bfloat2_ieee(
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_3 << Uint32(16)),
+                            u32_as_f32(s1_3 << Uint32(16)),
+                            u32_as_f32(s2_3 << Uint32(16)),
+                            u32_as_f32(s3_3 << Uint32(16)),
+                        ),
+                        _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            u32_as_f32(s0_3 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s1_3 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s2_3 & Uint32(0xFFFF0000)),
+                            u32_as_f32(s3_3 & Uint32(0xFFFF0000)),
+                        ),
+                    )
+                    st_global_v4_u32(
+                        out_base + (token * hs + h) * Int64(2), w0, w1, w2, w3
+                    )
+                else:
+                    for lane_i in cutlass.range_constexpr(8):
+                        hi = h + Int64(lane_i)
+                        out[token, hi] = _contract_four(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            Float32(state[token, 0, hi]),
+                            Float32(state[token, 1, hi]),
+                            Float32(state[token, 2, hi]),
+                            Float32(state[token, 3, hi]),
+                        ).to(cutlass.BFloat16)
+        else:
+            h = Int64(tile) * Int64(256) + Int64(thread)
+            if h < Int64(self.hidden_size):
+                out[token, h] = _contract_four(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    Float32(state[token, 0, h]),
+                    Float32(state[token, 1, h]),
+                    Float32(state[token, 2, h]),
+                    Float32(state[token, 3, h]),
+                ).to(cutlass.BFloat16)
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @lru_cache(maxsize=None)
-def _collapse_kernel(hidden_size: int, weighted: bool) -> _MhcCollapse:
-    return _MhcCollapse(hidden_size, weighted)
+def _collapse_kernel(
+    hidden_size: int, weighted: bool, vec8: bool = False, use_pdl: bool = False
+) -> _MhcCollapse:
+    return _MhcCollapse(hidden_size, weighted, vec8=vec8, use_pdl=use_pdl)
 
 
 def _run_mhc_collapse_launch(
@@ -250,9 +401,14 @@ def _run_mhc_collapse_launch(
     if not tokens:
         return
     weighted = pre_mix is not None
+    vec8 = bool(hidden % 8 == 0 and state.is_contiguous() and out.is_contiguous())
+    use_pdl = False
     args = (
         _to_kernel_tensor(
-            state, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
+            state,
+            cutlass.BFloat16,
+            assumed_align=2,
+            dynamic_layout=True,
         ),
         _to_kernel_tensor(
             pre_mix if weighted else state,
@@ -260,7 +416,12 @@ def _run_mhc_collapse_launch(
             assumed_align=4 if weighted else 2,
             dynamic_layout=True,
         ),
-        _to_kernel_tensor(out, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
+        _to_kernel_tensor(
+            out,
+            cutlass.BFloat16,
+            assumed_align=2,
+            dynamic_layout=True,
+        ),
         Int32(tokens),
         current_cuda_stream(),
     )
@@ -269,6 +430,8 @@ def _run_mhc_collapse_launch(
     key = (
         hidden,
         weighted,
+        vec8,
+        use_pdl,
         tensor_key(
             "state",
             state,
@@ -277,8 +440,8 @@ def _run_mhc_collapse_launch(
         tensor_key("out", out, dims=(DimKey.dynamic(), DimKey.exact(hidden))),
     )
     return _compile_mhc_entry(
-        _collapse_kernel(hidden, weighted),
-        compile_spec=KernelCompileSpec.from_key("norm.mhc.collapse", 1, key),
+        _collapse_kernel(hidden, weighted, vec8=vec8, use_pdl=use_pdl),
+        compile_spec=KernelCompileSpec.from_key("norm.mhc.collapse", 2, key),
         compile_args=args,
         runtime_args=args,
     )
@@ -3420,7 +3583,6 @@ class MHCPrefillTf32ProjectTmaKernel:
             load_pipeline.producer_tail(producer_state)
 
         if const_expr(_MHC_PDL):
-            cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -4834,6 +4996,8 @@ class MHCFinalizeGramKernel:
                     )
                 else:
                     y[token, h] = y_pre
+        if const_expr(_MHC_PDL):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def lagged_ready_kernel(
@@ -4907,6 +5071,8 @@ class MHCFinalizeGramKernel:
                 cvalue = cvalue * cute.arch.rcp_approx(colsum)
             if lane < Int32(16):
                 comb[tok, lane // Int32(4), lane % Int32(4)] = cvalue
+        if const_expr(_MHC_PDL):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @lru_cache(maxsize=64)
@@ -6549,7 +6715,7 @@ def _run_mhc_finalize_gram_launch(
         )
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
         compile_args=args,
         runtime_args=args,
     )

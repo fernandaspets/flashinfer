@@ -137,6 +137,7 @@ META = OpMeta(
         "materialize_scale_templates",
         "prepared_moe_a4_prequant_out",
         "prepared_moe_a4_quant_out",
+        "prepared_moe_mxfp8_live_out",
         "prepared_moe_mxfp8_out",
         "prepared_moe_out",
         "prepared_moe_prequant_out",

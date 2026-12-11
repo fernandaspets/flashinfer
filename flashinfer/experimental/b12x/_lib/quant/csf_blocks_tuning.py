@@ -46,7 +46,7 @@ class CsfExpansionQuery:
 @dataclass(frozen=True)
 class CsfExpansionConfig:
     groups_per_task: int = 8
-    shared_exceptions: bool = True
+    shared_exceptions: bool = False
     bitmap_routes: bool = False
     direct_routes: bool = False
 
@@ -111,7 +111,11 @@ def _validate_config(query, config, device):
         raise ValueError("Expert-presence tuning requires a presence-routed capacity")
 
 
+_PREFILL_MIN_GROUPS_PER_TASK = 8
+
+
 def _parameters(query, device):
+    full_expert_prefill = query.routes >= 16 * query.first[6]
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -121,7 +125,13 @@ def _parameters(query, device):
         predicates=(
             lambda p: not p["direct_routes"] or query.routes <= query.first[6],
         ),
-        efficiency_predicates=(lambda p: p["groups_per_task"] not in (1, 64),),
+        efficiency_predicates=(
+            lambda p: p["groups_per_task"] not in (1, 64),
+            lambda p: (
+                not full_expert_prefill
+                or p["groups_per_task"] >= _PREFILL_MIN_GROUPS_PER_TASK
+            ),
+        ),
         autotune_effort=query.autotune_effort,
     )
 
@@ -130,7 +140,8 @@ TUNING = TuningContract(
     component_id="quantization.csf_block_expansion",
     query_schema_version=9,
     config_schema_version=2,
-    semantic_version=2,
+    semantic_version=3,
+    candidate_contract_version=2,
     query_fields=frozenset(CsfExpansionQuery.__dataclass_fields__),
     config_fields=frozenset(CsfExpansionConfig.__dataclass_fields__),
     encode_query=asdict,
@@ -139,7 +150,8 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=lambda query, device: CsfExpansionConfig(
-        bitmap_routes=_uses_presence(query)
+        shared_exceptions=False,
+        bitmap_routes=_uses_presence(query),
     ),
     knobs=(
         Knob(name="groups_per_task", values=(1, 2, 4, 8, 16, 32, 64)),

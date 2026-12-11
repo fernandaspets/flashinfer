@@ -24,20 +24,7 @@ from .._lib.compile_pool import (
 from .._lib.program_cache import program_cache
 from .._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
 from ._efficiency import AutotuneEffort, autotune_effort
-from ._measurement import capture_benchmark_call
-from ._measurement import _l2_flush_fn as l2_flush_fn
-from ._progress import PreparationDisplay
 from .device import DetectedDevice, detect_device
-from .session import (
-    CollectiveBarrierTimeout,
-    PreparationJob,
-    PreparationSession,
-    coalesce_requests,
-    declaration_key,
-    expand_requests,
-    iter_plans,
-    prepare_default,
-)
 from .tuning import (
     BackendConfig,
     CollectiveBucket,
@@ -86,6 +73,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "align_up": (".._lib.scratch_layout", "align_up"),
     "current_cuda_stream": (".._lib.utils.device", "current_cuda_stream"),
     "get_num_sm": (".._lib.utils.device", "get_num_sm"),
+    "capture_benchmark_call": ("._measurement", "capture_benchmark_call"),
+    "l2_flush_fn": ("._measurement", "_l2_flush_fn"),
+    "PreparationDisplay": ("._progress", "PreparationDisplay"),
+    "CollectiveBarrierTimeout": (".session", "CollectiveBarrierTimeout"),
+    "PreparationJob": (".session", "PreparationJob"),
+    "PreparationSession": (".session", "PreparationSession"),
+    "coalesce_requests": (".session", "coalesce_requests"),
+    "declaration_key": (".session", "declaration_key"),
+    "expand_requests": (".session", "expand_requests"),
+    "iter_plans": (".session", "iter_plans"),
+    "prepare_default": (".session", "prepare_default"),
 }
 
 

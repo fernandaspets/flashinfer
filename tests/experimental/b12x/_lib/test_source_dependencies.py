@@ -246,6 +246,139 @@ class SourceDependencyTests(unittest.TestCase):
         self.write("helpers/leaf.py", "def run(): return 2\n")
         self.assertNotEqual(before, self.key())
 
+    def test_install_lazy_api_closure_independent_of_sys_modules(self):
+        self.write(
+            "meta.py",
+            (
+                "__b12x_source_dependencies__ = ()\n"
+                "from importlib import import_module\n"
+                "class OpMeta:\n"
+                " def __init__(self, *, entry_points): self.entry_points = entry_points\n"
+                "def install_lazy_api(ns, meta):\n"
+                " def __getattr__(name):\n"
+                "  if name in meta.entry_points:\n"
+                "   val = getattr(import_module('.api', ns['__name__']), name)\n"
+                "   ns[name] = val\n"
+                "   return val\n"
+                "  raise AttributeError(name)\n"
+                " ns['__getattr__'] = __getattr__\n"
+            ),
+        )
+        self.write("op/api.py", "def helper(): return 1\n")
+        self.write(
+            "op/__init__.py",
+            (
+                "from typing import TYPE_CHECKING\n"
+                "from ..meta import OpMeta, install_lazy_api\n"
+                "META = OpMeta(entry_points=('helper',))\n"
+                "if TYPE_CHECKING:\n"
+                " from .api import helper\n"
+                "install_lazy_api(globals(), META)\n"
+            ),
+        )
+        self.write(
+            "kernel.py", "def run():\n from .op import helper\n return helper()\n"
+        )
+        self.write("meta_only.py", "from .op import META\n")
+
+        cold_key = self.key("b12x.kernel")
+        cold_closure = dict(
+            dependencies.SourceDependencies(self.root).closure(
+                "b12x.kernel", self.root / "kernel.py"
+            )
+        )
+        self.assertIn("b12x.op.api", cold_closure)
+
+        meta_closure = dict(
+            dependencies.SourceDependencies(self.root).closure(
+                "b12x.meta_only", self.root / "meta_only.py"
+            )
+        )
+        self.assertNotIn("b12x.op.api", meta_closure)
+
+        # Materializing the lazy export into sys.modules must not alter closure identity.
+        self.load("b12x.meta", "meta.py")
+        self.load("b12x.op.api", "op/api.py")
+        op_mod = self.load("b12x.op", "op/__init__.py")
+        self.assertEqual(op_mod.helper(), 1)
+        self.assertIn("helper", vars(op_mod))
+        self.assertEqual(cold_key, self.key("b12x.kernel"))
+
+        self.write("op/api.py", "def helper(): return 2\n")
+        self.assertNotEqual(cold_key, self.key("b12x.kernel"))
+
+    def test_chained_lazy_mapping_dict_resolved_statically(self):
+        self.write("pkg/impl.py", "VALUE = 1\n")
+        self.write(
+            "pkg/__init__.py",
+            (
+                "from importlib import import_module\n"
+                "_LAZY_EXPORTS: dict[str, tuple[str, str]] = {'VALUE': ('.impl', 'VALUE')}\n"
+                "_EAGER = 0\n"
+                "def __getattr__(name):\n"
+                " mod, attr = _LAZY_EXPORTS[name]\n"
+                " return getattr(import_module(mod, __name__), attr)\n"
+            ),
+        )
+        self.write(
+            "root_pkg/__init__.py",
+            (
+                "from importlib import import_module\n"
+                "_EXPORTS = {'ALIAS': ('..pkg', 'VALUE')}\n"
+                "def __getattr__(name):\n"
+                " mod, attr = _EXPORTS[name]\n"
+                " return getattr(import_module(mod, __name__), attr)\n"
+            ),
+        )
+        self.write(
+            "kernel.py", "def run():\n from .root_pkg import ALIAS\n return ALIAS\n"
+        )
+        self.write("eager.py", "from .pkg import _EAGER\n")
+
+        resolver = dependencies.SourceDependencies(self.root)
+        closure = dict(resolver.closure("b12x.kernel", self.root / "kernel.py"))
+        self.assertIn("b12x.pkg.impl", closure)
+        eager_closure = dict(resolver.closure("b12x.eager", self.root / "eager.py"))
+        self.assertNotIn("b12x.pkg.impl", eager_closure)
+
+        before = self.key("b12x.kernel")
+        self.write("pkg/impl.py", "VALUE = 2\n")
+        self.assertNotEqual(before, self.key("b12x.kernel"))
+
+    def test_kv_cache_closure_matches_with_and_without_materialized_mxfp8_export(self):
+        import types
+
+        b12x_root = SOURCE.parents[1]
+        roots = (
+            (
+                "b12x.attention._shared.mla.kv_cache",
+                b12x_root / "attention" / "_shared" / "mla" / "kv_cache.py",
+            ),
+            ("b12x._lib.compiler", b12x_root / "_lib" / "compiler.py"),
+            ("b12x._lib.runtime_patches", b12x_root / "_lib" / "runtime_patches.py"),
+        )
+        fake_pkg = types.ModuleType("b12x.quantization.mxfp8")
+        with patch.dict(sys.modules, {"b12x.quantization.mxfp8": fake_pkg}):
+            before = dependencies.SourceDependencies(b12x_root)
+            before_fp = before.fingerprint(roots)
+            before_closure = dict(
+                item for root in roots for item in before.closure(*root)
+            )
+
+            def dense_scale_view_from_storage():
+                return None
+
+            dense_scale_view_from_storage.__module__ = "b12x.quantization.mxfp8.api"
+            fake_pkg.dense_scale_view_from_storage = dense_scale_view_from_storage
+            after = dependencies.SourceDependencies(b12x_root)
+            after_fp = after.fingerprint(roots)
+            after_closure = dict(
+                item for root in roots for item in after.closure(*root)
+            )
+        self.assertEqual(before_fp, after_fp)
+        self.assertEqual(before_closure, after_closure)
+        self.assertIn("b12x.quantization.mxfp8.api", before_closure)
+
     def test_decorator_and_callable_default_sources(self):
         self.write("helper.py", "def helper(): return 1\n")
         helper = self.load("b12x.helper", "helper.py").helper
@@ -324,3 +457,23 @@ class SourceDependencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_compressed_sparse_mla_and_pcie_exclude_dsa_indexer_from_closures():
+    from pathlib import Path
+    import b12x
+    from b12x._lib.source_dependencies import SourceDependencies
+    from b12x.attention.compressed_sparse_mla import _preparation as csm_prep
+
+    root = Path(b12x.__file__).resolve().parent
+    deps = SourceDependencies(root)
+
+    csm_closure = dict(
+        deps.closure(
+            "b12x.attention.compressed_sparse_mla._preparation",
+            Path(csm_prep.__file__).resolve(),
+        )
+    )
+    assert not any("dsa_indexer" in mod for mod in csm_closure)
+    assert not (root / "comm" / "pcie" / "overlap_probe.py").exists()
+    assert (root / "tools" / "pcie_overlap_probe.py").is_file()

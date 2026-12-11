@@ -12,6 +12,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from ..._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -97,10 +98,37 @@ class _Embedding:
                                     Uint32(words[block]),
                                 )
                     else:
-                        for item in cutlass.range_constexpr((self.width + 127) // 128):
-                            col = tid + item * 128
-                            if col < self.width:
-                                out[dst + Int64(col)] = weight[src + Int64(col)]
+                        elem_bytes = weight.value_type.width // 8
+                        row_bytes = self.width * elem_bytes
+                        src_addr = Int64(weight.toint()) + src * Int64(elem_bytes)
+                        dst_addr = Int64(out.toint()) + dst * Int64(elem_bytes)
+                        if cutlass.const_expr(row_bytes % 16 == 0):
+                            if ((src_addr | dst_addr) & Int64(15)) == Int64(0):
+                                n_packs = row_bytes // 16
+                                for item in cutlass.range_constexpr(
+                                    (n_packs + 127) // 128
+                                ):
+                                    pack = Int32(tid) + Int32(item * 128)
+                                    if pack < Int32(n_packs):
+                                        off = Int64(pack) * Int64(16)
+                                        v0, v1, v2, v3 = ld_global_v4_u32(
+                                            src_addr + off
+                                        )
+                                        st_global_v4_u32(dst_addr + off, v0, v1, v2, v3)
+                            else:
+                                for item in cutlass.range_constexpr(
+                                    (self.width + 127) // 128
+                                ):
+                                    col = tid + item * 128
+                                    if col < self.width:
+                                        out[dst + Int64(col)] = weight[src + Int64(col)]
+                        else:
+                            for item in cutlass.range_constexpr(
+                                (self.width + 127) // 128
+                            ):
+                                col = tid + item * 128
+                                if col < self.width:
+                                    out[dst + Int64(col)] = weight[src + Int64(col)]
 
 
 @dataclass(frozen=True)
@@ -131,7 +159,7 @@ def compile_embedding(width, weight_dtype, id_dtype, device):
             Int64(width),
             Int32(0),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("sequence.embedding", 2, key),
+            compile_spec=KernelCompileSpec.from_key("sequence.embedding", 3, key),
         )
     return attach_programs(_EmbeddingProgram(compiled, types), compiled)
 

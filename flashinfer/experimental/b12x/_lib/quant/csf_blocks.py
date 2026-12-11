@@ -694,7 +694,7 @@ class Nvfp4CompactBlockPlane(Nvfp4BlockPlane):
     """Compact block records consumed by the cooperative native expander."""
 
     groups_per_task: int = 8
-    shared_exceptions: bool = True
+    shared_exceptions: bool = False
 
     @property
     def rows(self):

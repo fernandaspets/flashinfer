@@ -226,7 +226,7 @@ def default_config(query, device):
         if (
             sm_count is not None
             and sm_count >= 96
-            and n_blocks < sm_count // 2
+            and n_blocks < min(96, sm_count // 2)
             and any(sk > 1 for sk in tc_splits)
         ):
             dram_floor = (
@@ -237,10 +237,25 @@ def default_config(query, device):
                 )
                 else 0
             )
+            sparse_wave2_max = (
+                (sm_count * 5) // 4
+                if (
+                    sm_count >= 128
+                    and any(dram_floor <= n_blocks * sk <= sm_count for sk in tc_splits)
+                )
+                else 0
+            )
+            eligible_splits = [
+                sk
+                for sk in tc_splits
+                if not (
+                    sparse_wave2_max > 0 and sm_count < n_blocks * sk < sparse_wave2_max
+                )
+            ] or list(tc_splits)
             target_ctas = max(min(96, sm_count // 2), dram_floor)
             best_sk = next(
-                (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
-                tc_splits[-1],
+                (sk for sk in eligible_splits if n_blocks * sk >= target_ctas),
+                eligible_splits[-1],
             )
             return GemvConfig(backend="tc", split_k=best_sk)
         if sm121 and not k5120_router:
@@ -337,7 +352,7 @@ def _tc_split_k_candidates(query, device=None):
     if n_blocks >= 32:
         cands.append(1)
     min_ctas = 16 if n_blocks < 8 else 32
-    if n_blocks < 256:
+    if n_blocks <= 256:
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
@@ -462,6 +477,19 @@ def _parameters(query, device):
         )
         else 0
     )
+    # On high-SM GPUs (>=128 SMs), a split_k whose grid barely spills past one
+    # full SM wave (e.g., 24 * 8 = 192 CTAs on 188 SMs -> 4-CTA wave-2 tail)
+    # suffers tail-wave latency and lower warp utilization when a clean 1-wave
+    # split_k (e.g., 24 * 5 = 120 CTAs, 8 warps/CTA) is available.
+    sparse_wave2_max_ctas = (
+        (sm_count * 5) // 4
+        if (
+            sm_count is not None
+            and sm_count >= 128
+            and any(min_dram_ctas <= n_blocks * sk <= sm_count for sk in tc_splits)
+        )
+        else 0
+    )
 
     wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     prefill_large = (
@@ -527,9 +555,19 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "tc"
+                    and n_blocks >= 96
+                    and choice["split_k"] > 1
+                )
+                and not (
+                    choice["backend"] == "tc"
                     and choice["split_k"] > 1
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                )
+                and not (
+                    choice["backend"] == "tc"
+                    and sparse_wave2_max_ctas > 0
+                    and sm_count < n_blocks * choice["split_k"] < sparse_wave2_max_ctas
                 )
             ),
         ),
@@ -567,7 +605,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=25,
+    candidate_contract_version=26,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

@@ -261,7 +261,7 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_all_gather_heads,
             "comm.pcie.dcp_a2a.all_gather_heads",
-            18,
+            19,
         ),
     )
     for launcher, identity, version in identities:
@@ -301,7 +301,10 @@ def test_block_pair_barrier_selects_once_and_keeps_scaled_offsets_int64() -> Non
     from b12x.comm.pcie import _dcp_cute_common as common
 
     source = inspect.getsource(common.block_pair_barrier)
-    prefix, body = source.split("if Int32(tidx) < Int32(world_size):", maxsplit=1)
+    prefix, body = source.split(
+        "if Int32(tidx) < Int32(world_size) and Int32(tidx) != Int32(rank):",
+        maxsplit=1,
+    )
     assert "for peer in cutlass.range_constexpr(1, world_size):" not in prefix
     assert "for peer in cutlass.range_constexpr(1, world_size):" in body
     assert "peer_signal_address = Int64(signals[peer].toint())" in body
@@ -477,16 +480,15 @@ def test_all_gather_pushes_segments_and_reads_only_local_memory() -> None:
     )[1]
     write_phase, read_phase = multi_peer_source.split("block_pair_barrier(", maxsplit=1)
     compact_write = " ".join(write_phase.split())
+    assert "for step in cutlass.range_constexpr(1, self._world_size):" in compact_write
     assert (
-        "for peer_offset in cutlass.range_constexpr(1, self._world_size):"
+        "peer_stage_base = Int64(self._staging_words(staging[peer]).toint())"
         in compact_write
     )
-    assert "self._staging_words(staging[peer]) + staged_pack" in compact_write
+    assert "peer_stage_base + staged_pack * Int64(16)" in compact_write
     assert "staging[" not in read_phase
-    assert (
-        "for peer_offset in cutlass.range_constexpr(1, self._world_size):" in read_phase
-    )
-    assert "own_stage + staged_pack" in read_phase
+    assert "for step in cutlass.range_constexpr(1, self._world_size):" in read_phase
+    assert "own_stage_base + staged_pack * Int64(16)" in read_phase
     assert "ld_global_cg_v4_u32(" in read_phase
     assert "source_words = cute.make_ptr(" not in read_phase
 

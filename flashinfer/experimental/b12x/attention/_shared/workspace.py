@@ -1986,7 +1986,7 @@ class B12XAttentionWorkspace:
         topk = int(self.indexer_topk)
         if topk <= 0:
             return
-        from b12x.attention.dsa_indexer.fused_indexer import (
+        from b12x.attention._shared.fused_indexer_scratch import (
             fused_indexer_scratch_max_rows,
             fused_indexer_scratch_capacity,
         )
@@ -2020,7 +2020,7 @@ class B12XAttentionWorkspace:
             raise RuntimeError(
                 "fused indexer scratch unavailable (non-CUDA workspace or topk<=0)"
             )
-        from b12x.attention.dsa_indexer.fused_indexer import (
+        from b12x.attention._shared.fused_indexer_scratch import (
             fused_indexer_scratch_max_rows,
             fused_indexer_scratch_capacity,
         )

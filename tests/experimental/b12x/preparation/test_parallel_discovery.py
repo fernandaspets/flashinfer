@@ -36,18 +36,18 @@ def test_candidate_identity_ignores_metadata_reference_sharing(tmp_path):
             job = engine.begin((item,))
             (obligation,) = finish(job._configure(_coalesce_requests((item,))))
             if independent_strings:
-                obligation.candidates = [
+                obligation.catalog = tuple(
                     (
                         FrozenMapping(json.loads(json.dumps(assignment.to_dict()))),
                         config,
                     )
-                    for assignment, config in obligation.candidates
-                ]
+                    for assignment, config in obligation.catalog
+                )
             finish(job._describe_candidates(obligation))
             identities.append(
                 (
                     obligation.candidate_program_identity,
-                    job._choice_key(obligation, {}),
+                    job._choice_key(obligation, {}, obligation.admitted),
                 )
             )
     assert identities[0] == identities[1]

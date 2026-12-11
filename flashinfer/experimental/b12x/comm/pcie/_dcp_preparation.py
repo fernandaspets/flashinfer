@@ -252,9 +252,10 @@ def _compile_dcp_surface_context_key(query_payload, ordinal):
 def compile_dcp_surface(query_payload, ordinal):
     """Compile every eager/graph native variant represented by a declaration."""
     from . import _dcp_a2a_cute as cute
+    from ._tuning import _validate_query
 
     query = PcieQuery(**dict(query_payload))
-    TUNING.validate_query(query, None)
+    _validate_query(query, None, check_storage=False)
     call = query.call
     surface = query.surface
     with torch.cuda.device(ordinal):

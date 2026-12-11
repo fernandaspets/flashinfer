@@ -156,6 +156,7 @@ def run_unified_prefill(
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    planned_q_rows: int | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -319,11 +320,38 @@ def run_unified_prefill(
         from .prefill_mg import run_unified_prefill_mg
 
         partitions = _mg_head_partitions(heads, hpb)
-        if model_type == ModelType.DSV41 and traits.fp8_internal:
-            # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
-            # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
-            # one 16-head group per CTA. BF16 mode uses the 80.5 KiB hybrid
-            # SWA/NVFP4 staging layout and supports mg_n_hg=2 (32 heads/CTA).
+        use_single_hg = False
+        if model_type == ModelType.DSV41:
+            if traits.fp8_internal:
+                # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
+                # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
+                # one 16-head group per CTA.
+                use_single_hg = True
+            elif (
+                heads >= 2 * hpb
+                and heads % hpb == 0
+                and (
+                    mxfp8_wo_out is None
+                    or mxfp8_heads_per_group is None
+                    or (
+                        int(mxfp8_heads_per_group) > 0
+                        and hpb % int(mxfp8_heads_per_group) == 0
+                    )
+                )
+            ):
+                # Single-wave SM occupancy law on SM120: when 16-head CTAs
+                # (mg_n_hg=1) fit in one wave (rows * (heads // hpb) <= sm_count),
+                # each CTA computes half as many heads in the same 1-wave
+                # latency (~1.53-1.61x faster at 0-ULP vs mg_n_hg=2).
+                from b12x._lib.utils.device import get_num_sm
+
+                effective_rows = (
+                    num_tokens if planned_q_rows is None else int(planned_q_rows)
+                )
+                use_single_hg = effective_rows > 0 and effective_rows * (
+                    heads // hpb
+                ) <= get_num_sm(device)
+        if use_single_hg:
             prefix_heads = heads - heads % hpb
             partitions = ((1, prefix_heads, 0),) if prefix_heads else ()
             if prefix_heads != heads:

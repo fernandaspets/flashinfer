@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields, replace as _dc_replace
 from types import MappingProxyType
 
 import torch
@@ -23,12 +23,20 @@ from b12x._lib.dense_gemm.policy import (
 from b12x._lib.intrinsics.reference import as_grouped_scale_view_mx
 from b12x._lib.quant.mxfp8_rows import (
     _get_compiled_swiglu_mxfp8_rows_quant,
-    mxfp8_rows_quant_launch_options,
+    swiglu_mxfp8_rows_quant_launch_options,
 )
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import get_num_sm
 from b12x._lib.utils.dtypes import get_cutlass_dtype
-from b12x.preparation import MemoryRequirements, Plan, make_fixed_contract
+from b12x.preparation import (
+    BackendConfig,
+    Knob,
+    MemoryRequirements,
+    ParameterBinding,
+    ParameterSpace,
+    Plan,
+    TuningContract,
+)
 from b12x.preparation.types import custom_plan, require_prepared
 
 from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
@@ -40,6 +48,26 @@ SUPPORTS_K_ALIGNMENT_64 = True
 SUPPORTS_SWIGLU_QUANTIZE_ROWS = True
 
 SWIGLU_DOWN_COMPONENT = "gemm.blockscaled_swiglu_down"
+
+
+def should_fuse_dense_rope(rows: int, *, head_dim: int, rope_dim: int = 64) -> bool:
+    """True when fusing tail Q-RoPE into the dense GEMM epilogue is supported."""
+    return (
+        int(rows) >= 1
+        and int(rope_dim) == 64
+        and int(head_dim) >= 64
+        and int(head_dim) % 64 == 0
+    )
+
+
+def should_pack_unpadded_k64(in_features: int, device) -> bool:
+    """True when an SM12x MXFP8 weight with K % 128 == 64 should pack with k_alignment=64."""
+    if int(in_features) % 64 != 0 or int(in_features) % 128 == 0:
+        return False
+    if device is None or getattr(device, "type", None) != "cuda":
+        return True
+    cc = torch.cuda.get_device_capability(device)
+    return cc in ((12, 0), (12, 1))
 
 
 def _cuda_stream_context(stream, device: torch.device):
@@ -202,6 +230,7 @@ def prepare_dense_rope(
         or lowering.block_fp8
         or lowering.is_mxfp6
         or lowering.policy.split_k_slices != 1
+        or lowering.mma_tiler_mn == (128, 256)
         or lowering.n % head_dim != 0
     ):
         return None
@@ -323,6 +352,9 @@ def run_quantized_dense_rope(
             16,
             state.config.fuse_swiglu,
             _pad_activation_scale_rows(q, rope_runner.lowering),
+            state.programs["quantize_pdl"],
+            q.swiglu_limit,
+            q.round_silu,
         )
     sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
     sfb = (
@@ -339,6 +371,135 @@ def run_quantized_dense_rope(
         alpha_tensor_gpu=rope_runner.alpha_one,
         stream_int=_stream_to_int(stream),
         rope_cos_sin_gpu=angles,
+    )
+    return True
+
+
+@dataclass(frozen=True)
+class DenseResidualRunner:
+    """Prepared MXFP8 DenseGemm runner with fused BF16 residual-addend epilogue."""
+
+    runner: object
+    alpha_one: torch.Tensor
+    lowering: object
+    rows: int
+
+
+def prepare_dense_residual(plan: Plan) -> DenseResidualRunner | None:
+    """Compile a BF16 residual-addend epilogue twin for a prepared MXFP8 dense GEMM plan."""
+    target = _extract_dense_rope_target(plan)
+    if target is None:
+        return None
+    lowering, rows, device, alpha_one = target
+    if (
+        lowering.ab_dtype != "float8_e4m3fn"
+        or lowering.sf_dtype != "float8_e8m0fnu"
+        or lowering.c_dtype != "bfloat16"
+        or lowering.sf_vec_size != 32
+        or lowering.l != 1
+        or lowering.swap_ab
+        or lowering.plain_fp8
+        or lowering.block_fp8
+        or lowering.is_mxfp6
+        or lowering.policy.split_k_slices != 1
+        or lowering.mma_tiler_mn == (128, 256)
+    ):
+        return None
+    runner = _compile_dense_gemm_from_lowering(
+        lowering,
+        int(device.index or 0),
+        has_residual=True,
+    )
+    if alpha_one is None:
+        alpha_one = _cached_alpha_one(device)
+    return DenseResidualRunner(
+        runner=runner,
+        alpha_one=alpha_one,
+        lowering=lowering,
+        rows=rows,
+    )
+
+
+def run_quantized_dense_residual(
+    residual_runner: DenseResidualRunner,
+    plan: Plan,
+    source: torch.Tensor,
+    weight_values: torch.Tensor,
+    weight_scales: torch.Tensor,
+    output: torch.Tensor,
+    residual: torch.Tensor,
+    workspace: torch.Tensor,
+    *,
+    stream=None,
+) -> bool:
+    """Quantize BF16 rows and launch DenseGemm with BF16 residual epilogue (supports output == residual)."""
+    rows = int(source.shape[0])
+    if (
+        source.ndim != 2
+        or source.dtype != torch.bfloat16
+        or not source.is_contiguous()
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or not _can_fuse_residual(residual, output)
+        or (residual.numel() > 0 and residual.data_ptr() % 16 != 0)
+    ):
+        return False
+    state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
+    q = state.query
+    if (
+        state.config.mode != "quantized"
+        or q.recipe != "mxfp8"
+        or state.offsets is None
+        or "quantize" not in state.programs
+        or rows > q.num_tokens
+        or workspace.numel() < state.required_workspace
+    ):
+        return False
+    import triton
+
+    sf_start, alpha_start, _, _ = state.offsets
+    stored_k = q.padded_in_features
+    packed_values = workspace[: rows * stored_k].view(torch.float8_e4m3fn)
+    scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
+    packed_scales = workspace[sf_start : sf_start + scale_size]
+    alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
+    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
+    with _cuda_stream_context(stream, source.device):
+        state.programs["quantize"][grid](
+            source,
+            packed_values,
+            packed_scales,
+            alpha,
+            alpha,
+            alpha,
+            rows,
+            q.in_features,
+            stored_k,
+            False,
+            False,
+            32,
+            16,
+            state.config.fuse_swiglu,
+            _pad_activation_scale_rows(q, residual_runner.lowering),
+            state.programs["quantize_pdl"],
+            q.swiglu_limit,
+            q.round_silu,
+        )
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    residual_runner.runner(
+        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+        sfa_tensor_gpu=sfa,
+        sfb_tensor_gpu=sfb,
+        c_tensor_gpu=output.view(rows, q.out_features, 1),
+        alpha_tensor_gpu=residual_runner.alpha_one,
+        stream_int=_stream_to_int(stream),
+        residual_gpu=residual.view(rows, q.out_features, 1),
     )
     return True
 
@@ -422,8 +583,78 @@ def run_tc_gemv_rope(
     )
 
 
+_SWIGLU_DOWN_TACTIC_SPECS: dict[str, tuple[tuple[int, int], int]] = {
+    "cutedsl_128x128_k128": ((128, 128), 128),
+    "cutedsl_128x128_k64": ((128, 128), 64),
+    "cutedsl_128x128_k64_raster": ((128, 128), 64),
+    "cutedsl_128x256_k64": ((128, 256), 64),
+    "cutedsl_128x256_k64_raster": ((128, 256), 64),
+    "cutedsl_128x64_k128": ((128, 64), 128),
+    "cutedsl_64x128_k128": ((64, 128), 128),
+}
+_SWIGLU_DOWN_RASTER_TACTICS: frozenset[str] = frozenset(
+    {"cutedsl_128x128_k64_raster", "cutedsl_128x256_k64_raster"}
+)
+_SWIGLU_DOWN_ALL_TACTICS: tuple[str, ...] = (
+    "cutedsl",
+    *_SWIGLU_DOWN_TACTIC_SPECS.keys(),
+)
+
+
+def _swiglu_down_uses_128x256(
+    rows: int,
+    out_features: int,
+    padded_k: int,
+    sm_count: int,
+    tactic: str,
+) -> bool:
+    spec = _SWIGLU_DOWN_TACTIC_SPECS.get(tactic)
+    if spec is not None:
+        return spec[0] == (128, 256)
+    if tactic != "cutedsl":
+        return False
+    default_plan = _select_default_dense_gemm_plan(
+        int(rows),
+        int(out_features),
+        int(padded_k),
+        int(sm_count),
+        is_mxfp8=True,
+        expected_m=int(rows),
+    )
+    return default_plan.mma_tiler_mn == (128, 256) and not default_plan.swap_ab
+
+
+def swiglu_down_streamk_bytes(
+    rows: int,
+    out_features: int,
+    padded_k: int,
+    sm_count: int,
+    tactic: str = "cutedsl_128x256_k64",
+) -> int:
+    """Return extra Stream-K workspace bytes required when ``tactic`` uses 128x256."""
+    if not _swiglu_down_uses_128x256(rows, out_features, padded_k, sm_count, tactic):
+        return 0
+    try:
+        from ..._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+        from ..._lib.dense_gemm.config import _prefill_128x256_streamk_enabled
+    except ImportError:
+        return 0
+    if not _prefill_128x256_streamk_enabled():
+        return 0
+    return int(
+        streamk_required_bytes(
+            int(rows), int(out_features), 1, int(padded_k), int(sm_count)
+        )
+    )
+
+
 def _resolve_swiglu_down_policy(
-    rows: int, out_features: int, padded_k: int, sm_count: int
+    rows: int,
+    out_features: int,
+    padded_k: int,
+    sm_count: int,
+    *,
+    tactic: str = "cutedsl",
 ):
     import cutlass
 
@@ -435,15 +666,20 @@ def _resolve_swiglu_down_policy(
         is_mxfp8=True,
         expected_m=rows,
     )
-    tile_k = _select_mxfp8_tile_k(rows, out_features, padded_k, rows, sm_count)
-    if default_plan.mma_tiler_mn[0] != 128 and padded_k % 128 == 0:
-        tile_k = 128
+    if tactic in _SWIGLU_DOWN_TACTIC_SPECS:
+        tiler_mn, tile_k = _SWIGLU_DOWN_TACTIC_SPECS[tactic]
+        default_plan = _dc_replace(default_plan, mma_tiler_mn=tiler_mn, swap_ab=False)
+    else:
+        tile_k = _select_mxfp8_tile_k(rows, out_features, padded_k, rows, sm_count)
+        if default_plan.mma_tiler_mn[0] != 128 and padded_k % 128 == 0:
+            tile_k = 128
     _validate_mxfp8_bk64_plan(
         tile_k,
         default_plan.mma_tiler_mn,
         default_plan.swap_ab,
         allow_short_m=(padded_k % 128 != 0),
     )
+    prefill_mxfp8 = rows >= 512
     policy = _dense_gemm_policy_for(
         m=rows,
         n=out_features,
@@ -456,10 +692,35 @@ def _resolve_swiglu_down_policy(
         sm_count=sm_count,
         tile_k=tile_k,
         expected_m=rows,
-        generalize_mxfp8_split_k=False,
+        generalize_mxfp8_split_k=prefill_mxfp8,
         allow_bf16_atomic_reduction=False,
     )
+    if prefill_mxfp8 and policy.split_k_slices != 1:
+        policy = _dc_replace(policy, split_k_slices=1)
+    if tactic in _SWIGLU_DOWN_RASTER_TACTICS or (
+        rows >= 8192 and policy.large_m_unroll
+    ):
+        policy = _dc_replace(policy, preserve_raster=True)
     return default_plan, tile_k, policy
+
+
+def _swiglu_down_tactics(query: "SwiGLUDownQuery") -> tuple[str, ...]:
+    tactics = ["cutedsl"]
+    if query.rows < 256:
+        return tuple(tactics)
+    allow_128x256 = query.rows >= 512 and query.padded_k % 128 == 0
+    allow_raster = query.rows >= 512 and query.padded_k % 128 == 0
+    for name, (tiler_mn, tile_k) in _SWIGLU_DOWN_TACTIC_SPECS.items():
+        if tile_k == 128 and query.padded_k % 128 != 0:
+            continue
+        if tile_k == 64 and tiler_mn[0] != 128:
+            continue
+        if tiler_mn == (128, 256) and not allow_128x256:
+            continue
+        if name in _SWIGLU_DOWN_RASTER_TACTICS and not allow_raster:
+            continue
+        tactics.append(name)
+    return tuple(tactics)
 
 
 def supports_swiglu_down_policy(
@@ -498,12 +759,53 @@ class SwiGLUDownQuery:
     swiglu_alpha: float
     swiglu_beta: float
     residual_capable: bool
+    write_scale_rows: bool = True
 
 
-SWIGLU_DOWN_CONTRACT = make_fixed_contract(
+FusedSwiGLUDownQuery = SwiGLUDownQuery
+
+
+def _validate_swiglu_down_query(query, _device) -> None:
+    if not isinstance(query, SwiGLUDownQuery):
+        raise TypeError("SwiGLUDown plan requires SwiGLUDownQuery")
+    if type(query.write_scale_rows) is not bool:
+        raise TypeError("SwiGLUDownQuery.write_scale_rows must be a bool")
+
+
+def _validate_swiglu_down_config(query, config, _device) -> None:
+    if not isinstance(
+        config, BackendConfig
+    ) or config.backend not in _swiglu_down_tactics(query):
+        raise ValueError(f"invalid SwiGLUDown tactic {config!r}")
+
+
+SWIGLU_DOWN_CONTRACT = TuningContract(
     component_id=SWIGLU_DOWN_COMPONENT,
-    query_type=SwiGLUDownQuery,
-    backend="cutedsl",
+    query_schema_version=3,
+    config_schema_version=2,
+    query_fields=frozenset(f.name for f in fields(SwiGLUDownQuery)),
+    config_fields=frozenset(("backend",)),
+    encode_query=lambda query: {f.name: getattr(query, f.name) for f in fields(query)},
+    encode_config=asdict,
+    decode_config=lambda payload: BackendConfig(**dict(payload)),
+    default_config=lambda _query, _device: BackendConfig(backend="cutedsl"),
+    validate_query=_validate_swiglu_down_query,
+    validate_config=_validate_swiglu_down_config,
+    candidate_contract_version=2,
+    knobs=(
+        Knob(
+            name="backend",
+            values=_SWIGLU_DOWN_ALL_TACTICS,
+            binding=ParameterBinding.COMPILE,
+        ),
+    ),
+    parameters=lambda query, _device: ParameterSpace.create(
+        SWIGLU_DOWN_CONTRACT.knobs,
+        values={"backend": _swiglu_down_tactics(query)},
+    ),
+    materialize=lambda _query, _device, choice: BackendConfig(
+        backend=str(choice["backend"])
+    ),
 )
 
 
@@ -524,12 +826,14 @@ class SwiGLUDownState:
     dense: object
     dense_residual: object | None
     alpha_one: torch.Tensor
+    writes_scale_rows: bool | None = None
+    uses_128x256: bool = False
 
     def run(
         self,
         gate_up: torch.Tensor,
         values: torch.Tensor,
-        scale_rows: torch.Tensor,
+        scale_rows: torch.Tensor | None,
         scale_mma: torch.Tensor,
         weight_values: torch.Tensor,
         weight_mma_base: torch.Tensor,
@@ -537,6 +841,7 @@ class SwiGLUDownState:
         *,
         residual: torch.Tensor | None = None,
         stream=None,
+        streamk_workspace: torch.Tensor | None = None,
     ) -> None:
         rows = int(gate_up.shape[0])
         k = self.query.padded_k
@@ -544,11 +849,39 @@ class SwiGLUDownState:
         sfa = _scale_mma_view_from_physical(scale_mma)
         sfb = _scale_mma_view_from_physical(weight_mma_base)
         stream_int = _stream_to_int(stream)
+        write_scale_rows = (
+            bool(self.query.write_scale_rows)
+            if self.writes_scale_rows is None
+            else bool(self.writes_scale_rows)
+        )
+        if write_scale_rows:
+            if scale_rows is None:
+                raise ValueError("scale_rows is required when write_scale_rows=True")
+            expected_scale_cols = k // 32
+            if scale_rows.numel() != rows * expected_scale_cols:
+                raise ValueError(
+                    f"scale_rows must have {rows * expected_scale_cols} elements "
+                    f"when write_scale_rows=True, got shape {tuple(scale_rows.shape)}"
+                )
+            scale_rows_arg = scale_rows.view(rows, expected_scale_cols)
+        else:
+            # Kernel does not write scale_rows; pass scale_mma as an aligned
+            # dummy buffer when omitted or a (1, 1) placeholder is supplied.
+            scale_rows_arg = (
+                scale_mma
+                if scale_rows is None or scale_rows.shape == (1, 1)
+                else scale_rows
+            )
+        dense_sk_kwargs = (
+            {"streamk_workspace_gpu": streamk_workspace}
+            if (self.uses_128x256 and streamk_workspace is not None)
+            else {}
+        )
         with _cuda_stream_context(stream, gate_up.device):
             self.swiglu_quant(
                 gate_up,
                 values,
-                scale_rows.view(rows, -1),
+                scale_rows_arg,
                 scale_mma.view(-1),
             )
             if residual is not None:
@@ -563,6 +896,7 @@ class SwiGLUDownState:
                         c_tensor_gpu=output.view(rows, n, 1),
                         alpha_tensor_gpu=self.alpha_one,
                         stream_int=stream_int,
+                        **dense_sk_kwargs,
                     )
                     output.add_(residual)
                     return
@@ -585,6 +919,7 @@ class SwiGLUDownState:
                 c_tensor_gpu=output.view(rows, n, 1),
                 alpha_tensor_gpu=self.alpha_one,
                 stream_int=stream_int,
+                **dense_sk_kwargs,
             )
 
 
@@ -593,6 +928,7 @@ def compile_swiglu_down(
     query_payload: dict[str, object],
     device_ordinal: int,
     sm_count: int,
+    tactic: str = "cutedsl",
 ) -> Mapping[str, object]:
     """Compile SwiGLU+MXFP8 quantizer and DenseGemm programs for one fused down plan."""
     import cutlass
@@ -601,14 +937,14 @@ def compile_swiglu_down(
     ordinal = int(device_ordinal)
     sm_count = int(sm_count)
     default_plan, tile_k, policy = _resolve_swiglu_down_policy(
-        query.rows, query.out_features, query.padded_k, sm_count
+        query.rows, query.out_features, query.padded_k, sm_count, tactic=tactic
     )
     if policy.split_k_slices != 1:
         raise ValueError(
             "fused SwiGLU+MXFP8 down projection requires split_k_slices == 1, "
             f"got {policy.split_k_slices}"
         )
-    subgroup_width, threads = mxfp8_rows_quant_launch_options(query.rows, "linear")
+    subgroup_width, threads = swiglu_mxfp8_rows_quant_launch_options(query.rows)
     limit = float(query.limit) if query.limit_finite else float("inf")
     with torch.cuda.device(ordinal):
         swiglu_quant = _get_compiled_swiglu_mxfp8_rows_quant(
@@ -623,6 +959,7 @@ def compile_swiglu_down(
             query.swiglu_beta,
             0.0,
             False,
+            write_scale_rows=bool(query.write_scale_rows),
             device_ordinal=ordinal,
             sm_count=sm_count,
         )
@@ -658,6 +995,7 @@ def compile_swiglu_down(
         if (
             query.residual_capable
             and not default_plan.swap_ab
+            and default_plan.mma_tiler_mn != (128, 256)
             and policy.split_k_slices == 1
         ):
             dense_residual = _get_compiled_dense_gemm(**common, has_residual=True)
@@ -679,23 +1017,29 @@ def plan_swiglu_down(
     """Declare a first-class PreparationSession plan for fused SwiGLU+MXFP8 down GEMM."""
     payload = SWIGLU_DOWN_CONTRACT.encode_query(query)
 
-    def compile_jobs(_config, detected_device):
+    def compile_jobs(config, detected_device):
+        tactic = "cutedsl" if config is None else config.backend
         return (
             CompileJob.create(
                 "b12x.gemm.blockscaled._epilogues:compile_swiglu_down",
                 payload,
                 CompileJob.DEVICE_ORDINAL,
                 detected_device.identity.sm_count,
+                tactic,
             ),
         )
 
-    def materialize(_selection, detected_device):
+    def materialize(selection, detected_device):
         ordinal = int(detected_device.ordinal)
         sm_count = int(detected_device.identity.sm_count)
-        programs = compile_swiglu_down(payload, ordinal, sm_count)
+        tactic = "cutedsl" if selection.config is None else selection.config.backend
+        programs = compile_swiglu_down(payload, ordinal, sm_count, tactic)
         swiglu_quant = programs["swiglu_quant"]
         dense = programs["dense"]
         dense_residual = programs.get("dense_residual")
+        uses_128x256 = _swiglu_down_uses_128x256(
+            query.rows, query.out_features, query.padded_k, sm_count, tactic
+        )
         cuda_device = torch.device("cuda", ordinal)
         with torch.cuda.device(ordinal):
             alpha_one = _cached_alpha_one(cuda_device)
@@ -710,6 +1054,8 @@ def plan_swiglu_down(
             dense=dense,
             dense_residual=dense_residual,
             alpha_one=alpha_one,
+            writes_scale_rows=bool(query.write_scale_rows),
+            uses_128x256=uses_128x256,
         )
         carriers = (
             (swiglu_quant, dense)
@@ -718,14 +1064,29 @@ def plan_swiglu_down(
         )
         return attach_programs(state, *carriers)
 
-    def memory_requirements(_config, detected_device):
-        if int(scratch_bytes) <= 0:
+    def memory_requirements(config, detected_device):
+        identity = getattr(detected_device, "identity", None)
+        if identity is not None and getattr(identity, "sm_count", None) is not None:
+            sm_count = int(identity.sm_count)
+        elif torch.cuda.is_available():
+            sm_count = int(get_num_sm(torch.device("cuda", detected_device.ordinal)))
+        else:
+            sm_count = 170
+        extra = swiglu_down_streamk_bytes(
+            query.rows,
+            query.out_features,
+            query.padded_k,
+            sm_count,
+            str(getattr(config, "backend", "cutedsl")),
+        )
+        total = int(scratch_bytes) + extra
+        if total <= 0:
             return MemoryRequirements()
         return MemoryRequirements(
             scratch=(
                 scratch_buffer_spec(
                     SWIGLU_DOWN_COMPONENT,
-                    nbytes=int(scratch_bytes),
+                    nbytes=total,
                     device=torch.device("cuda", detected_device.ordinal),
                 ),
             )
@@ -745,7 +1106,7 @@ def run_swiglu_down(
     plan: Plan,
     gate_up: torch.Tensor,
     values: torch.Tensor,
-    scale_rows: torch.Tensor,
+    scale_rows: torch.Tensor | None,
     scale_mma: torch.Tensor,
     weight_values: torch.Tensor,
     weight_mma_base: torch.Tensor,
@@ -753,6 +1114,7 @@ def run_swiglu_down(
     *,
     residual: torch.Tensor | None = None,
     stream=None,
+    streamk_workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute a prepared fused SwiGLU+MXFP8 down plan."""
     state = require_prepared(
@@ -772,4 +1134,5 @@ def run_swiglu_down(
         output,
         residual=residual,
         stream=stream,
+        streamk_workspace=streamk_workspace,
     )
