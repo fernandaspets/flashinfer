@@ -21,7 +21,32 @@ import cutlass
 import cutlass.cute as cute
 
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32, dsl_user_op
+from cutlass.cutlass_dsl import Int32, Int64, T, Uint16, Uint32, Uint64, dsl_user_op
+
+
+@dsl_user_op
+def _create_l2_policy_for_tile_count(multi_tile: Int32, *, loc=None, ip=None) -> Uint64:
+    """Use evict_first for single-tile experts and evict_normal when reused across M-tiles."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int32(multi_tile).ir_value(loc=loc, ip=ip)],
+            "{\n"
+            "  .reg .u64 p_ev, p_norm;\n"
+            "  .reg .pred pr;\n"
+            "  setp.ne.s32 pr, $1, 0;\n"
+            "  createpolicy.fractional.L2::evict_first.b64 p_ev, 1.0;\n"
+            "  createpolicy.fractional.L2::evict_normal.b64 p_norm, 1.0;\n"
+            "  selp.b64 $0, p_norm, p_ev, pr;\n"
+            "}",
+            "=l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -1110,6 +1135,7 @@ class W4A8MaterializedPhase1Kernel:
         packed_w13_tiles: Int32,
         compute_m: cutlass.Constexpr[int],
         transpose_grouped: cutlass.Constexpr = False,
+        multi_tile_expert: Int32 | None = None,
     ):
         if cutlass.const_expr(transpose_grouped):
             assert (
@@ -1153,7 +1179,10 @@ class W4A8MaterializedPhase1Kernel:
             )
         l2_policy = None
         if cutlass.const_expr(self.use_l2_evict_b):
-            l2_policy = create_l2_evict_first_policy()
+            if cutlass.const_expr(multi_tile_expert is not None):
+                l2_policy = _create_l2_policy_for_tile_count(multi_tile_expert)
+            else:
+                l2_policy = create_l2_evict_first_policy()
         gate_bounds_smem = (
             smem_base + Int32(self._csf_gate_bounds_offset)
             if cutlass.const_expr(self.csf_inline)
@@ -2541,6 +2570,15 @@ class W4A8MaterializedPhase1Kernel:
             )
             valid_rows = cutlass.min(valid_rows, Int32(self.tile_m))
             if valid_rows > Int32(0):
+                multi_tile_expert = Int32(0)
+                if expert_idx >= Int32(0) and expert_idx < num_experts:
+                    multi_tile_expert = Int32(
+                        (
+                            expert_tile_base[expert_idx + Int32(1)].to(Int32)
+                            - expert_tile_base[expert_idx].to(Int32)
+                        )
+                        > Int32(1)
+                    )
                 task_args = (
                     packed_a_u32,
                     scale_storage,
@@ -2578,28 +2616,57 @@ class W4A8MaterializedPhase1Kernel:
                         self._run_task(*task_args, 16)
                 elif cutlass.const_expr(self.tile_m == 128):
                     if valid_rows <= Int32(16):
-                        self._run_task(*task_args, 16)
+                        self._run_task(
+                            *task_args, 16, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        self._run_task(
+                            *task_args, 32, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(48):
-                        self._run_task(*task_args, 48)
+                        self._run_task(
+                            *task_args, 48, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(64):
-                        self._run_task(*task_args, 64)
+                        self._run_task(
+                            *task_args, 64, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(80):
-                        self._run_task(*task_args, 80)
+                        self._run_task(
+                            *task_args, 80, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(96):
-                        self._run_task(*task_args, 96)
+                        self._run_task(
+                            *task_args, 96, multi_tile_expert=multi_tile_expert
+                        )
                     else:
-                        self._run_task(*task_args, 128)
+                        self._run_task(
+                            *task_args, 128, multi_tile_expert=multi_tile_expert
+                        )
                 elif cutlass.const_expr(self.fast_m64_src):
                     if valid_rows <= Int32(8):
-                        self._run_task(*task_args, 16, transpose_grouped=True)
+                        self._run_task(
+                            *task_args,
+                            16,
+                            transpose_grouped=True,
+                            multi_tile_expert=multi_tile_expert,
+                        )
                     elif valid_rows <= Int32(16):
-                        self._run_task(*task_args, 16)
+                        self._run_task(
+                            *task_args, 16, multi_tile_expert=multi_tile_expert
+                        )
                     elif valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        self._run_task(
+                            *task_args, 32, multi_tile_expert=multi_tile_expert
+                        )
+                    elif valid_rows <= Int32(48):
+                        self._run_task(
+                            *task_args, 48, multi_tile_expert=multi_tile_expert
+                        )
                     else:
-                        self._run_task(*task_args, 64)
+                        self._run_task(
+                            *task_args, 64, multi_tile_expert=multi_tile_expert
+                        )
                 elif cutlass.const_expr(self.fast_m128_src and self.tile_m == 64):
                     if valid_rows <= Int32(16):
                         self._run_task(*task_args, 16)

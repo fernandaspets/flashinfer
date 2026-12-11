@@ -14,6 +14,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
+from b12x.moe._shared.kernels.w4a8_phase1 import _create_l2_policy_for_tile_count
 
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
@@ -159,17 +160,11 @@ class W4A8MaterializedPhase2Kernel:
         elif self.fast_k64_src or (
             source_tile_m == 128 and trellis_bits is None and not self.direct_routes
         ):
-            self.tile_m = (
-                32
-                if (self.fast_k64_src and source_tile_m == 64)
-                else int(source_tile_m)
-            )
+            self.tile_m = int(source_tile_m)
             self.tile_k = 64
             self.num_warps = 4
             self.stages = 3
-            self.launch_cta_budget = (
-                3 if (self.fast_k64_src and source_tile_m == 64) else 2
-            )
+            self.launch_cta_budget = 2
             assert self.fused_groups == 1, (
                 "K64 phase 2 work stealing requires single-group CTAs"
             )
@@ -1591,6 +1586,7 @@ class W4A8MaterializedPhase2Kernel:
         compute_m: cutlass.Constexpr[int],
         transpose_grouped: cutlass.Constexpr = False,
         row_offset: cutlass.Constexpr[int] = 0,
+        multi_tile_expert: Int32 | None = None,
     ):
         del m_half, trellis_lut, route_sum
         lane = tid & Int32(31)
@@ -1618,7 +1614,10 @@ class W4A8MaterializedPhase2Kernel:
             )
 
         mbar_base = None
-        l2_policy = create_l2_evict_first_policy()
+        if cutlass.const_expr(multi_tile_expert is not None):
+            l2_policy = _create_l2_policy_for_tile_count(multi_tile_expert)
+        else:
+            l2_policy = create_l2_evict_first_policy()
         if cutlass.const_expr(self.use_tma_b):
             mbar_base = cute.make_ptr(
                 cutlass.Int64,
@@ -2326,6 +2325,15 @@ class W4A8MaterializedPhase2Kernel:
             valid_rows = cutlass.min(valid_rows, Int32(max_task_rows))
             valid_rows = cutlass.max(valid_rows, Int32(0))
             if valid_rows > Int32(0):
+                multi_tile_expert = Int32(0)
+                if expert_idx >= Int32(0) and expert_idx < num_experts:
+                    multi_tile_expert = Int32(
+                        (
+                            expert_tile_base[expert_idx + Int32(1)].to(Int32)
+                            - expert_tile_base[expert_idx].to(Int32)
+                        )
+                        > Int32(1)
+                    )
                 task_args = (
                     intermediate_u32,
                     down_rp,
@@ -2360,53 +2368,94 @@ class W4A8MaterializedPhase2Kernel:
                         self._run_task(*task_args)
                 elif cutlass.const_expr(self.use_k64_path and self.source_tile_m == 64):
                     if valid_rows <= Int32(8):
-                        self._run_task_m128(*task_args, 16, transpose_grouped=True)
-                    elif valid_rows <= Int32(16):
-                        self._run_task_m128(*task_args, 16)
-                    elif valid_rows <= Int32(32):
-                        self._run_task_m128(*task_args, 32)
-                    else:
-                        task_args_lo = (*task_args[:16], Int32(32), *task_args[17:])
-                        task_args_hi = (
-                            *task_args[:16],
-                            valid_rows - Int32(32),
-                            *task_args[17:],
+                        self._run_task_m128(
+                            *task_args,
+                            16,
+                            transpose_grouped=True,
+                            multi_tile_expert=multi_tile_expert,
                         )
-                        self._run_task_m128(*task_args_lo, 32, row_offset=0)
-                        self._run_task_m128(*task_args_hi, 32, row_offset=32)
+                    elif valid_rows <= Int32(16):
+                        self._run_task_m128(
+                            *task_args, 16, multi_tile_expert=multi_tile_expert
+                        )
+                    elif valid_rows <= Int32(32):
+                        self._run_task_m128(
+                            *task_args, 32, multi_tile_expert=multi_tile_expert
+                        )
+                    elif valid_rows <= Int32(48):
+                        self._run_task_m128(
+                            *task_args, 48, multi_tile_expert=multi_tile_expert
+                        )
+                    else:
+                        self._run_task_m128(
+                            *task_args, 64, multi_tile_expert=multi_tile_expert
+                        )
                 elif cutlass.const_expr(self.tile_m == 128):
                     if cutlass.const_expr(self.n64_repacked and not self.w4a8_trellis):
                         if valid_rows <= Int32(8):
-                            self._run_task_m128(*task_args, 16, transpose_grouped=True)
+                            self._run_task_m128(
+                                *task_args,
+                                16,
+                                transpose_grouped=True,
+                                multi_tile_expert=multi_tile_expert,
+                            )
                         elif valid_rows <= Int32(16):
-                            self._run_task_m128(*task_args, 16)
+                            self._run_task_m128(
+                                *task_args, 16, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(32):
-                            self._run_task_m128(*task_args, 32)
+                            self._run_task_m128(
+                                *task_args, 32, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(48):
-                            self._run_task_m128(*task_args, 48)
+                            self._run_task_m128(
+                                *task_args, 48, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(64):
-                            self._run_task_m128(*task_args, 64)
+                            self._run_task_m128(
+                                *task_args, 64, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(80):
-                            self._run_task_m128(*task_args, 80)
+                            self._run_task_m128(
+                                *task_args, 80, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(96):
-                            self._run_task_m128(*task_args, 96)
+                            self._run_task_m128(
+                                *task_args, 96, multi_tile_expert=multi_tile_expert
+                            )
                         else:
-                            self._run_task_m128(*task_args, 128)
+                            self._run_task_m128(
+                                *task_args, 128, multi_tile_expert=multi_tile_expert
+                            )
                     else:
                         if valid_rows <= Int32(16):
-                            self._run_task_m128(*task_args, 16)
+                            self._run_task_m128(
+                                *task_args, 16, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(32):
-                            self._run_task_m128(*task_args, 32)
+                            self._run_task_m128(
+                                *task_args, 32, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(48):
-                            self._run_task_m128(*task_args, 48)
+                            self._run_task_m128(
+                                *task_args, 48, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(64):
-                            self._run_task_m128(*task_args, 64)
+                            self._run_task_m128(
+                                *task_args, 64, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(80):
-                            self._run_task_m128(*task_args, 80)
+                            self._run_task_m128(
+                                *task_args, 80, multi_tile_expert=multi_tile_expert
+                            )
                         elif valid_rows <= Int32(96):
-                            self._run_task_m128(*task_args, 96)
+                            self._run_task_m128(
+                                *task_args, 96, multi_tile_expert=multi_tile_expert
+                            )
                         else:
-                            self._run_task_m128(*task_args, 128)
+                            self._run_task_m128(
+                                *task_args, 128, multi_tile_expert=multi_tile_expert
+                            )
                 else:
                     self._run_task(*task_args)
             if cutlass.const_expr(use_dyn):
