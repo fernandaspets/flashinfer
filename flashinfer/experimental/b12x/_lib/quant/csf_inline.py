@@ -55,6 +55,109 @@ def _bfe_u32_4bit(val: Uint32, pos: Uint32, *, loc=None, ip=None) -> Uint32:
     )
 
 
+def _validate_warp_band(has_warp_row_lo: bool, warp_rows) -> None:
+    """Validate paired warp-uniform contiguous row-band descriptor arguments."""
+    if bool(has_warp_row_lo) != (warp_rows is not None):
+        raise ValueError("warp_row_lo and warp_rows must be provided together")
+    if warp_rows is not None and (
+        isinstance(warp_rows, bool)
+        or not isinstance(warp_rows, int)
+        or warp_rows <= 0
+        or (warp_rows & (warp_rows - 1)) != 0
+    ):
+        raise ValueError(
+            f"warp_rows must be a positive power of two, got {warp_rows!r}"
+        )
+
+
+@dsl_user_op
+def _ctz_u32(mask: Uint32, *, loc=None, ip=None) -> Int32:
+    """Return index (0..31) of the lowest set bit in a nonzero uint32 mask."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(mask).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .s32 neg_m;
+                .reg .u32 lsb;
+                neg.s32 neg_m, $1;
+                and.b32 lsb, neg_m, $1;
+                bfind.u32 $0, lsb;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _decode_compact_1bit_pos(
+    pos: Int32,
+    nc: Int32,
+    *,
+    nc_always_4: cutlass.Constexpr,
+    nc_always_even: cutlass.Constexpr,
+):
+    """Split a staged compact 1-bit exception index into (row, col)."""
+    if cutlass.const_expr(nc_always_4):
+        return pos >> Int32(2), pos & Int32(3)
+    if cutlass.const_expr(nc_always_even):
+        return (
+            _selp_i32_eq(nc, Int32(4), pos >> Int32(2), pos >> Int32(1)),
+            _selp_i32_eq(nc, Int32(4), pos & Int32(3), pos & Int32(1)),
+        )
+    erow = Int32(0)
+    ecol = Int32(0)
+    if nc == Int32(4):
+        erow = pos >> Int32(2)
+        ecol = pos & Int32(3)
+    elif nc == Int32(2):
+        erow = pos >> Int32(1)
+        ecol = pos & Int32(1)
+    elif nc > Int32(0):
+        erow = pos // nc
+        ecol = pos % nc
+    return erow, ecol
+
+
+@cute.jit
+def _apply_packed_compact_1bit_exception(
+    packed: Uint32,
+    r0: Int32,
+    dst_words,
+    *,
+    nc: Int32,
+    nc_always_4: cutlass.Constexpr,
+    nc_always_even: cutlass.Constexpr,
+    row_stride: cutlass.Constexpr,
+    n_fragments: cutlass.Constexpr,
+):
+    """Patch register-held scale words from a packed (pos | (val << 16)) record."""
+    pos = (packed & Uint32(0xFFFF)).to(Int32)
+    val = packed >> Uint32(16)
+    erow, ecol = _decode_compact_1bit_pos(
+        pos, nc, nc_always_4=nc_always_4, nc_always_even=nc_always_even
+    )
+    diff = erow - r0
+    sh = (ecol << Int32(3)).to(Uint32)
+    clear_mask = ~(Uint32(0xFF) << sh)
+    ins = val << sh
+    for nt in cutlass.range_constexpr(n_fragments):
+        dst_words[nt] = _selp_patch_word_eq(
+            dst_words[nt],
+            diff,
+            Int32(nt * row_stride),
+            clear_mask,
+            ins,
+        )
+
+
 @dsl_user_op
 def _selp_patch_word_eq(
     old_word: Uint32,
@@ -710,8 +813,11 @@ class CsfInlineReader:
         branchless: cutlass.Constexpr = None,
         preloaded_vo_lo=None,
         compact_patch: cutlass.Constexpr = False,
+        warp_row_lo=None,
+        warp_rows: cutlass.Constexpr = None,
     ):
         """Patch register-held scale words with staged (<=56) and overflow (>56) exceptions."""
+        _validate_warp_band(warp_row_lo is not None, warp_rows)
         use_branchless = (
             self.branchless
             if cutlass.const_expr(branchless is None)
@@ -807,6 +913,111 @@ class CsfInlineReader:
                             for nt in cutlass.range_constexpr(n_fragments):
                                 if diff == Int32(nt * row_stride):
                                     dst_words[nt] = (dst_words[nt] & clear_mask) | ins
+        elif cutlass.const_expr(warp_rows is not None):
+            if first < end:
+                lane = Int32(cute.arch.lane_idx())
+                staged_count = cutlass.min(
+                    end - first, Uint32(COMPACT_1BIT_MAX_STAGED_EXCEPTIONS)
+                ).to(Int32)
+                pos_align = (first & Uint32(1)).to(Int32)
+                band_mask = ~Int32(warp_rows - 1)
+                chunk_base = Int32(0)
+                while chunk_base < staged_count:
+                    idx = chunk_base + lane
+                    my_pos = Int32(0)
+                    my_hit = Int32(0)
+                    if idx < staged_count and (
+                        cutlass.const_expr(nc_always_4 or nc_always_even)
+                        or nc > Int32(0)
+                    ):
+                        my_pos = ld_shared_u16_zx(
+                            slot
+                            + Int32(_COMPACT_1BIT_POS_OFFSET)
+                            + ((pos_align + idx) << Int32(1))
+                        ).to(Int32)
+                        my_erow, _ = _decode_compact_1bit_pos(
+                            my_pos,
+                            nc,
+                            nc_always_4=nc_always_4,
+                            nc_always_even=nc_always_even,
+                        )
+                        if ((my_erow ^ warp_row_lo) & band_mask) == Int32(0):
+                            my_hit = Int32(1)
+                    hit_mask = cute.arch.vote_ballot_sync(my_hit != Int32(0)).to(Uint32)
+                    if hit_mask != Uint32(0):
+                        my_packed = Uint32(0)
+                        if my_hit != Int32(0):
+                            vo_lo_w = (
+                                preloaded_vo_lo
+                                if cutlass.const_expr(preloaded_vo_lo is not None)
+                                else ld_shared_u32(
+                                    vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                                )
+                            )
+                            v = ((vo_lo_w + first) & Uint32(3)).to(Int32) + idx
+                            my_val = (
+                                ld_shared_u32(
+                                    slot
+                                    + Int32(_COMPACT_1BIT_VAL_OFFSET)
+                                    + ((v >> Int32(2)) << Int32(2))
+                                )
+                                >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                            ) & Uint32(255)
+                            my_packed = my_pos.to(Uint32) | (my_val << Uint32(16))
+                        while hit_mask != Uint32(0):
+                            src_lane = _ctz_u32(hit_mask)
+                            hit_mask = hit_mask & (hit_mask - Uint32(1))
+                            packed = cute.arch.shuffle_sync(my_packed, src_lane)
+                            _apply_packed_compact_1bit_exception(
+                                packed,
+                                r0,
+                                dst_words,
+                                nc=nc,
+                                nc_always_4=nc_always_4,
+                                nc_always_even=nc_always_even,
+                                row_stride=row_stride,
+                                n_fragments=n_fragments,
+                            )
+                    chunk_base = chunk_base + Int32(32)
+                if first + Uint32(COMPACT_1BIT_MAX_STAGED_EXCEPTIONS) < end:
+                    vo_lo_ov, vo_hi_ov = ld_shared_v2_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                    )
+                    vo = ((vo_hi_ov.to(Uint64) << Uint64(32)) | vo_lo_ov.to(Uint64)).to(
+                        Int64
+                    )
+                    overflow = (
+                        end - first - Uint32(COMPACT_1BIT_MAX_STAGED_EXCEPTIONS)
+                    ).to(Int32)
+                    match_mask = (n_fragments - 1) * row_stride
+                    for tail in cutlass.range(overflow, unroll=1):
+                        entry = (
+                            first
+                            + Uint32(COMPACT_1BIT_MAX_STAGED_EXCEPTIONS)
+                            + tail.to(Uint32)
+                        )
+                        pos, val_u8 = self.plane.load_group_record(
+                            storage, entry, vo, coherent=self.coherent
+                        )
+                        erow, ecol = _decode_compact_1bit_pos(
+                            pos,
+                            nc,
+                            nc_always_4=nc_always_4,
+                            nc_always_even=nc_always_even,
+                        )
+                        diff = erow - r0
+                        if (diff & ~Int32(match_mask)) == Int32(0):
+                            sh = (ecol << Int32(3)).to(Uint32)
+                            clear_mask = ~(Uint32(0xFF) << sh)
+                            ins = val_u8.to(Uint32) << sh
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                dst_words[nt] = _selp_patch_word_eq(
+                                    dst_words[nt],
+                                    diff,
+                                    Int32(nt * row_stride),
+                                    clear_mask,
+                                    ins,
+                                )
         elif cutlass.const_expr(use_branchless):
             if first < end:
                 vo_lo = (
@@ -1053,6 +1264,8 @@ class CsfInlineReader:
         hoist_bounds: cutlass.Constexpr = True,
         branchless: cutlass.Constexpr = None,
         compact_patch: cutlass.Constexpr = False,
+        warp_row_lo=None,
+        warp_rows: cutlass.Constexpr = None,
     ):
         """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync."""
         assert (
@@ -1065,6 +1278,7 @@ class CsfInlineReader:
             and row_stride > 0
             and (row_stride & (row_stride - 1)) == 0
         )
+        _validate_warp_band(warp_row_lo is not None, warp_rows)
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         local_r0 = (
             r0 - half_offset if cutlass.const_expr(half_offset is not None) else r0
@@ -1258,6 +1472,8 @@ class CsfInlineReader:
                 n_fragments=n_fragments,
                 branchless=branchless,
                 compact_patch=compact_patch,
+                warp_row_lo=warp_row_lo,
+                warp_rows=warp_rows,
             )
 
     @cute.jit
@@ -1276,6 +1492,8 @@ class CsfInlineReader:
         *,
         branchless: cutlass.Constexpr = None,
         compact_patch: cutlass.Constexpr = False,
+        warp_row_lo=None,
+        warp_rows: cutlass.Constexpr = None,
     ):
         """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8)."""
         assert (
@@ -1284,6 +1502,7 @@ class CsfInlineReader:
             and self.plane.columns % 4 == 0
             and self.plane.storage.columns % 4 == 0
         )
+        _validate_warp_band(warp_row_lo is not None, warp_rows)
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         up_bounds_smem = gate_bounds_smem + Int32(self.compact_1bit_bounds_bytes)
         nibble_shift = ((local_r0 & Int32(7)) << Int32(2)).to(Uint32)
@@ -1321,32 +1540,165 @@ class CsfInlineReader:
         )
         if ((ge - gf) | (ue - uf)) != Uint32(0):
             r0 = half_offset + local_r0
-            shared_vo_lo = None
-            if cutlass.const_expr(use_branchless):
-                shared_vo_lo = ld_shared_u32(
-                    gate_bounds_smem + Int32(self.compact_1bit_vo_offset)
-                )
-            if cutlass.const_expr(compact_patch):
-                # Fold gate+up exception patching into a single non-unrolled
-                # 2-iteration loop so P1_CSF emits 1 compact patcher per
-                # compute_m rung instead of 2 duplicated copies.
-                cur_words = cute.make_rmem_tensor((2,), Uint32)
-                for p in cutlass.range(2, unroll=1):
-                    is_gate = p == Int32(0)
-                    cur_slot = gate_slot if is_gate else up_slot
-                    cur_f = gf if is_gate else uf
-                    cur_e = ge if is_gate else ue
-                    if cur_f < cur_e:
-                        cur_words[0] = gate_words[0] if is_gate else up_words[0]
-                        cur_words[1] = gate_words[1] if is_gate else up_words[1]
+            if cutlass.const_expr(warp_rows is not None and not compact_patch):
+                g_count = ge - gf
+                u_count = ue - uf
+                if g_count <= Uint32(16) and u_count <= Uint32(16):
+                    lane = Int32(cute.arch.lane_idx())
+                    is_up = lane >= Int32(16)
+                    sub_lane = lane & Int32(15)
+                    sec_first = uf if is_up else gf
+                    sec_count = (u_count if is_up else g_count).to(Int32)
+                    sec_slot = up_slot if is_up else gate_slot
+                    my_pos = Int32(0)
+                    my_hit = Int32(0)
+                    if sub_lane < sec_count:
+                        pos_align = (sec_first & Uint32(1)).to(Int32)
+                        my_pos = ld_shared_u16_zx(
+                            sec_slot
+                            + Int32(_COMPACT_1BIT_POS_OFFSET)
+                            + ((pos_align + sub_lane) << Int32(1))
+                        ).to(Int32)
+                        if (
+                            ((my_pos >> Int32(2)) ^ warp_row_lo) & ~Int32(warp_rows - 1)
+                        ) == Int32(0):
+                            my_hit = Int32(1)
+                    hit_mask = cute.arch.vote_ballot_sync(my_hit != Int32(0)).to(Uint32)
+                    if hit_mask != Uint32(0):
+                        my_packed = Uint32(0)
+                        if my_hit != Int32(0):
+                            vo_lo_p = ld_shared_u32(
+                                gate_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                            )
+                            v = ((vo_lo_p + sec_first) & Uint32(3)).to(Int32) + sub_lane
+                            my_val = (
+                                ld_shared_u32(
+                                    sec_slot
+                                    + Int32(_COMPACT_1BIT_VAL_OFFSET)
+                                    + ((v >> Int32(2)) << Int32(2))
+                                )
+                                >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                            ) & Uint32(255)
+                            my_packed = my_pos.to(Uint32) | (my_val << Uint32(16))
+                        g_mask = hit_mask & Uint32(0xFFFF)
+                        while g_mask != Uint32(0):
+                            src = _ctz_u32(g_mask)
+                            g_mask = g_mask & (g_mask - Uint32(1))
+                            packed = cute.arch.shuffle_sync(my_packed, src)
+                            _apply_packed_compact_1bit_exception(
+                                packed,
+                                r0,
+                                gate_words,
+                                nc=Int32(4),
+                                nc_always_4=True,
+                                nc_always_even=True,
+                                row_stride=8,
+                                n_fragments=2,
+                            )
+                        u_mask = hit_mask >> Uint32(16)
+                        while u_mask != Uint32(0):
+                            src = _ctz_u32(u_mask) + Int32(16)
+                            u_mask = u_mask & (u_mask - Uint32(1))
+                            packed = cute.arch.shuffle_sync(my_packed, src)
+                            _apply_packed_compact_1bit_exception(
+                                packed,
+                                r0,
+                                up_words,
+                                nc=Int32(4),
+                                nc_always_4=True,
+                                nc_always_even=True,
+                                row_stride=8,
+                                n_fragments=2,
+                            )
+                else:
+                    if gf < ge:
                         self._patch_compact_1bit_exceptions(
                             storage,
-                            cur_slot,
+                            gate_slot,
                             gate_bounds_smem,
-                            cur_f,
-                            cur_e,
+                            gf,
+                            ge,
                             r0,
-                            cur_words,
+                            gate_words,
+                            nc=Int32(4),
+                            nc_always_4=True,
+                            nc_always_even=True,
+                            row_stride=8,
+                            n_fragments=2,
+                            branchless=use_branchless,
+                            warp_row_lo=warp_row_lo,
+                            warp_rows=warp_rows,
+                        )
+                    if uf < ue:
+                        self._patch_compact_1bit_exceptions(
+                            storage,
+                            up_slot,
+                            gate_bounds_smem,
+                            uf,
+                            ue,
+                            r0,
+                            up_words,
+                            nc=Int32(4),
+                            nc_always_4=True,
+                            nc_always_even=True,
+                            row_stride=8,
+                            n_fragments=2,
+                            branchless=use_branchless,
+                            warp_row_lo=warp_row_lo,
+                            warp_rows=warp_rows,
+                        )
+            else:
+                shared_vo_lo = None
+                if cutlass.const_expr(use_branchless):
+                    shared_vo_lo = ld_shared_u32(
+                        gate_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                    )
+                if cutlass.const_expr(compact_patch):
+                    # Fold gate+up exception patching into a single non-unrolled
+                    # 2-iteration loop so P1_CSF emits 1 compact patcher per
+                    # compute_m rung instead of 2 duplicated copies.
+                    cur_words = cute.make_rmem_tensor((2,), Uint32)
+                    for p in cutlass.range(2, unroll=1):
+                        is_gate = p == Int32(0)
+                        cur_slot = gate_slot if is_gate else up_slot
+                        cur_f = gf if is_gate else uf
+                        cur_e = ge if is_gate else ue
+                        if cur_f < cur_e:
+                            cur_words[0] = gate_words[0] if is_gate else up_words[0]
+                            cur_words[1] = gate_words[1] if is_gate else up_words[1]
+                            self._patch_compact_1bit_exceptions(
+                                storage,
+                                cur_slot,
+                                gate_bounds_smem,
+                                cur_f,
+                                cur_e,
+                                r0,
+                                cur_words,
+                                nc=Int32(4),
+                                nc_always_4=True,
+                                nc_always_even=True,
+                                row_stride=8,
+                                n_fragments=2,
+                                branchless=use_branchless,
+                                preloaded_vo_lo=shared_vo_lo,
+                                compact_patch=True,
+                            )
+                            if is_gate:
+                                gate_words[0] = cur_words[0]
+                                gate_words[1] = cur_words[1]
+                            else:
+                                up_words[0] = cur_words[0]
+                                up_words[1] = cur_words[1]
+                else:
+                    if gf < ge:
+                        self._patch_compact_1bit_exceptions(
+                            storage,
+                            gate_slot,
+                            gate_bounds_smem,
+                            gf,
+                            ge,
+                            r0,
+                            gate_words,
                             nc=Int32(4),
                             nc_always_4=True,
                             nc_always_even=True,
@@ -1354,49 +1706,24 @@ class CsfInlineReader:
                             n_fragments=2,
                             branchless=use_branchless,
                             preloaded_vo_lo=shared_vo_lo,
-                            compact_patch=True,
                         )
-                        if is_gate:
-                            gate_words[0] = cur_words[0]
-                            gate_words[1] = cur_words[1]
-                        else:
-                            up_words[0] = cur_words[0]
-                            up_words[1] = cur_words[1]
-            else:
-                if gf < ge:
-                    self._patch_compact_1bit_exceptions(
-                        storage,
-                        gate_slot,
-                        gate_bounds_smem,
-                        gf,
-                        ge,
-                        r0,
-                        gate_words,
-                        nc=Int32(4),
-                        nc_always_4=True,
-                        nc_always_even=True,
-                        row_stride=8,
-                        n_fragments=2,
-                        branchless=use_branchless,
-                        preloaded_vo_lo=shared_vo_lo,
-                    )
-                if uf < ue:
-                    self._patch_compact_1bit_exceptions(
-                        storage,
-                        up_slot,
-                        gate_bounds_smem,
-                        uf,
-                        ue,
-                        r0,
-                        up_words,
-                        nc=Int32(4),
-                        nc_always_4=True,
-                        nc_always_even=True,
-                        row_stride=8,
-                        n_fragments=2,
-                        branchless=use_branchless,
-                        preloaded_vo_lo=shared_vo_lo,
-                    )
+                    if uf < ue:
+                        self._patch_compact_1bit_exceptions(
+                            storage,
+                            up_slot,
+                            gate_bounds_smem,
+                            uf,
+                            ue,
+                            r0,
+                            up_words,
+                            nc=Int32(4),
+                            nc_always_4=True,
+                            nc_always_even=True,
+                            row_stride=8,
+                            n_fragments=2,
+                            branchless=use_branchless,
+                            preloaded_vo_lo=shared_vo_lo,
+                        )
 
     @cute.jit
     def expand_warp_rows(self, storage, slot, rows, warp, lane, value_offset=None):
