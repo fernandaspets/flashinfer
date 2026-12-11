@@ -34,6 +34,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.utils import dsmem as _dsmem_utils
 from b12x._lib.utils.device import current_cuda_stream, zero_u32_async
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
@@ -43,11 +44,13 @@ from b12x._lib.utils.dsmem import (
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 
 TC_MAX_ROWS = 32
 TC_MAX_WARPS = 8
+TC_MAX_WARPS_SPLITK_NARROW = 10
+TC_NARROW_N_BLOCKS = 64
 TC_K_MULTIPLE = 32
 TC_SMALL_K = 16
 TC_SMALL_K_MAX_ROWS = 256
@@ -164,6 +167,116 @@ def _atomic_add_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint3
 
 
 @dsl_user_op
+def _ld_global_nc_ef_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::evict_first.L2::evict_first.v8.b32 "
+        "{$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_ef_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::evict_first.L2::evict_first.v8.b32 "
+        "{$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_el_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L2::evict_last.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_el_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::evict_last.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
 def _st_global_release_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
@@ -196,6 +309,7 @@ class TensorCoreGemvKernel:
         use_dsmem: bool = False,
         *,
         has_bias: bool = False,
+        l2_evict_last: bool = False,
     ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
@@ -213,14 +327,13 @@ class TensorCoreGemvKernel:
         self.split_k = int(split_k)
         self.use_pdl = bool(use_pdl)
         self.use_dsmem = bool(use_dsmem)
+        self.l2_evict_last = bool(l2_evict_last)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
             )
         self.chunks_per_split = chunks // self.split_k
-        self.warps = min(TC_MAX_WARPS, self.chunks_per_split)
-        while self.chunks_per_split % self.warps:
-            self.warps -= 1
+        self.warps = _tc_warps(self.k, self.split_k, n=self.n)
         self.chunks_per_warp = self.chunks_per_split // self.warps
 
     def _shared_storage_cls(self):
@@ -314,55 +427,151 @@ class TensorCoreGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        weight_aligned_32 = (
+            (weight_base | (weight_stride * Int64(2))) & Int64(31)
+        ) == Int64(0)
+        x_stride_bytes = x_stride * Int64(2)
+        x_aligned_32 = ((x_base | x_stride_bytes) & Int64(31)) == Int64(0)
+        wa_row_base = weight_base + Int64(row_a) * weight_stride * Int64(2)
+        wb_row_base = weight_base + Int64(row_b) * weight_stride * Int64(2)
+        x_bases = [
+            x_base
+            + Int64(cutlass.min(Int32(mt * 8) + group, rows - 1)) * x_stride_bytes
+            for mt in range(self.max_m_tiles)
+        ]
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = split_chunk_base + warp * self.chunks_per_warp + step
-            if cutlass.const_expr(self.chunk_k == 64):
-                offset = Int64(chunk * 128 + quad * 32)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
-                else:
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
-                    if cutlass.const_expr(self.use_pdl):
-                        x0, x1, x2, x3 = ld_global_v4_u32(px)
-                        x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+        if cutlass.const_expr(self.chunk_k == 64):
+            base_chunk = split_chunk_base + warp * Int32(self.chunks_per_warp)
+            if weight_aligned_32 and x_aligned_32:
+
+                def _load_w_v8(chunk_i: Int32):
+                    offset = Int64(chunk_i * Int32(128) + quad * Int32(32))
+                    pa = wa_row_base + offset
+                    pb = wb_row_base + offset
+                    if cutlass.const_expr(self.l2_evict_last):
+                        if cutlass.const_expr(self.use_pdl):
+                            wa = _ld_global_el_v8_u32(pa)
+                            wb = _ld_global_el_v8_u32(pb)
+                        else:
+                            wa = _ld_global_nc_el_v8_u32(pa)
+                            wb = _ld_global_nc_el_v8_u32(pb)
+                    elif cutlass.const_expr(self.use_pdl):
+                        wa = _ld_global_ef_v8_u32(pa)
+                        wb = _ld_global_ef_v8_u32(pb)
                     else:
-                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                        x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
-                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                    for s in cutlass.range_constexpr(4):
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                        wa = _ld_global_nc_ef_v8_u32(pa)
+                        wb = _ld_global_nc_ef_v8_u32(pb)
+                    return wa, wb
+
+                def _mma_step_v8(wa, wb, chunk_i: Int32):
+                    offset = Int64(chunk_i * Int32(128) + quad * Int32(32))
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        px = x_bases[mt] + offset
+                        if cutlass.const_expr(self.use_pdl):
+                            xs = _ld_global_v8_u32(px)
+                        else:
+                            xs = _ld_global_nc_v8_u32(px)
+                        a0, a1, a2, a3 = (
+                            acc[mt, 0],
+                            acc[mt, 1],
+                            acc[mt, 2],
+                            acc[mt, 3],
+                        )
+                        for s in cutlass.range_constexpr(4):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = (
                             a0,
                             a1,
                             a2,
                             a3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
                         )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+
+                pipe_depth = min(
+                    self.chunks_per_warp, 2 if self.max_m_tiles <= 2 else 1
+                )
+                ring = []
+                for s_init in cutlass.range_constexpr(pipe_depth):
+                    ring.append(_load_w_v8(base_chunk + Int32(s_init)))
+                if cutlass.const_expr(pipe_depth > 1):
+                    cute.arch.sync_warp()
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    slot = step % pipe_depth
+                    wa, wb = ring[slot]
+                    if cutlass.const_expr(step + pipe_depth < self.chunks_per_warp):
+                        ring[slot] = _load_w_v8(base_chunk + Int32(step + pipe_depth))
+                        if cutlass.const_expr(pipe_depth > 1):
+                            cute.arch.sync_warp()
+                    _mma_step_v8(wa, wb, base_chunk + Int32(step))
             else:
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    chunk = base_chunk + Int32(step)
+                    offset = Int64(chunk * Int32(128) + quad * Int32(32))
+                    pa = wa_row_base + offset
+                    pb = wb_row_base + offset
+                    if cutlass.const_expr(self.use_pdl):
+                        wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
+                        wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
+                        wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
+                        wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
+                    else:
+                        wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                        wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
+                        wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                        wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        px = x_bases[mt] + offset
+                        if cutlass.const_expr(self.use_pdl):
+                            x0, x1, x2, x3 = ld_global_v4_u32(px)
+                            x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                        else:
+                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                        xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                        a0, a1, a2, a3 = (
+                            acc[mt, 0],
+                            acc[mt, 1],
+                            acc[mt, 2],
+                            acc[mt, 3],
+                        )
+                        for s in cutlass.range_constexpr(4):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = (
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                        )
+        else:
+            for step in cutlass.range_constexpr(self.chunks_per_warp):
+                chunk = split_chunk_base + warp * self.chunks_per_warp + step
                 offset = Int64(chunk * 64 + quad * 16)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                pa = wa_row_base + offset
+                pb = wb_row_base + offset
                 if cutlass.const_expr(self.use_pdl):
                     wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
                     wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
@@ -372,8 +581,7 @@ class TensorCoreGemvKernel:
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    px = x_bases[mt] + offset
                     if cutlass.const_expr(self.use_pdl):
                         x0, x1, x2, x3 = ld_global_v4_u32(px)
                     else:
@@ -617,6 +825,9 @@ class TensorCoreGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class SmallK16GemmKernel:
@@ -751,9 +962,21 @@ def compile_small_k16_projection(ordinal: int, n: int):
             run_compiled(
                 raw,
                 (
-                    make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=2),
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        weight.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=2,
+                    ),
                     Int32(x.shape[0]),
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
@@ -776,6 +999,7 @@ def _compile_tc_projection_cached(
     use_pdl: bool,
     use_dsmem: bool,
     bias_dtype: str | None = None,
+    l2_evict_last: bool = False,
 ):
     """Compile one TensorCoreGemvKernel."""
     y_type = getattr(torch, output_dtype)
@@ -785,6 +1009,7 @@ def _compile_tc_projection_cached(
     max_m_tiles = (int(max_rows) + 7) // 8
     use_pdl = bool(use_pdl)
     use_dsmem = bool(use_dsmem)
+    l2_evict_last = bool(l2_evict_last)
     kernel = TensorCoreGemvKernel(
         n,
         k,
@@ -793,6 +1018,7 @@ def _compile_tc_projection_cached(
         use_pdl=use_pdl,
         use_dsmem=use_dsmem,
         has_bias=(bias_dtype is not None),
+        l2_evict_last=l2_evict_last,
     )
     key = (
         max_m_tiles,
@@ -803,6 +1029,7 @@ def _compile_tc_projection_cached(
         bias_dtype,
         use_pdl,
         use_dsmem,
+        l2_evict_last,
     )
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_w = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -825,7 +1052,7 @@ def _compile_tc_projection_cached(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 6, key
+                "gemm.bf16_projection.tc_multirow", 9, key
             ),
         )
 
@@ -913,7 +1140,7 @@ def _compile_tc_projection_cached(
     return attach_programs(run, raw)
 
 
-def _tc_warps(k: int, split_k: int) -> int:
+def _tc_warps(k: int, split_k: int, n: int | None = None) -> int:
     if int(k) <= 0 or int(k) % TC_K_MULTIPLE != 0 or int(split_k) <= 0:
         return 1
     chunk_k = tc_chunk_k(k)
@@ -934,9 +1161,10 @@ def tc_gemv_auto_dsmem(
     n: int,
     k: int,
 ) -> bool:
-    warps = _tc_warps(k, split_k)
+    warps = _tc_warps(k, split_k, n=n)
     max_m_tiles = (int(max_rows) + 7) // 8
     n_blocks = (int(n) + 15) // 16
+    is_sm120 = _dsmem_utils.get_sm_version(ordinal) == 120
     return sm120_dsmem_auto_enabled(
         ordinal,
         n_blocks=n_blocks,
@@ -945,8 +1173,9 @@ def tc_gemv_auto_dsmem(
         max_rows=max_rows,
         n_tiles=1,
         estimated_regs_per_thread=44 + 10 * max_m_tiles,
-        max_rows_for_split4=8,
+        max_rows_for_split4=16 if is_sm120 else 8,
         env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+        default=is_sm120 and int(max_rows) <= 16,
     )
 
 
@@ -961,6 +1190,7 @@ def compile_tc_projection(
     *,
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
+    l2_evict_last: bool | None = None,
 ):
     if int(k) == TC_SMALL_K:
         if output_dtype != "bfloat16" or bias_dtype is not None or int(split_k) != 1:
@@ -969,9 +1199,20 @@ def compile_tc_projection(
             )
         return compile_small_k16_projection(ordinal, n)
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_BF16_GEMV_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        )
         if use_pdl is None
         else bool(use_pdl)
+    )
+    # Keep small-K large-N transition heads (e.g. Markov head [32320, 256] reused
+    # 5-7x per round) L2-resident by default instead of evicting them every step.
+    resolved_evict_last = (
+        bool(int(k) <= 256 and int(n) >= 16384)
+        if l2_evict_last is None
+        else bool(l2_evict_last)
     )
     auto_dsmem = use_dsmem is None
     if auto_dsmem:
@@ -984,31 +1225,26 @@ def compile_tc_projection(
             raise ValueError(
                 f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
             )
-    if bias_dtype is None:
-        launcher = _compile_tc_projection_cached(
-            ordinal,
-            max_rows,
-            split_k,
-            n,
-            k,
-            output_dtype,
-            resolved_pdl,
-            resolved_dsmem,
-        )
+    base_args = (
+        ordinal,
+        max_rows,
+        split_k,
+        n,
+        k,
+        output_dtype,
+        resolved_pdl,
+        resolved_dsmem,
+    )
+    if bias_dtype is None and not resolved_evict_last:
+        launcher = _compile_tc_projection_cached(*base_args)
+    elif not resolved_evict_last:
+        launcher = _compile_tc_projection_cached(*base_args, bias_dtype)
     else:
         launcher = _compile_tc_projection_cached(
-            ordinal,
-            max_rows,
-            split_k,
-            n,
-            k,
-            output_dtype,
-            resolved_pdl,
-            resolved_dsmem,
-            bias_dtype,
+            *base_args, bias_dtype, resolved_evict_last
         )
     if resolved_dsmem:
-        warps = _tc_warps(k, split_k)
+        warps = _tc_warps(k, split_k, n=n)
         n_blocks = (int(n) + 15) // 16
         if not validate_launcher_dsmem_cluster(
             launcher,
@@ -1021,7 +1257,7 @@ def compile_tc_projection(
             ordinal=ordinal,
         ):
             if auto_dsmem:
-                return _compile_tc_projection_cached(
+                fallback_args = (
                     ordinal,
                     max_rows,
                     split_k,
@@ -1030,7 +1266,13 @@ def compile_tc_projection(
                     output_dtype,
                     resolved_pdl,
                     False,
-                    bias_dtype,
+                )
+                if bias_dtype is None and not resolved_evict_last:
+                    return _compile_tc_projection_cached(*fallback_args)
+                if not resolved_evict_last:
+                    return _compile_tc_projection_cached(*fallback_args, bias_dtype)
+                return _compile_tc_projection_cached(
+                    *fallback_args, bias_dtype, resolved_evict_last
                 )
             raise RuntimeError(
                 f"Compiled TensorCoreGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"

@@ -61,8 +61,13 @@ class DenseGemmQuery:
     # unchanged until this GEMM completes. Required for pre-wait RHS TMA loads.
     rhs_prefetch_ready: bool = False
     # When false, split-K accumulates FP32 partials and rounds to BF16 once.
-    # The available non-atomic reducers accept two or four slices.
+    # The available non-atomic reducers accept two, four, or eight slices.
     allow_bf16_atomic_reduction: bool = True
+    # Strictly scoped strided-A batch==1 MXFP8 dense GEMM variant.
+    # Defaults to False so all contiguous GEMMs (and non-MXFP8 or batched calls)
+    # retain the static-layout path; query_from_call infers True only when A has
+    # non-contiguous row stride on batch==1 MXFP8 unless strided_a is set.
+    strided_a: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -79,11 +84,24 @@ class DenseGemmQuery:
         )
 
 
+_PREFILL_128X256_VARIANTS = _module__lib_dense_gemm_config.PREFILL_128X256_VARIANTS
+_prefill_variant_flags = _module__lib_dense_gemm_config.prefill_variant_flags
+
+
 def _codegen_snapshot():
     return FrozenMapping(
         {
             "split_k_atomic": _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO,
             "fused_fp6_quant": _module__lib_dense_gemm_config._DENSE_FUSED_QUANT,
+            "bk64_min_k": _module__lib_dense_gemm_config._DENSE_GEMM_BK64_MIN_K,
+            "exact_swizzle": _module__lib_dense_gemm_config._DENSE_GEMM_EXACT_SWIZZLE,
+            "oob_tile_skip": _module__lib_dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP,
+            "prefill_128x256": {
+                "v15": _module__lib_dense_gemm_config._PREFILL_128X256_V15,
+                "atom241_race": _module__lib_dense_gemm_config._PREFILL_128X256_ATOM241_RACE,
+                "streamk": _module__lib_dense_gemm_config._PREFILL_128X256_STREAMK,
+                "quantize_c": _module__lib_dense_gemm_config._PREFILL_128X256_QUANTIZE_C,
+            },
         }
     )
 
@@ -101,6 +119,8 @@ class DenseGemmConfig:
     target_occupancy: int | None
     programmatic_serialization: bool = False
     evict_first: bool = False
+    preserve_raster: bool | None = None
+    prefill_variant: str | None = None
 
 
 def validate_query(query):
@@ -141,6 +161,10 @@ def validate_query(query):
         raise TypeError("RHS prefetch readiness must be a boolean")
     if type(query.allow_bf16_atomic_reduction) is not bool:
         raise TypeError("BF16 atomic reduction policy must be a boolean")
+    if type(query.strided_a) is not bool:
+        raise TypeError("dense GEMM strided_a must be a boolean")
+    if query.strided_a and (query.recipe != "mxfp8" or query.batch != 1):
+        raise ValueError("dense GEMM strided_a=True requires batch==1 MXFP8")
     if not query.allow_bf16_atomic_reduction and query.recipe != "mxfp8":
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
     if query.sfb_k_replicated and query.recipe != "mxfp8":
@@ -156,6 +180,7 @@ def validate_query(query):
         "_tile_k_override",
         "_split_k_slices_override",
         "_large_m_unroll_override",
+        "_preserve_raster_override",
         "_target_occupancy_override",
     }
     if set(query.overrides) - allowed:
@@ -363,6 +388,28 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         raise ValueError(
             "dense workspace must be aligned contiguous FP32 storage on the operand device"
         )
+    a_is_strided = m > 1 and int(a.stride(0)) != packed_k
+    strided_a_opt = options.get("strided_a")
+    if strided_a_opt is None:
+        strided_a = a_is_strided and recipe == "mxfp8" and batch == 1
+    else:
+        if type(strided_a_opt) is not bool:
+            raise TypeError("dense GEMM strided_a must be a boolean")
+        strided_a = strided_a_opt
+        if a_is_strided and not strided_a:
+            raise ValueError("strided A operand requires strided_a=True")
+    if (
+        strided_a
+        and m > 1
+        and (
+            int(a.stride(0)) < packed_k
+            or (int(a.stride(0)) * a.element_size()) % 16 != 0
+        )
+    ):
+        raise ValueError(
+            f"strided A row stride must be >= {packed_k} and 16-byte aligned, "
+            f"got {a.stride(0)}"
+        )
     query = DenseGemmQuery(
         recipe=recipe,
         entry_point=entry_point,
@@ -379,6 +426,7 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         sfb_k_replicated=options.get("sfb_k_replicated", False),
         rhs_prefetch_ready=options.get("rhs_prefetch_ready", False),
         allow_bf16_atomic_reduction=options.get("allow_bf16_atomic_reduction", True),
+        strided_a=strided_a,
         workspace_nbytes=None
         if workspace is None
         else workspace.numel() * workspace.element_size(),
@@ -393,6 +441,7 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
                     "_tile_k_override",
                     "_split_k_slices_override",
                     "_large_m_unroll_override",
+                    "_preserve_raster_override",
                     "_target_occupancy_override",
                 )
                 if options.get(name) is not None
@@ -423,11 +472,33 @@ def launch_options(query, config):
     )
     if query.recipe in ("nvfp4", "mxfp4", "mxfp8"):
         options["_tile_k_override"] = config.tile_k
-    for name in ("split_k_slices", "large_m_unroll", "target_occupancy"):
+    for name in (
+        "split_k_slices",
+        "large_m_unroll",
+        "preserve_raster",
+        "target_occupancy",
+    ):
         value = getattr(config, name)
         if value is not None:
             options[f"_{name}_override"] = value
+    if config.prefill_variant is not None:
+        atom_241, use_sk = _prefill_variant_flags(config.prefill_variant)
+        options["_prefill_atom_241_override"] = atom_241
+        options["_prefill_streamk_override"] = use_sk
     return options
+
+
+def _mxfp8_128x256_row_eligible(
+    max_rows: int, out_features: int, sm_count: int | None
+) -> bool:
+    if max_rows >= 512:
+        return True
+    if max_rows < 256 or out_features < 256:
+        return False
+    m_tiles = (max_rows + 127) // 128
+    n_tiles = (out_features + 255) // 256
+    threshold = 128 if sm_count is None else sm_count
+    return m_tiles * n_tiles >= threshold
 
 
 def knob_values(query):
@@ -438,14 +509,27 @@ def knob_values(query):
         query.recipe == "mxfp8"
         and query.rhs_prefetch_ready
         and query.batch == 1
-        and query.max_rows <= 8
+        and query.max_rows <= 96
         and query.output_mode == "provided"
         and query.alpha_mode == "unit"
     )
+    mxfp8_prefill_512 = query.recipe == "mxfp8" and query.max_rows >= 512
+    mxfp8_128x256_rows_ok = _mxfp8_128x256_row_eligible(
+        query.max_rows, query.out_features, None
+    )
+    mxfp8_128x256_ok = (
+        query.recipe == "mxfp8"
+        and mxfp8_128x256_rows_ok
+        and query.in_features % 128 == 0
+        and not query.sfb_k_replicated
+    )
+    # Direct gemm.mm (e.g. q_b) races prefill_variant here; gemm.blockscaled.mm
+    # owns prefill_variant at BlockscaledConfig level to avoid cross-product duplicates.
+    mxfp8_prefill_variant_ok = mxfp8_128x256_ok and query.entry_point == "gemm.mm"
     return dict(
         backend=("cutedsl",),
         tile_m=(16, 32, 64, 128),
-        tile_n=(16, 32, 64, 128),
+        tile_n=(16, 32, 64, 128, 256) if mxfp8_128x256_ok else (16, 32, 64, 128),
         tile_k=(128, 256, 512, 1024)
         if query.recipe == "nvfp4"
         else (128, 256, 512)
@@ -454,19 +538,29 @@ def knob_values(query):
         if query.recipe in ("mxfp8", "tensor_fp8")
         else (128,),
         load_path=("tma", "cpasync") if query.recipe == "nvfp4" else ("tma",),
-        swap_ab=(False, True)
-        if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
-        else (False,),
+        swap_ab=(
+            (False,)
+            if query.strided_a
+            else (False, True)
+            if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
+            else (False,)
+        ),
         split_k_slices=(1, 2, 4) if query.recipe in ("mxfp8", "block_fp8") else (None,),
         large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
         target_occupancy=(1, 2, 3, 4)
         if fp4 and query.output_mode == "provided"
         else (None,),
-        programmatic_serialization=(False, True) if ready_small_mxfp8 else (False,),
+        programmatic_serialization=(
+            (False, True) if (ready_small_mxfp8 and not query.strided_a) else (False,)
+        ),
         evict_first=(
             (False, True)
             if not query.rhs_prefetch_ready and query.max_rows <= 128
             else (False,)
+        ),
+        preserve_raster=(False, True) if mxfp8_prefill_512 else (None,),
+        prefill_variant=(
+            (None, *_PREFILL_128X256_VARIANTS) if mxfp8_prefill_variant_ok else (None,)
         ),
     )
 
@@ -543,6 +637,89 @@ def validate_config(query, config, device):
     ):
         raise ValueError(
             "evict-first launch requires unswapped TMA with max_rows <= tile_m"
+        )
+    if config.tile_n == 256 and (
+        query.recipe != "mxfp8"
+        or not _mxfp8_128x256_row_eligible(
+            query.max_rows,
+            query.out_features,
+            None if device is None else device.sm_count,
+        )
+        or query.in_features % 128 != 0
+        or config.tile_m != 128
+        or config.tile_k != 64
+        or config.load_path != "tma"
+        or config.swap_ab
+        or config.split_k_slices != 1
+        or query.sfb_k_replicated
+        or config.programmatic_serialization
+        or config.evict_first
+        or (
+            device is not None
+            and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+                device.sm_count
+            )
+        )
+    ):
+        raise ValueError(
+            "MXFP8 128x256x64 tile requires high-SM prefill (max_rows>=512), "
+            "unswapped BK64 TMA without split-K, PDL, or evict-first"
+        )
+    if config.prefill_variant is not None:
+        if (
+            (config.tile_m, config.tile_n) != (128, 256)
+            or config.tile_k != 64
+            or config.load_path != "tma"
+            or config.swap_ab
+            or config.split_k_slices != 1
+        ):
+            raise ValueError(
+                "dense prefill_variant requires (128, 256, 64) unswapped TMA"
+            )
+        if config.prefill_variant == "v15_241_sk":
+            if query.workspace_form != "provided":
+                raise ValueError(
+                    "dense prefill_variant='v15_241_sk' requires workspace_form='provided'"
+                )
+            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+            sm_count = (
+                query.sm_count
+                if query.sm_count is not None
+                else (
+                    int(device.sm_count)
+                    if device is not None and getattr(device, "sm_count", None)
+                    else 188
+                )
+            )
+            sk_bytes = streamk_required_bytes(
+                query.max_rows,
+                query.out_features,
+                query.batch,
+                query.in_features,
+                sm_count,
+            )
+            if sk_bytes <= 0:
+                raise ValueError(
+                    "dense prefill_variant='v15_241_sk' requires Stream-K eligible geometry"
+                )
+            if query.workspace_nbytes is not None and query.workspace_nbytes < sk_bytes:
+                raise ValueError(
+                    "dense caller workspace is smaller than prefill_variant='v15_241_sk' requires"
+                )
+    if config.preserve_raster is True and (
+        query.recipe != "mxfp8"
+        or query.max_rows < 512
+        or config.tile_m != 128
+        or config.tile_n not in (128, 256)
+        or config.tile_k != 64
+        or config.swap_ab
+        or config.split_k_slices != 1
+        or config.large_m_unroll is False
+    ):
+        raise ValueError(
+            "preserve_raster=True is only valid for unswapped MXFP8 BK64 "
+            "(128, 128/256) prefill without large_m_unroll=False"
         )
     selected_options = launch_options(query, config)
     for name, value in query.overrides.items():
@@ -621,8 +798,37 @@ def validate_config(query, config, device):
             * ((query.out_features + config.tile_n - 1) // config.tile_n)
             * query.batch
         )
+        m128_multi_m_split_k = (
+            query.recipe == "mxfp8"
+            and query.max_rows == 128
+            and config.tile_m == 64
+            and config.split_k_slices in (2, 4)
+            and sm_count is not None
+            and non_split_ctas < sm_count
+            and query.batch == 1
+            and not config.swap_ab
+        )
+        # On high-SM SM120 GPUs (170-188 SMs), narrow/deep-K multi-M MXFP8
+        # verify buckets (e.g. M=65..256 for qkv_a 1792/1856x5120, shared_gu
+        # 4608x5120, wo_b_full 5120x8192) still underfill the grid under
+        # split_k=1; admit unswapped BK128 split-K whenever split CTAs fit in
+        # a single SM wave with at least 4 K-tiles per slice.
+        mxfp8_multi_m_split_k = (
+            sm_count is not None
+            and sm_count >= 128
+            and config.tile_k == 128
+            and config.tile_m >= 64
+            and not config.swap_ab
+            and query.batch == 1
+            and non_split_ctas * config.split_k_slices <= sm_count
+            and query.in_features >= 4 * config.tile_k * config.split_k_slices
+        )
         mxfp8_row_limit = (
-            config.tile_m
+            max(config.tile_m, 256)
+            if mxfp8_multi_m_split_k
+            else 128
+            if m128_multi_m_split_k
+            else config.tile_m
             if sm_count is not None and non_split_ctas < sm_count
             else min(16, config.tile_m)
         )
@@ -631,6 +837,11 @@ def validate_config(query, config, device):
         )
         if (
             query.max_rows > row_limit
+            or (
+                query.recipe == "mxfp8"
+                and query.max_rows == 128
+                and config.split_k_slices not in (2, 4)
+            )
             or query.batch != 1
             or config.swap_ab
             or query.in_features % (config.tile_k * config.split_k_slices)
@@ -639,12 +850,25 @@ def validate_config(query, config, device):
                 "dense GEMM split-K requires unswapped single-batch decode and divisible K"
             )
         if (
-            config.split_k_slices == 4
+            query.recipe == "mxfp8"
+            and config.tile_m == 128
+            and config.tile_n == 128
+            and config.tile_k == 128
+            and not (
+                query.allow_bf16_atomic_reduction
+                and _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO
+            )
+        ):
+            raise ValueError(
+                "FP32 split-K partials with (128, 128, 128) exceed SM120 SMEM capacity"
+            )
+        if (
+            config.split_k_slices > 2
             and query.allow_bf16_atomic_reduction
             and not _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO
         ):
             raise ValueError(
-                "four-way split-K requires the production atomic reduction path"
+                "multi-way split-K (>2 slices) requires the production atomic reduction path"
             )
         if (
             query.output_dtype != "bfloat16"
@@ -690,6 +914,9 @@ def default_config(query, device):
                 swap_ab=p.swap_ab,
                 b_tile_major=p.b_tile_major,
             )
+    default_large_m_unroll = (
+        p.policy.large_m_unroll if fp8 and query.batch == 1 else None
+    )
     return DenseGemmConfig(
         backend="cutedsl",
         tile_m=p.mma_tiler_mn[0],
@@ -700,7 +927,7 @@ def default_config(query, device):
         split_k_slices=p.policy.split_k_slices
         if query.recipe in ("mxfp8", "block_fp8")
         else None,
-        large_m_unroll=p.policy.large_m_unroll if fp8 and query.batch == 1 else None,
+        large_m_unroll=default_large_m_unroll,
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
@@ -713,9 +940,22 @@ def default_config(query, device):
                 )
             )
             and not query.rhs_prefetch_ready
+            and query.max_rows <= 128
             and query.max_rows <= p.mma_tiler_mn[0]
             and p.load_path == "tma"
             and not p.swap_ab
+        ),
+        preserve_raster=(
+            bool(
+                p.policy.preserve_raster
+                and p.mma_tiler_mn in ((128, 128), (128, 256))
+                and p.tile_k == 64
+                and not p.swap_ab
+                and p.policy.split_k_slices == 1
+                and default_large_m_unroll is not False
+            )
+            if (query.recipe == "mxfp8" and query.max_rows >= 512)
+            else None
         ),
     )
 
@@ -728,6 +968,7 @@ def _parameters(query, device):
         "_tile_k_override": "tile_k",
         "_split_k_slices_override": "split_k_slices",
         "_large_m_unroll_override": "large_m_unroll",
+        "_preserve_raster_override": "preserve_raster",
         "_target_occupancy_override": "target_occupancy",
     }
     for name, value in query.overrides.items():
@@ -778,7 +1019,124 @@ def _parameters(query, device):
 
     def reuse_rows(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
+        if (
+            query.recipe == "mxfp8"
+            and 25 <= query.max_rows <= 48
+            and query.in_features == 2048
+            and query.out_features >= 20480
+        ):
+            # Exclude tile_m=16 (3x weight reload at M=36) while keeping
+            # tile_m=32 and tile_m=64 raced.
+            return row_tile >= 32
         return query.recipe != "mxfp8" or query.max_rows <= 128 or row_tile >= 32
+
+    def valid_split_k(p):
+        sk = p["split_k_slices"]
+        if sk is None or sk == 1:
+            return True
+        if query.recipe == "mxfp8" and query.max_rows == 128:
+            if sk not in (2, 4) or p["tile_m"] not in (64, 128):
+                return False
+        return (
+            not p["swap_ab"]
+            and query.batch == 1
+            and query.in_features % (p["tile_k"] * sk) == 0
+        )
+
+    def valid_tile_256(p):
+        if p["tile_n"] != 256:
+            return True
+        return (
+            query.recipe == "mxfp8"
+            and _mxfp8_128x256_row_eligible(
+                query.max_rows,
+                query.out_features,
+                None if device is None else device.sm_count,
+            )
+            and query.in_features % 128 == 0
+            and p["tile_m"] == 128
+            and p["tile_k"] == 64
+            and p["load_path"] == "tma"
+            and not p["swap_ab"]
+            and p["split_k_slices"] == 1
+            and not query.sfb_k_replicated
+            and not p["programmatic_serialization"]
+            and not p["evict_first"]
+            and (
+                device is None
+                or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+                    device.sm_count
+                )
+            )
+        )
+
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+    sm_count_for_sk = (
+        query.sm_count
+        if query.sm_count is not None
+        else (
+            int(device.sm_count)
+            if device is not None and getattr(device, "sm_count", None)
+            else 188
+        )
+    )
+    sk_bytes_for_params = streamk_required_bytes(
+        query.max_rows,
+        query.out_features,
+        query.batch,
+        query.in_features,
+        sm_count_for_sk,
+    )
+    prefill_sk_eligible = (
+        query.recipe == "mxfp8"
+        and query.entry_point == "gemm.mm"
+        and query.workspace_form == "provided"
+        and _mxfp8_128x256_row_eligible(
+            query.max_rows,
+            query.out_features,
+            None if device is None else device.sm_count,
+        )
+        and query.in_features % 128 == 0
+        and sk_bytes_for_params > 0
+        and (
+            query.workspace_nbytes is None
+            or query.workspace_nbytes >= sk_bytes_for_params
+        )
+    )
+    active_prefill_variants = (
+        _PREFILL_128X256_VARIANTS
+        if prefill_sk_eligible
+        else _PREFILL_128X256_VARIANTS[:2]
+    )
+
+    def valid_prefill_variant(p):
+        pv = p["prefill_variant"]
+        if pv is None:
+            return True
+        return (
+            p["tile_m"] == 128
+            and p["tile_n"] == 256
+            and p["tile_k"] == 64
+            and p["load_path"] == "tma"
+            and not p["swap_ab"]
+            and p["split_k_slices"] == 1
+            and pv in active_prefill_variants
+        )
+
+    def valid_preserve_raster(p):
+        if p["preserve_raster"] is not True:
+            return True
+        return (
+            query.recipe == "mxfp8"
+            and query.max_rows >= 512
+            and p["tile_m"] == 128
+            and p["tile_n"] in (128, 256)
+            and p["tile_k"] == 64
+            and not p["swap_ab"]
+            and p["split_k_slices"] == 1
+            and p["large_m_unroll"] is not False
+        )
 
     def dependent_loads(p):
         return (
@@ -804,15 +1162,61 @@ def _parameters(query, device):
             )
         )
 
+    def bk64_force_unroll(p):
+        # On SM120 high-SM wide-M MXFP8 prefill (M >= 3072, K >= BK64_MIN_K,
+        # N >= 1536, tile=(128, 128/256, 64)), large_m_unroll=True lowers register
+        # pressure and improves throughput over False.
+        if (
+            query.recipe != "mxfp8"
+            or query.batch != 1
+            or query.max_rows < 3072
+            or query.in_features < _module__lib_dense_gemm_config._DENSE_GEMM_BK64_MIN_K
+            or query.out_features < 1536
+            or (
+                device is not None
+                and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+                    device.sm_count
+                )
+            )
+        ):
+            return True
+        if (
+            p["tile_m"] == 128
+            and p["tile_n"] in (128, 256)
+            and p["tile_k"] == 64
+            and not p["swap_ab"]
+        ):
+            return p["large_m_unroll"] is True
+        return True
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
         values=values,
         autotune_effort=query.autotune_effort,
-        predicates=(dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
+        predicates=(
+            valid_split_k,
+            valid_tile_256,
+            valid_prefill_variant,
+            valid_preserve_raster,
+            dependent_loads,
+            short_unswapped_async,
+            bounded_prefill_k_tile,
+        )
         if constrained
-        else (dependent_loads,),
-        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows)
+        else (
+            valid_split_k,
+            valid_tile_256,
+            valid_prefill_variant,
+            valid_preserve_raster,
+            dependent_loads,
+        ),
+        efficiency_predicates=(
+            bounded_row_padding,
+            narrow_output_swap,
+            reuse_rows,
+            bk64_force_unroll,
+        )
         if constrained
         else (),
     )
@@ -826,8 +1230,8 @@ def _validate_query(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.mm",
-    query_schema_version=24,
-    config_schema_version=23,
+    query_schema_version=25,
+    config_schema_version=24,
     query_fields=frozenset(field.name for field in fields(DenseGemmQuery)),
     config_fields=frozenset(field.name for field in fields(DenseGemmConfig)),
     encode_query=lambda query: {
@@ -838,11 +1242,15 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=39,
+    candidate_contract_version=50,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
-        Knob(name="tile_n", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="tile_n",
+            values=(16, 32, 64, 128, 256),
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(
             name="tile_k",
             values=(64, 128, 256, 512, 1024),
@@ -856,7 +1264,7 @@ TUNING = TuningContract(
         Knob(name="swap_ab", values=(False, True), binding=ParameterBinding.COMPILE),
         Knob(
             name="split_k_slices",
-            values=(None, 1, 2, 4),
+            values=(None, 1, 2, 4, 5, 8),
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
@@ -876,6 +1284,16 @@ TUNING = TuningContract(
         ),
         Knob(
             name="evict_first", values=(False, True), binding=ParameterBinding.COMPILE
+        ),
+        Knob(
+            name="preserve_raster",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="prefill_variant",
+            values=(None, *_PREFILL_128X256_VARIANTS),
+            binding=ParameterBinding.COMPILE,
         ),
     ),
     parameters=_parameters,

@@ -62,7 +62,7 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
         pytest.skip("reduced matrix for FP32 norm weights")
 
     device = torch.device("cuda", torch.cuda.current_device())
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert supports_split_lagged(device, tokens, hidden, norm_dtype)
     assert not supports_split_lagged(device, 0, hidden, norm_dtype)
     assert not supports_split_lagged(
@@ -779,3 +779,32 @@ def test_readonly_fn_wide_capped_grid_matches_reference_and_replays_graph(
     torch.cuda.synchronize()
     for actual, expected in zip((pre_cap, post_cap, comb_cap), eager, strict=True):
         assert torch.equal(actual, expected)
+
+
+def test_split_pdl_enabled(monkeypatch):
+    import b12x._lib.compiler as b12x_compiler
+    from b12x.norm.mhc import _split_lagged as split_lagged
+
+    monkeypatch.setattr(
+        b12x_compiler, "_device_arch_key", lambda _ord: ("sm_121a", (12, 1))
+    )
+    assert split_lagged._split_pdl_enabled(0) is True
+    monkeypatch.setattr(
+        b12x_compiler, "_device_arch_key", lambda _ord: ("sm_120a", (12, 0))
+    )
+    assert split_lagged._split_pdl_enabled(0) is True
+    monkeypatch.setattr(
+        b12x_compiler, "_device_arch_key", lambda _ord: ("sm_100a", (10, 0))
+    )
+    assert split_lagged._split_pdl_enabled(0) is False
+
+    monkeypatch.setattr(b12x_compiler, "_device_arch_key", lambda _ord: None)
+    monkeypatch.setattr(split_lagged, "get_sm_version", lambda _ord: 121)
+    assert split_lagged._split_pdl_enabled(0) is True
+    monkeypatch.setattr(split_lagged, "get_sm_version", lambda _ord: 90)
+    assert split_lagged._split_pdl_enabled(0) is False
+
+    p_m8 = split_lagged.ReadOnlyFnPartialM8(5120, use_pdl=True)
+    p_wide = split_lagged.ReadOnlyFnPartial(5120, use_pdl=True)
+    finalize = split_lagged._SplitFinalize(5120, 1e-6, 1e-6, 20, use_pdl=True)
+    assert p_m8.use_pdl and p_wide.use_pdl and finalize.use_pdl

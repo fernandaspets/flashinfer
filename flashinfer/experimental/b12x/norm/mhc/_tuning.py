@@ -206,7 +206,7 @@ def _default_config(query, device):
         and _tf32_pin(query) is None
         and (not _tf32_eligible(query) or query.max_tokens < _LAGGED_TMA_MIN_TOKENS)
     ):
-        return _fused_config(query)
+        return _fused_config(query, 32 if query.max_tokens >= 128 else 16)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
     prepared = query.lagged_mix and config.backend == "native"

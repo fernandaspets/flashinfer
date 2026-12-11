@@ -890,6 +890,8 @@ def require_prepared(plan, component_id, device=None):
     prepared = plan._prepared
     if prepared is None:
         if _LAZY_PREPARER is None:
+            from . import session as _session  # noqa: F401
+        if _LAZY_PREPARER is None:
             raise RuntimeError(f"{component_id} plan is not prepared")
         prepared = _LAZY_PREPARER(plan)
     if prepared.closed:

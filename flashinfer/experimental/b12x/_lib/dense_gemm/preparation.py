@@ -72,6 +72,8 @@ from b12x._lib.dense_gemm.policy import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16_kernel,
     _reduce_split_k4_bf16_kernel,
+    _reduce_split_k5_bf16_kernel,
+    _reduce_split_k8_bf16_kernel,
 )
 
 
@@ -118,6 +120,12 @@ class _DenseLowering:
     direct_m1_wo_a_inputs: bool
     programmatic_serialization: bool
     evict_first: bool
+    strided_a: bool = False
+    quantize_c_write_scale_rows: bool = True
+    swizzle_cap: int = 16
+    split_k_all_m: bool = False
+    prefill_atom_241: bool | None = None
+    prefill_streamk: bool | None = None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -152,7 +160,9 @@ def _lower_dense_gemm(
     swap_ab: Optional[bool] = None,
     sfb_k_replicated: bool = False,
     rhs_values_tiled: Optional[torch.Tensor] = None,
-    _quantized_c: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    _quantized_c: Optional[
+        Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
+    ] = None,
     stream: object = None,
     a_preexpanded: bool = False,
     b_preexpanded: bool = False,
@@ -167,11 +177,15 @@ def _lower_dense_gemm(
     _tile_k_override: Optional[int] = None,
     _split_k_slices_override: Optional[int] = None,
     _large_m_unroll_override: Optional[bool] = None,
+    _preserve_raster_override: Optional[bool] = None,
     _target_occupancy_override: Optional[int] = None,
     _split_k_workspace: Optional[torch.Tensor] = None,
     allow_bf16_atomic_reduction: bool = True,
     _programmatic_serialization: bool = False,
     _evict_first: bool = False,
+    strided_a: bool = False,
+    _prefill_atom_241_override: Optional[bool] = None,
+    _prefill_streamk_override: Optional[bool] = None,
 ) -> _DenseLowering:
     """Lower the existing joint host rules without allocating or launching."""
     a_torch, sfa_torch = lhs
@@ -386,19 +400,18 @@ def _lower_dense_gemm(
             or block_fp8
             or sf_dtype != "float8_e8m0fnu"
             or sf_vec_size != 32
-            or l != 1
-            or m > 8
-            or out is None
-            or alpha is not None
-            or load_path != "tma"
-            or swap_ab
+            or (out is None and _quantized_c is None)
+            or (_programmatic_serialization and alpha is not None)
+            or (load_path is not None and load_path != "tma")
+            or swap_ab is True
             or rhs_values_tiled is not None
-            or _quantized_c is not None
         ):
             raise ValueError(
-                "dependent RHS TMA policy requires provided small-row MXFP8"
+                "dependent RHS TMA policy requires provided MXFP8 TMA operands"
             )
-    if _evict_first and (load_path != "tma" or swap_ab):
+    if _evict_first and (
+        (load_path is not None and load_path != "tma") or swap_ab is True
+    ):
         raise ValueError("evict-first RHS TMA policy requires unswapped TMA")
     if (x_bf16 is None) != (w_gscale is None):
         raise ValueError("x_bf16 and w_gscale must be provided together")
@@ -444,6 +457,23 @@ def _lower_dense_gemm(
             if mxfp6_fmt_a == "e4m3":
                 raise ValueError("e4m3 activations require a_preexpanded=True")
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
+    strided_a = bool(strided_a)
+    if strided_a:
+        if (
+            l != 1
+            or ab_dtype != "float8_e4m3fn"
+            or plain_fp8
+            or block_fp8
+            or is_mxfp6
+            or _quantized_c is not None
+            or _programmatic_serialization
+            or swap_ab is True
+        ):
+            raise ValueError(
+                "strided_a=True is only supported for l==1, unswapped, non-PDL, "
+                "non-quantized-C, dense MXFP8 GEMMs"
+            )
+        swap_ab = False
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
     use_default_mma_tiler = mma_tiler_mn is None
@@ -560,6 +590,32 @@ def _lower_dense_gemm(
         _validate_mxfp8_bk64_plan(
             tile_k, mma_tiler_mn, swap_ab, allow_short_m=(k % 128 != 0)
         )
+    if mma_tiler_mn == (128, 256):
+        if (
+            not is_mxfp8
+            or block_fp8
+            or plain_fp8
+            or is_mxfp6
+            or tile_k != 64
+            or k % 128 != 0
+            or load_path != "tma"
+            or swap_ab
+            or rhs_values_tiled is not None
+            or sfb_k_replicated
+            or _programmatic_serialization
+            or _evict_first
+            or (_split_k_slices_override not in (None, 1))
+        ):
+            raise ValueError(
+                "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
+                "without split-K, tiled RHS, PDL, or evict-first"
+            )
+    if _programmatic_serialization and (load_path != "tma" or swap_ab or tile_k != 128):
+        raise ValueError(
+            "programmatic MXFP8 launch requires unswapped BK128 TMA operands"
+        )
+    if _evict_first and (load_path != "tma" or swap_ab):
+        raise ValueError("evict-first MXFP8 launch requires unswapped TMA operands")
     # k-reuse relies on SFB being the 128x128-block weight operand; with
     # swap_ab the smem B slot holds activations, so force it off there.
     sfb_k_reuse = bool(sfb_k_replicated) and not swap_ab and is_mxfp8
@@ -581,6 +637,7 @@ def _lower_dense_gemm(
         generalize_block_fp8_split_k=block_fp8,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
     )
+    split_k_all_m = False
     if _split_k_slices_override is not None:
         mxfp8_autotune = (
             is_mxfp8
@@ -597,28 +654,29 @@ def _lower_dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
                 "autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        allowed_slices = (1, 2, 4, 8) if mxfp8_autotune else (1, 2, 4)
+        if _split_k_slices_override not in allowed_slices:
+            expected = "1, 2, 4, or 8" if mxfp8_autotune else "1, 2, or 4"
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                f"FP8 _split_k_slices_override must be {expected}, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            non_split_ctas = (
-                ((m + mma_tiler_mn[0] - 1) // mma_tiler_mn[0])
-                * ((n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1])
-                * l
-            )
-            row_limit = (
-                (mma_tiler_mn[0] if non_split_ctas < sm_count else 16)
-                if mxfp8_autotune
-                else 8
-            )
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
-                raise ValueError(
-                    f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
-                    f"L=1, and an unswapped plan; got M={m}, L={l}, "
-                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
-                )
+            if mxfp8_autotune:
+                if swap_ab:
+                    raise ValueError(
+                        "split-K MXFP8 autotuning requires an unswapped plan; "
+                        f"got M={m}, L={l}, tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
+                if m > mma_tiler_mn[0] and l == 1:
+                    split_k_all_m = True
+            else:
+                if m > 8 or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+                    raise ValueError(
+                        "split-K FP8 autotuning requires M<=8 within one M tile, "
+                        f"L=1, and an unswapped plan; got M={m}, L={l}, "
+                        f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    )
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
                     "split-K FP8 autotuning requires the staged K-tile count "
@@ -626,7 +684,7 @@ def _lower_dense_gemm(
                     f"slices={_split_k_slices_override}"
                 )
             if (
-                _split_k_slices_override > 2
+                _split_k_slices_override == 4
                 and allow_bf16_atomic_reduction
                 and not _B12X_DENSE_SPLITK_TURBO
             ):
@@ -639,7 +697,7 @@ def _lower_dense_gemm(
             use_m1_non_tma=policy.use_m1_non_tma,
             split_k_slices=_split_k_slices_override,
             split_k_atomic_bf16=(
-                _split_k_slices_override > 1
+                _split_k_slices_override in (2, 4)
                 and _B12X_DENSE_SPLITK_TURBO
                 and allow_bf16_atomic_reduction
             ),
@@ -647,10 +705,8 @@ def _lower_dense_gemm(
             preserve_raster=policy.preserve_raster,
         )
     if _large_m_unroll_override is not None:
-        if not is_mxfp8 or is_mxfp6 or l != 1:
-            raise ValueError(
-                "_large_m_unroll_override is restricted to FP8 autotuning with L=1"
-            )
+        if not is_mxfp8 or is_mxfp6:
+            raise ValueError("_large_m_unroll_override is restricted to FP8 autotuning")
         if not isinstance(_large_m_unroll_override, bool):
             raise ValueError("_large_m_unroll_override must be a bool")
         policy = _DenseGemmPolicy(
@@ -661,6 +717,22 @@ def _lower_dense_gemm(
             split_k_atomic_bf16=policy.split_k_atomic_bf16,
             large_m_unroll=_large_m_unroll_override,
             preserve_raster=policy.preserve_raster,
+        )
+    if _preserve_raster_override is not None:
+        if not is_mxfp8 or is_mxfp6 or block_fp8 or plain_fp8:
+            raise ValueError(
+                "_preserve_raster_override is restricted to MXFP8 autotuning"
+            )
+        if not isinstance(_preserve_raster_override, bool):
+            raise ValueError("_preserve_raster_override must be a bool")
+        policy = _DenseGemmPolicy(
+            single_work_tile_per_cta=policy.single_work_tile_per_cta,
+            direct_one_m_tile_scheduler=policy.direct_one_m_tile_scheduler,
+            use_m1_non_tma=policy.use_m1_non_tma,
+            split_k_slices=policy.split_k_slices,
+            split_k_atomic_bf16=policy.split_k_atomic_bf16,
+            large_m_unroll=policy.large_m_unroll,
+            preserve_raster=_preserve_raster_override,
         )
     split_k_slices = policy.split_k_slices
     if swap_ab and split_k_slices != 1:
@@ -693,7 +765,7 @@ def _lower_dense_gemm(
     if split_k_atomic_bf16:
         kernel_c_l = l
     elif split_k_output:
-        kernel_c_l = split_k_slices
+        kernel_c_l = l * split_k_slices
     else:
         kernel_c_l = l
     alpha_is_one = alpha is None
@@ -746,6 +818,9 @@ def _lower_dense_gemm(
         sfb_k_reuse=sfb_k_reuse,
         b_tile_major=rhs_values_tiled is not None,
         quantize_c=_quantized_c is not None,
+        quantize_c_write_scale_rows=(
+            _quantized_c is None or _quantized_c[1] is not None
+        ),
         fused_quant=_DENSE_FUSED_QUANT and x_bf16 is not None,
         row_scale=row_scale is not None,
         output_provided=out is not None,
@@ -754,7 +829,68 @@ def _lower_dense_gemm(
         direct_m1_wo_a_inputs=_use_direct_m1_wo_a_inputs(**common),
         programmatic_serialization=_programmatic_serialization,
         evict_first=_evict_first,
+        strided_a=strided_a,
+        swizzle_cap=(
+            8
+            if (
+                is_mxfp8
+                and not block_fp8
+                and not plain_fp8
+                and not is_mxfp6
+                and tile_k == 64
+                and not swap_ab
+                and mma_tiler_mn in ((128, 128), (128, 256))
+                and 1024 <= (expected_m if expected_m is not None else m) < 4096
+                and (policy.preserve_raster or not policy.large_m_unroll)
+            )
+            else 16
+        ),
+        split_k_all_m=split_k_all_m,
+        prefill_atom_241=_prefill_atom_241_override,
+        prefill_streamk=_prefill_streamk_override,
     )
+
+
+def resolve_prefill_128x256_flags(
+    p: _DenseLowering,
+) -> tuple[bool | None, bool | None]:
+    """Resolve ``(prefill_streamk, prefill_atom_241)`` for a lowered dense GEMM."""
+    if p.mma_tiler_mn != (128, 256):
+        return None, None
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        streamk_required_bytes,
+        streamk_should_auto_enable,
+    )
+    from b12x._lib.dense_gemm.config import (
+        _prefill_128x256_atom241_race_enabled,
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+    )
+
+    tile_m, tile_n = p.mma_tiler_mn
+    sk_feasible = (
+        _prefill_128x256_v15_enabled()
+        and _prefill_128x256_streamk_enabled()
+        and not p.plain_fp8
+        and not p.block_fp8
+        and not p.swap_ab
+        and p.policy.split_k_slices == 1
+        and streamk_required_bytes(
+            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
+        )
+        > 0
+    )
+    if p.prefill_streamk is not None:
+        use_sk = bool(p.prefill_streamk) and sk_feasible
+    else:
+        use_sk = sk_feasible and streamk_should_auto_enable(
+            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
+        )
+    if p.prefill_atom_241 is not None:
+        use_241 = bool(p.prefill_atom_241) and _prefill_128x256_v15_enabled()
+    else:
+        use_241 = use_sk and _prefill_128x256_atom241_race_enabled()
+    return use_sk, use_241
 
 
 @program_cache(scope="preparation")
@@ -799,6 +935,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 fused_quant=p.fused_quant,
             )
         else:
+            use_sk, use_241 = resolve_prefill_128x256_flags(p)
             gemm = _get_compiled_dense_gemm(
                 **common,
                 load_path=p.load_path,
@@ -806,6 +943,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 sfb_k_reuse=False if p.plain_fp8 else p.sfb_k_reuse,
                 b_tile_major=False if p.plain_fp8 else p.b_tile_major,
                 quantize_c=p.quantize_c,
+                quantize_c_write_scale_rows=p.quantize_c_write_scale_rows,
                 plain_fp8=p.plain_fp8,
                 block_fp8=p.block_fp8,
                 direct_sfa_live16=False if p.plain_fp8 else p.direct_sfa_live16,
@@ -815,19 +953,23 @@ def _compile_dense_lowering(payload, device_ordinal):
                 target_occupancy_override=p.target_occupancy_override,
                 programmatic_serialization=p.programmatic_serialization,
                 evict_first=p.evict_first,
+                strided_a=p.strided_a,
+                swizzle_cap=p.swizzle_cap,
+                split_k_all_m=p.split_k_all_m,
+                prefill_streamk=use_sk,
+                prefill_atom_241=use_241,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
-            reducer = (
-                _reduce_split_k2_bf16_kernel
-                if p.policy.split_k_slices == 2
-                else _reduce_split_k4_bf16_kernel
-                if p.policy.split_k_slices == 4
-                else None
-            )
+            reducer = {
+                2: _reduce_split_k2_bf16_kernel,
+                4: _reduce_split_k4_bf16_kernel,
+                5: _reduce_split_k5_bf16_kernel,
+                8: _reduce_split_k8_bf16_kernel,
+            }.get(p.policy.split_k_slices)
             if reducer is None:
                 raise ValueError(
-                    "non-atomic dense reduction requires two or four slices"
+                    "non-atomic dense reduction requires 2, 4, 5, or 8 slices"
                 )
             programs["reduce"] = reducer.warmup(
                 torch.float32,
@@ -835,23 +977,41 @@ def _compile_dense_lowering(payload, device_ordinal):
                 p.m * p.n,
                 BLOCK=1024,
                 PDL=p.programmatic_serialization,
-                grid=(triton.cdiv(p.m * p.n, 1024),),
+                grid=(triton.cdiv(p.m * p.n, 1024), p.l),
                 launch_pdl=p.programmatic_serialization,
             )
         return programs
 
 
-def _require_dense_value(tensor, shape, dtype, device, name):
+def _require_dense_value(
+    tensor, shape, dtype, device, name, *, allow_row_stride: bool = False
+):
     if tensor.shape != shape or tensor.dtype != dtype or tensor.device != device:
         raise ValueError(f"{name} differs from prepared dense shape, dtype, or device")
     # Pointer-based launchers use physical [L,M,K] / [L,M,N], ignoring strides
-    # on singleton axes. Reject padded rows rather than silently misaddress them.
-    strides = (shape[1], 1, shape[0] * shape[1])
-    if any(
-        size > 1 and actual != expected
-        for size, actual, expected in zip(shape, tensor.stride(), strides)
-    ):
-        raise ValueError(f"{name} must retain the prepared group-major layout")
+    # on singleton axes. Reject padded rows rather than silently misaddress them
+    # unless the caller prepared the strictly scoped strided_a=True variant.
+    if allow_row_stride:
+        if shape[2] != 1:
+            raise ValueError(f"{name} strided row layout requires L == 1")
+        if shape[1] > 1 and tensor.stride(1) != 1:
+            raise ValueError(f"{name} must be contiguous along the inner dimension")
+        row_stride = int(tensor.stride(0))
+        elem_bytes = tensor.element_size()
+        if shape[0] > 1 and (
+            row_stride < shape[1] or (row_stride * elem_bytes) % 16 != 0
+        ):
+            raise ValueError(
+                f"{name} row stride must be >= {shape[1]} and 16-byte aligned, "
+                f"got {row_stride}"
+            )
+    else:
+        strides = (shape[1], 1, shape[0] * shape[1])
+        if any(
+            size > 1 and actual != expected
+            for size, actual, expected in zip(shape, tensor.stride(), strides)
+        ):
+            raise ValueError(f"{name} must retain the prepared group-major layout")
     if tensor.numel() and tensor.data_ptr() % 16:
         raise ValueError(f"{name} must be 16-byte aligned")
 
@@ -878,6 +1038,7 @@ class _DenseExecutionState:
         w_gscale=None,
         row_scale=None,
         split_k_workspace=None,
+        skip_split_k_reduction=False,
     ):
         p = self.lowering
         a, sfa = lhs
@@ -889,7 +1050,14 @@ class _DenseExecutionState:
             torch.uint8 if p.ab_dtype != "float8_e4m3fn" else torch.float8_e4m3fn
         )
         a_dtype = torch.float8_e4m3fn if p.mxfp6_fmt_a == "e4m3" else value_dtype
-        _require_dense_value(a, (m, p.a_storage_k, p.l), a_dtype, self.device, "A")
+        _require_dense_value(
+            a,
+            (m, p.a_storage_k, p.l),
+            a_dtype,
+            self.device,
+            "A",
+            allow_row_stride=p.strided_a,
+        )
         _require_dense_value(
             b, (p.n, p.b_storage_k, p.l), value_dtype, self.device, "B"
         )
@@ -932,7 +1100,7 @@ class _DenseExecutionState:
                 a = _expand_packed_mxfp6_ab(a, p.k)
             if not (p.b_preexpanded or p.b_packed):
                 b = _expand_packed_mxfp6_ab(b, p.k)
-        if out is None:
+        if out is None and not p.quantize_c:
             out = _empty_dense_gemm_output(
                 m, p.n, p.l, dtype=getattr(torch, p.c_dtype), device=self.device
             )
@@ -962,6 +1130,8 @@ class _DenseExecutionState:
         b_launch = b if rhs_values_tiled is None else rhs_values_tiled
         if p.quantize_c:
             values, rows, mma = quantized_c
+            if p.quantize_c_write_scale_rows and rows is None:
+                raise ValueError("quantized C scale_rows tensor is required")
             return self.gemm(
                 a_tensor_gpu=a,
                 b_tensor_gpu=b_launch,
@@ -971,8 +1141,11 @@ class _DenseExecutionState:
                 alpha_tensor_gpu=alpha_value,
                 stream_int=stream_int,
                 quant_c_values_gpu=values,
-                quant_c_scale_rows_gpu=rows,
+                quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
+                streamk_workspace_gpu=(
+                    split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+                ),
             )
         split = p.policy.split_k_slices > 1
         atomic = split and p.policy.split_k_atomic_bf16
@@ -981,7 +1154,12 @@ class _DenseExecutionState:
             out.zero_()
         elif split:
             temporary = _dense_split_storage(
-                split_k_workspace, p.policy.split_k_slices, m, p.n, self.device
+                split_k_workspace,
+                p.policy.split_k_slices,
+                m,
+                p.n,
+                self.device,
+                l=p.l,
             )
         self.gemm(
             a_tensor_gpu=a,
@@ -991,9 +1169,12 @@ class _DenseExecutionState:
             c_tensor_gpu=out if temporary is None else temporary.permute(1, 2, 0),
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
+            streamk_workspace_gpu=(
+                split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+            ),
         )
-        if temporary is not None:
-            self.reduction[(triton.cdiv(m * p.n, 1024), 1, 1)](
+        if temporary is not None and not skip_split_k_reduction:
+            self.reduction[(triton.cdiv(m * p.n, 1024), p.l, 1)](
                 temporary, out, m * p.n, 1024, p.programmatic_serialization
             )
         return out
