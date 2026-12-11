@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -37,47 +38,72 @@ _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
+def _exc_chain_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(str(cur))
+        cur = cur.__cause__ or cur.__context__
+    return "\n".join(parts)
+
+
 def _offline_compile_sm120(kernel: NVFP4MultiRowTCGemvKernel, tmpdir: str):
     """Compile NVFP4MultiRowTCGemvKernel offline for sm_120a without touching any GPU."""
+    cuobjdump = shutil.which("cuobjdump") or (
+        "/usr/local/cuda/bin/cuobjdump"
+        if os.path.exists("/usr/local/cuda/bin/cuobjdump")
+        else None
+    )
+    if cuobjdump is None:
+        pytest.skip("cuobjdump unavailable")
     out_ty = Float32 if kernel.output_dtype == "float32" else BFloat16
     out_align = 4 if kernel.output_dtype == "float32" else 16
     opts = f"--gpu-arch=sm_120a --keep-cubin --keep-ptx --dump-dir={tmpdir}"
-    if kernel.rope_head_dim > 0:
-        fake = (
-            make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint32, 32, cute.AddressSpace.gmem, assumed_align=4),
-            Int32(6),
-            Int64(kernel.in_features),
-            cuda.CUstream(0),
-        )
-        cute.compile(kernel.launch_rope, *fake, options=opts)
-    else:
-        fake = (
-            make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(out_ty, 32, cute.AddressSpace.gmem, assumed_align=out_align),
-            make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint32, 32, cute.AddressSpace.gmem, assumed_align=4),
-            Int32(6),
-            Int64(kernel.in_features),
-            cuda.CUstream(0),
-        )
-        cute.compile(kernel, *fake, options=opts)
+    try:
+        if kernel.rope_head_dim > 0:
+            fake = (
+                make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, 32, cute.AddressSpace.gmem, assumed_align=4),
+                Int32(6),
+                Int64(kernel.in_features),
+                cuda.CUstream(0),
+            )
+            cute.compile(kernel.launch_rope, *fake, options=opts)
+        else:
+            fake = (
+                make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(out_ty, 32, cute.AddressSpace.gmem, assumed_align=out_align),
+                make_ptr(Float32, 32, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint32, 32, cute.AddressSpace.gmem, assumed_align=4),
+                Int32(6),
+                Int64(kernel.in_features),
+                cuda.CUstream(0),
+            )
+            cute.compile(kernel, *fake, options=opts)
+    except Exception as exc:
+        if "Unexpected instruction types specified for 'cvt'" in _exc_chain_text(exc):
+            pytest.skip(
+                "ptxas >= 13 (nvidia-cutlass-dsl[cu13]) required for SM120a blockscaled cvt"
+            )
+        raise
     cubins = [
         os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.endswith(".cubin")
     ]
     ptxs = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.endswith(".ptx")]
     assert cubins and ptxs
     out = subprocess.check_output(
-        ["cuobjdump", "--dump-resource-usage", cubins[0]], text=True
+        [cuobjdump, "--dump-resource-usage", cubins[0]], text=True
     )
     m_reg = re.search(r"REG:(\d+)", out)
     m_stack = re.search(r"STACK:(\d+)", out)
