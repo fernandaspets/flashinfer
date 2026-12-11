@@ -60,6 +60,8 @@ from ._ep_a2a_cute import (
     _EpDispatchPushLaunch,
     _EpDispatchWaitUnpackLaunch,
     _EpRoutePlanLaunch,
+    _default_combine_wait_threads,
+    _default_dispatch_wait_threads,
 )
 from .pcie_oneshot import (
     _ABANDONED_PCIE_RUNTIME_QUARANTINE,
@@ -1347,14 +1349,17 @@ def _get_compiled_dispatch_wait(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
     dev_idx = _resolve_device_index(device)
-    disk_key = ("pcie_ep_dispatch_wait", layout, my_rank)
+    threads = _default_dispatch_wait_threads(layout)
+    disk_key = ("pcie_ep_dispatch_wait", layout, my_rank, threads)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
         cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_dispatch_wait")
-    launcher = _EpDispatchWaitUnpackLaunch(layout=layout, my_rank=my_rank)
+    launcher = _EpDispatchWaitUnpackLaunch(
+        layout=layout, my_rank=my_rank, threads=threads
+    )
     with _cuda_device_context(device):
         compiled = b12x_compile(
             launcher,
@@ -1374,7 +1379,7 @@ def _get_compiled_dispatch_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_wait", 6, disk_key
+                "comm.pcie_ep_dispatch_wait", 7, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1419,7 +1424,8 @@ def _get_compiled_combine_wait(
     *, layout: EpSlabLayout, my_rank: int, has_addend: bool, device: torch.device
 ):
     dev_idx = _resolve_device_index(device)
-    disk_key = ("pcie_ep_combine_wait", layout, my_rank, has_addend)
+    threads = _default_combine_wait_threads(layout)
+    disk_key = ("pcie_ep_combine_wait", layout, my_rank, has_addend, threads)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
         cached = _EP_A2A_CACHE.get(cache_key)
@@ -1427,7 +1433,7 @@ def _get_compiled_combine_wait(
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_combine_wait")
     launcher = _EpCombineWaitReduceLaunch(
-        layout=layout, my_rank=my_rank, has_addend=has_addend
+        layout=layout, my_rank=my_rank, has_addend=has_addend, threads=threads
     )
     with _cuda_device_context(device):
         compiled = b12x_compile(
@@ -1445,7 +1451,7 @@ def _get_compiled_combine_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_wait", 7, disk_key
+                "comm.pcie_ep_combine_wait", 8, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
