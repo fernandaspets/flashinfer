@@ -150,13 +150,20 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
             == expected_gb10_tk
         )
 
-    # (1792, 5120) retains (128, 64) / BK128 on high-SM devices.
-    assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+    # (1792, 5120) retains (128, 64) / BK128 at expected_m == 2048 and promotes to
+    # (128, 128) / BK64 for expected_m >= 4096 on high-SM devices.
+    expect_1792_bk64 = expected_m >= 4096
+    assert (
+        _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+        is expect_1792_bk64
+    )
     plan_1792 = _select_default_dense_gemm_plan(
         expected_m, 1792, 5120, sm_count, is_mxfp8=True, expected_m=expected_m
     )
-    assert plan_1792.mma_tiler_mn == (128, 64)
-    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
+    assert plan_1792.mma_tiler_mn == ((128, 128) if expect_1792_bk64 else (128, 64))
+    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == (
+        64 if expect_1792_bk64 else 128
+    )
 
 
 @pytest.mark.parametrize("expected_m", [4096, 8192])

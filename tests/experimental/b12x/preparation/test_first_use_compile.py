@@ -1342,7 +1342,7 @@ def test_wo_a16_dsmem_selection_reevaluates_occupancy_in_no_compilation_phase(
         return launcher
 
     def fake_wob_cached(*args):
-        use_dsmem = bool(args[-1])
+        use_dsmem = bool(args[9])
         wob_inner_calls.append(use_dsmem)
         launcher = wob_launchers.get(use_dsmem)
         if launcher is None:
