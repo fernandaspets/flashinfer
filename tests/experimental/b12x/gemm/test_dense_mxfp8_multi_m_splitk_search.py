@@ -79,7 +79,7 @@ def test_high_sm_multi_m_mxfp8_split_k_admitted(
 def test_high_sm_multi_m_mxfp8_split_k_guards() -> None:
     dev_hi = SimpleNamespace(sm_count=170)
     dev_lo = SimpleNamespace(sm_count=48)
-    assert TUNING.candidate_contract_version == 40
+    assert TUNING.candidate_contract_version == 50
 
     # Oversubscribing the single SM wave is rejected above tile_m.
     with pytest.raises(ValueError, match="split-K"):

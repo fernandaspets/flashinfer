@@ -68,15 +68,54 @@ def cache_identity(
 class SelectionCache:
     """Locked reload/merge/atomic publication prevents concurrent lost updates."""
 
-    def __init__(self, root: str | Path, identity: Mapping[str, object]):
-        self.identity = json.loads(_json(identity))
-        if self.identity.get("schema_version") != 23:
+    def __init__(
+        self,
+        root: str | Path,
+        identity: Mapping[str, object],
+        *,
+        selection_checkpoint: str | None = None,
+    ):
+        strict_identity = json.loads(_json(identity))
+        if strict_identity.get("schema_version") != 23:
             raise ValueError("preparation selection cache requires schema 23")
-        version = self.identity.get("tuning_cache_version")
+        version = strict_identity.get("tuning_cache_version")
         if type(version) is not int or version <= 0:
             raise ValueError("selection cache requires a positive tuning_cache_version")
-        self.path = Path(root) / f"{digest(self.identity)}.json"
-        self.records = self._read()
+        strict_path = Path(root) / f"{digest(strict_identity)}.json"
+        self.agreement_identity = strict_identity
+        file_namespace = dict(strict_identity.get("namespace") or {})
+        self._shared_checkpoint = False
+        if selection_checkpoint is not None:
+            # A shared file does not authorize ranks in mismatched sessions
+            # to prepare together. Keep both checkpoints in the handshake,
+            # while partial timings stay under the strict run namespace.
+            self.agreement_identity = {
+                **strict_identity,
+                "selection_checkpoint": selection_checkpoint,
+            }
+            file_namespace["checkpoint"] = selection_checkpoint
+            self.identity = {**strict_identity, "namespace": file_namespace}
+            self.path = Path(root) / f"{digest(self.identity)}.json"
+            self.progress_path = strict_path.with_suffix(".progress.sqlite3")
+        elif "checkpoint" in file_namespace and "workload_schema" in file_namespace:
+            # Recipe flags are folded into the caller's opaque checkpoint digest
+            # for forward caches and exported cores, while individual kernel
+            # choice keys already carry query, program, dependency and protocol
+            # identity. Partitioning the selection file by silicon, measurement
+            # policy and workload/numerical contract lets recipe edits reuse
+            # unchanged kernel choices automatically.
+            file_namespace.pop("checkpoint")
+            self._shared_checkpoint = True
+            self.identity = {**strict_identity, "namespace": file_namespace}
+            self.path = Path(root) / f"{digest(self.identity)}.json"
+            self.progress_path = self.path.with_suffix(".progress.sqlite3")
+        else:
+            self.identity = {**strict_identity, "namespace": file_namespace}
+            self.path = strict_path
+            self.progress_path = self.path.with_suffix(".progress.sqlite3")
+        self._own_records = self._read()
+        self._donor_records, self.donor_progress_paths = self._read_donors()
+        self.records = {**self._donor_records, **self._own_records}
         self._agreed_records = None
         self._pending = {}
         # Deferred saves accumulate in memory and reach the file in one locked
@@ -93,6 +132,66 @@ class SelectionCache:
             raise ValueError("selection identity differs from its cache key")
         return payload["records"]
 
+    def _read_donors(self):
+        """Read-only hydration from compatible checkpoint-partitioned sibling files."""
+        if not self._shared_checkpoint or not self.path.parent.is_dir():
+            return {}, ()
+        expected_ns = {
+            k: v for k, v in self.identity["namespace"].items() if k != "checkpoint"
+        }
+        donor_records = {}
+        donor_progress = []
+        matched = []
+        for candidate in self.path.parent.glob("*.json"):
+            if candidate == self.path or not candidate.is_file():
+                continue
+            stem = candidate.stem
+            if len(stem) != 64 or any(c not in "0123456789abcdef" for c in stem):
+                continue
+            try:
+                mtime = candidate.stat().st_mtime_ns
+                payload = json.loads(candidate.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict) or set(payload) != {"identity", "records"}:
+                continue
+            sib_id = payload["identity"]
+            sib_records = payload["records"]
+            if not isinstance(sib_id, dict) or not isinstance(sib_records, dict):
+                continue
+            if any(
+                sib_id.get(field) != self.identity.get(field)
+                for field in (
+                    "schema_version",
+                    "tuning_cache_version",
+                    "measurement",
+                    "compute_capability",
+                    "sm_count",
+                )
+            ):
+                continue
+            sib_ns = sib_id.get("namespace")
+            if not isinstance(sib_ns, dict) or "checkpoint" not in sib_ns:
+                continue
+            if {k: v for k, v in sib_ns.items() if k != "checkpoint"} != expected_ns:
+                continue
+            matched.append((mtime, stem, candidate, sib_records))
+        # Load oldest donors first so newer donor records win on collision, while
+        # checking newest donor progress databases first.
+        matched.sort(key=lambda item: (item[0], item[1]))
+        for _, _, _, sib_records in matched:
+            for key, record in sib_records.items():
+                if key not in self._own_records:
+                    donor_records[key] = record
+        for _, _, candidate, _ in reversed(matched):
+            progress = candidate.with_suffix(".progress.sqlite3")
+            if progress.is_file() and progress != self.progress_path:
+                donor_progress.append(progress)
+        return donor_records, tuple(donor_progress)
+
+    def has_own(self, key) -> bool:
+        return key in self._own_records
+
     def get(self, key):
         records = self.records if self._agreed_records is None else self._agreed_records
         record = records.get(key)
@@ -106,7 +205,7 @@ class SelectionCache:
         """
         agreed = {}
         for snapshot in snapshots:
-            if snapshot.identity.to_dict() != self.identity:
+            if snapshot.identity.to_dict() != self.agreement_identity:
                 raise ValueError("tuning cache identities differ across ranks")
             records = snapshot.records.to_dict()
             for key, record in records.items():
@@ -146,7 +245,8 @@ class SelectionCache:
                 finally:
                     if temporary is not None and os.path.exists(temporary):
                         os.unlink(temporary)
-                self.records = records
+                self._own_records = records
+                self.records = {**self._donor_records, **records}
         except BaseException:
             pending.update(self._pending)
             self._pending = pending
@@ -166,6 +266,7 @@ class SelectionCache:
             ],
         }
         update = {key: record}
+        self._own_records.update(update)
         self.records.update(update)
         if self._agreed_records is not None:
             self._agreed_records.update(update)

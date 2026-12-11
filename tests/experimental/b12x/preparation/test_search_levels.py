@@ -91,6 +91,8 @@ def test_audit_admits_mxfp8_geometry(m, n, k, changes):
             target_occupancy=None,
             programmatic_serialization=False,
             evict_first=False,
+            preserve_raster=None,
+            prefill_variant=None,
         )
         | changes
     )
@@ -123,6 +125,8 @@ def test_nvfp4_dominated_variants_are_never_raced_but_can_be_pinned(m, changes):
             target_occupancy=1,
             programmatic_serialization=False,
             evict_first=False,
+            preserve_raster=None,
+            prefill_variant=None,
         )
         | changes
     )

@@ -80,7 +80,7 @@ TUNING = make_fixed_contract(
 _validate_fixed_query = TUNING.validate_query
 
 
-def _validate_query(query: PcieQuery, device) -> None:
+def _validate_query(query: PcieQuery, device, *, check_storage: bool = True) -> None:
     _validate_fixed_query(query, device)
     worlds = SURFACES.get(query.surface)
     if worlds is None:
@@ -194,12 +194,18 @@ def _validate_query(query: PcieQuery, device) -> None:
                 or not query.call.get("word_aligned", False)
                 or query.call["threads"] not in (32, 64, 128, 256)
                 or not 1 <= query.call["block_limit"] <= 64
-                or query.setup.get("exchange_offset", -1) < 0
-                or query.setup["exchange_offset"] % 256
-                or query.setup["exchange_offset"] + query.world_size * chunks * 64 * 8
-                > query.setup["slot_bytes"]
-                or query.setup.get("exchange_counter_offset", 0)
-                != 2 * query.setup["slot_bytes"]
+                or (
+                    check_storage
+                    and (
+                        query.setup.get("exchange_offset", -1) < 0
+                        or query.setup["exchange_offset"] % 256
+                        or query.setup["exchange_offset"]
+                        + query.world_size * chunks * 64 * 8
+                        > query.setup["slot_bytes"]
+                        or query.setup.get("exchange_counter_offset", 0)
+                        != 2 * query.setup["slot_bytes"]
+                    )
+                )
             ):
                 raise ValueError(
                     "word exchange requires disjoint aligned data and owned TP2/TP4/TP8 state"
@@ -227,7 +233,10 @@ def _validate_query(query: PcieQuery, device) -> None:
             type(query.call["rows"]) is not int
             or not 2 <= query.call["rows"] <= 64
             or query.world_size not in (8, 16)
-            or query.setup.get("max_batch_size", 0) < query.call["rows"]
+            or (
+                check_storage
+                and query.setup.get("max_batch_size", 0) < query.call["rows"]
+            )
             or query.setup.get("query_head_dim") != expected_qhd
             or query.call.get("route_transport") not in ("separate", "row")
         ):
@@ -249,6 +258,113 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
 
 
-TUNING = replace(TUNING, query_schema_version=45, validate_query=_validate_query)
+# Ephemeral IPC channel-capacity and slab-offset fields that vary when a recipe
+# allocates a larger or smaller communicator without changing the kernel problem
+# or compiled programs for a given payload shape.  Raw PcieQuery keeps all of
+# these for validation, memory accounting, and materialization; only encoded
+# tuning keys and bucket identities omit them.
+_CAPACITY_CALL_FIELDS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "OneshotAllReduce",
+        frozenset(("remote_push_region_packs", "payload_ready_region_packs")),
+    ),
+    ("DmaAllReduce.", frozenset(("max_bytes",))),
+)
+_CAPACITY_SETUP_FIELDS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "OneshotAllReduce",
+        frozenset(
+            (
+                "rank_data_bytes",
+                "rank_data_nbytes",
+                "owned_slab_nbytes",
+                "owned_slab_count",
+                "eager_buffer_bytes",
+            )
+        ),
+    ),
+    (
+        "PCIeTwoShot",
+        frozenset(
+            (
+                "max_rows",
+                "pack_stride",
+                "slot_bytes",
+                "push_shard_nbytes",
+                "slab_nbytes",
+            )
+        ),
+    ),
+    (
+        "TwoShotReduceScatter.",
+        frozenset(
+            (
+                "max_rows",
+                "pack_stride",
+                "slot_bytes",
+                "push_shard_nbytes",
+                "slab_nbytes",
+            )
+        ),
+    ),
+    (
+        "DcpAllToAll",
+        frozenset(
+            (
+                "max_batch_size",
+                "slot_bytes",
+                "exchange_offset",
+                "exchange_counter_offset",
+            )
+        ),
+    ),
+    (
+        "DmaAllReduce.",
+        frozenset(
+            (
+                "shard_capacity",
+                "slab_nbytes",
+                "local_accum_nbytes",
+                "stage_nbytes",
+                "stage_stride",
+            )
+        ),
+    ),
+)
 
-__all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]
+
+def strip_capacity_metadata(surface: str, call, setup):
+    """Return copies of ``call`` and ``setup`` without channel-capacity fields."""
+    call_dict = call.to_dict() if isinstance(call, FrozenMapping) else dict(call)
+    setup_dict = setup.to_dict() if isinstance(setup, FrozenMapping) else dict(setup)
+    for prefix, keys in _CAPACITY_CALL_FIELDS:
+        if surface.startswith(prefix):
+            for key in keys:
+                call_dict.pop(key, None)
+    for prefix, keys in _CAPACITY_SETUP_FIELDS:
+        if surface.startswith(prefix):
+            for key in keys:
+                setup_dict.pop(key, None)
+    return call_dict, setup_dict
+
+
+def _encode_query(query: PcieQuery) -> dict:
+    call, setup = strip_capacity_metadata(query.surface, query.call, query.setup)
+    return {
+        "surface": query.surface,
+        "world_size": query.world_size,
+        "rank": query.rank,
+        "topology": query.topology,
+        "call": call,
+        "setup": setup,
+    }
+
+
+TUNING = replace(
+    TUNING,
+    query_schema_version=46,
+    encode_query=_encode_query,
+    validate_query=_validate_query,
+)
+
+__all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING", "strip_capacity_metadata"]

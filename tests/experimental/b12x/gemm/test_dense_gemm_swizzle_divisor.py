@@ -17,7 +17,8 @@ from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
         (188, 512, 1280, True),
         (170, 1024, 5120, True),
         (188, 256, 1280, False),
-        (188, 512, 1024, False),
+        (188, 512, 1024, True),
+        (188, 512, 512, False),
     ],
 )
 def test_high_sm_mxfp8_bk64_large_m_unroll(sm_count, expected_m, k, expect_unroll):
