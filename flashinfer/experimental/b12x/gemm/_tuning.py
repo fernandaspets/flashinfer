@@ -621,10 +621,29 @@ def validate_config(query, config, device):
             * ((query.out_features + config.tile_n - 1) // config.tile_n)
             * query.batch
         )
+        # On high-SM SM120 GPUs (170-188 SMs), narrow/deep-K multi-M MXFP8
+        # verify buckets (e.g. M=65..256 for qkv_a 1792/1856x5120, shared_gu
+        # 4608x5120, wo_b_full 5120x8192) still underfill the grid under
+        # split_k=1; admit unswapped BK128 split-K whenever split CTAs fit in
+        # a single SM wave with at least 4 K-tiles per slice.
+        mxfp8_multi_m_split_k = (
+            sm_count is not None
+            and sm_count >= 128
+            and config.tile_k == 128
+            and config.tile_m >= 64
+            and not config.swap_ab
+            and query.batch == 1
+            and non_split_ctas * config.split_k_slices <= sm_count
+            and query.in_features >= 4 * config.tile_k * config.split_k_slices
+        )
         mxfp8_row_limit = (
-            config.tile_m
-            if sm_count is not None and non_split_ctas < sm_count
-            else min(16, config.tile_m)
+            max(config.tile_m, 256)
+            if mxfp8_multi_m_split_k
+            else (
+                config.tile_m
+                if sm_count is not None and non_split_ctas < sm_count
+                else min(16, config.tile_m)
+            )
         )
         row_limit = (
             mxfp8_row_limit if query.recipe == "mxfp8" else min(8, config.tile_m)
@@ -838,7 +857,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=39,
+    candidate_contract_version=40,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
