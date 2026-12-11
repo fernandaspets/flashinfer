@@ -30,7 +30,9 @@ from .test_csf_blocks import planes_and_native
 )
 def test_expansion_tuner_enumerates_kernel_parameters(routes, count, experts):
     geometry = (128, 4, 4, 4, 128, 4, experts, 0, 1)
-    query = CsfExpansionQuery(geometry, geometry, routes, "int32")
+    query = CsfExpansionQuery(
+        geometry, geometry, routes, "int32", autotune_effort="audit"
+    )
     eligible = TUNING.eligible_plan(query, None)
     configs = [config for _, config in eligible.candidates]
     assert len(configs) == count
@@ -47,6 +49,17 @@ def test_expansion_tuner_enumerates_kernel_parameters(routes, count, experts):
         TUNING.configure(
             replace(query, first=(128, 4, 2, 4, 128, 4, 8, 0, 1)), device=None
         )
+
+
+def test_csf_inline_reader_sets_shared_exceptions_via_geometry():
+    from b12x._lib.quant.csf_inline import CsfInlineReader
+
+    # Index 8 (shared_exceptions) is 0 in input geometry; CsfInlineReader must
+    # construct CompactBlockStoragePlane with index 8 overridden to 1.
+    geometry = (128, 4, 1, 9, 128, 4, 8, 8, 0, 3, 1)
+    reader = CsfInlineReader(geometry)
+    assert reader.plane.shared_exceptions is True
+    assert reader._fast_1bit_d3 is True
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

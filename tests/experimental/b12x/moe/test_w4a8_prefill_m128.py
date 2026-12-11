@@ -1582,7 +1582,9 @@ def test_w4a8_m128_worksteal_swizzle_buckets_and_reset_contracts():
         )
         p2 = W4A8MaterializedPhase2Kernel(source_tile_m=128, n64_repacked=n64_repacked)
         assert p1.fast_m128_src and p1.tile_m == 128 and p1.tile_n == 64
-        assert p1.slot_smem_offset >= p1.csf_warp_scratch_offset + p1.num_warps * 128
+        assert p1.slot_smem_offset >= p1.mbar_offset + (
+            p1.stages * 8 if p1.use_tma_b else 0
+        )
         assert p1.shared_words * 4 >= p1.slot_smem_offset + 16
         assert p2.tile_m == 128 and p2.tile_n == 128 and p2.fused_groups == 1
 
