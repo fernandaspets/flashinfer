@@ -5447,8 +5447,21 @@ class DenseGemmKernel:
             and (not large_m_unroll or (mxfp8 and preserve_raster))
             else 1
         )
-        if mxfp8 and swizzle_size == 16 and num_ctas_mnl[1] % 16 == 8:
-            swizzle_size = 8
+        if mxfp8 and swizzle_size > 1:
+            # Never pad N-tiles across a swizzle boundary that does not divide
+            # num_ctas_n (e.g. N=1152 -> 9 tiles or N=1792 -> 14 tiles); padding
+            # up to 16 creates empty virtual scheduler slots and up to 2x SM
+            # load imbalance. Pick the largest power-of-2 divisor <= swizzle_size.
+            if swizzle_size >= 16 and num_ctas_mnl[1] % 16 == 0:
+                swizzle_size = 16
+            elif swizzle_size >= 8 and num_ctas_mnl[1] % 8 == 0:
+                swizzle_size = 8
+            elif swizzle_size >= 4 and num_ctas_mnl[1] % 4 == 0:
+                swizzle_size = 4
+            elif swizzle_size >= 2 and num_ctas_mnl[1] % 2 == 0:
+                swizzle_size = 2
+            else:
+                swizzle_size = 1
         if cutlass.const_expr(
             native_nvfp4
             and tile_shape_mnk in ((128, 128, 128), (128, 128, 256))

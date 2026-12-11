@@ -137,7 +137,7 @@ def block_pair_barrier(
     # the participating lanes.  Keeping the body outside the constexpr loop
     # matches CUDA's runtime-indexed RankSignals path without cloning the
     # fence/store/poll sequence once per peer.
-    if Int32(tidx) < Int32(world_size):
+    if Int32(tidx) < Int32(world_size) and Int32(tidx) != Int32(rank):
         peer_signal_address = Int64(signals[0].toint())
         for peer in cutlass.range_constexpr(1, world_size):
             if Int32(tidx) == Int32(peer):

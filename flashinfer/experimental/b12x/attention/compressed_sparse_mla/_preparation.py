@@ -20,7 +20,7 @@ from b12x._lib.scratch_layout import (
     wo_mxfp8_row_storage_shapes,
     wo_mxfp8_row_views_from_bases,
 )
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.attention._shared.mla.compressed_reference import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
 )
@@ -663,6 +663,7 @@ def _lower_prefill_launch(
             positions=positions,
             cos_sin_cache=cos_sin_cache,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            planned_q_rows=query.query_rows,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
@@ -750,8 +751,21 @@ class _CompressedSparseMlaPrograms:
 def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_DECODE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_MERGE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MLA_MAP_PAGES_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 

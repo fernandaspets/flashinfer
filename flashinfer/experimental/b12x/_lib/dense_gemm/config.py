@@ -411,6 +411,19 @@ def _dense_gemm_policy_for(
     )
     if (
         generalize_mxfp8_split_k
+        and not _use_low_sm_dense_tactics(sm_count)
+        and mma_tiler_mn == (128, 128)
+        and tile_k == 64
+        and expected_m is not None
+        and expected_m >= 512
+        and k >= 1280
+    ):
+        # High-SM (170-188 SM) MXFP8 128x128 BK64 tiles benefit from 4-way
+        # mainloop unrolling from M>=512 (e.g. lm_head 1.30x, wo_b 1.28x,
+        # wo_a 1.26x, shared_gu 1.24x, qkv_a 1.22x; 0-ULP parity).
+        use_large_m_unroll = True
+    if (
+        generalize_mxfp8_split_k
         and _use_low_sm_dense_tactics(sm_count)
         and mma_tiler_mn == (128, 128)
         and tile_k == 64

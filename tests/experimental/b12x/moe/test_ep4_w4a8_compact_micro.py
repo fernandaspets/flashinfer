@@ -1,0 +1,227 @@
+"""CPU policy and contract tests for EP4 W4A8_MX compact-micro and ep_local_world_size."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder, _mode2_ballot_grid_y
+from b12x.moe._shared.kernels.w4a8_compact_micro import _DirectW4A8CompactLaunch
+from b12x.moe.fused_moe._impl import (
+    _heuristic_moe_decode_config,
+    _uses_w4a8_n64_repack,
+    _w4a8_mx_micro_preferred,
+)
+from b12x.moe.fused_moe._preparation import _program_query_payload
+from b12x.moe.fused_moe._tuning import (
+    TUNING,
+    MoeDecodeConfig,
+    MoeDecodeQuery,
+    contract_for_query,
+    validate_moe_decode_config,
+)
+from b12x.moe.fused_moe.execution import ExecutionCapacity
+from b12x.preparation import DeviceIdentity, FrozenMapping
+
+
+def _ep4_query(
+    *,
+    num_tokens: int,
+    intermediate_size: int = 2304,
+    activation: str = "silu",
+    ep_local_world_size: int = 1,
+    csf_inline_scales: bool = False,
+    prequantized_input: bool = False,
+    deterministic_output: bool = True,
+) -> MoeDecodeQuery:
+    top_k = 6
+    return MoeDecodeQuery(
+        quant_mode="w4a8_mx",
+        quant_modes=("w4a8_mx",),
+        source_format="fp4_e8m0_k32",
+        activation=activation,
+        io_dtype="bfloat16",
+        num_experts=96,
+        hidden_size=5120,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        num_tokens=num_tokens,
+        routed_rows=num_tokens * top_k,
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=deterministic_output,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="gate_up",
+        weight_layouts=("qmma_repacked",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping(),
+        csf_inline_scales=csf_inline_scales,
+        prequantized_input=prequantized_input,
+        ep_local_world_size=ep_local_world_size,
+    )
+
+
+def test_uses_w4a8_n64_repack_predicate():
+    assert _uses_w4a8_n64_repack(576, "silu")
+    assert _uses_w4a8_n64_repack(576, "situ")
+    assert _uses_w4a8_n64_repack(2304, "silu")
+    assert _uses_w4a8_n64_repack(1024, "silu")
+    assert not _uses_w4a8_n64_repack(2304, "situ")
+    assert not _uses_w4a8_n64_repack(2304, "geglu")
+    assert not _uses_w4a8_n64_repack(768, "silu")
+
+
+def test_direct_compact_launch_decouples_n64_repacked_from_tail():
+    ep4 = _DirectW4A8CompactLaunch(
+        max_tokens=16,
+        num_topk=6,
+        k=5120,
+        n=2304,
+        experts=96,
+        input_scale_count=96,
+        down_scale_count=96,
+        swiglu_limit=None,
+        fast_math=True,
+    )
+    assert ep4.n64_repacked is True
+    assert ep4.n64_tail is False
+    assert ep4.projection.n64_repacked is True
+    assert ep4.projection.n64_tail is False
+    assert ep4.phase2.n64_repacked is True
+    assert ep4.phase2.n64_tail is False
+
+    tp4 = _DirectW4A8CompactLaunch(
+        max_tokens=16,
+        num_topk=6,
+        k=5120,
+        n=576,
+        experts=96,
+        input_scale_count=96,
+        down_scale_count=96,
+        swiglu_limit=None,
+        fast_math=True,
+    )
+    assert tp4.n64_repacked is True
+    assert tp4.n64_tail is True
+
+
+def test_ep4_micro_cap_dense_vs_ep_local_and_contract_isolation():
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    assert _w4a8_mx_micro_preferred(_ep4_query(num_tokens=32), rtx) is True
+    assert _w4a8_mx_micro_preferred(_ep4_query(num_tokens=48), rtx) is False
+    assert (
+        _w4a8_mx_micro_preferred(_ep4_query(num_tokens=48, ep_local_world_size=4), rtx)
+        is True
+    )
+    assert (
+        _w4a8_mx_micro_preferred(_ep4_query(num_tokens=128, ep_local_world_size=4), rtx)
+        is True
+    )
+    assert (
+        _w4a8_mx_micro_preferred(_ep4_query(num_tokens=129, ep_local_world_size=4), rtx)
+        is False
+    )
+
+    q_w1 = _ep4_query(num_tokens=64, ep_local_world_size=1)
+    q_w4 = _ep4_query(num_tokens=64, ep_local_world_size=4)
+    assert contract_for_query(q_w1) is TUNING
+    assert "ep_local_world_size" not in q_w1.to_dict()
+    assert (
+        contract_for_query(q_w4).query_schema_version == TUNING.query_schema_version + 1
+    )
+    assert "ep_local_world_size" not in _program_query_payload(q_w4)
+
+    w1_backends = {c.backend for _, c in contract_for_query(q_w1).choices(q_w1, rtx)}
+    w4_backends = {c.backend for _, c in contract_for_query(q_w4).choices(q_w4, rtx)}
+    assert "micro" not in w1_backends
+    assert "micro" in w4_backends
+    assert contract_for_query(q_w1).default_config(q_w1, rtx).dynamic_tile_m == 64
+    q_w4_csf = replace(q_w4, csf_inline_scales=True)
+    assert (
+        contract_for_query(q_w4_csf).default_config(q_w4_csf, rtx).csf_inline_scales
+        is False
+    )
+
+
+def test_ep4_situ_dynamic_tile_m_128_floor():
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    cfg = _heuristic_moe_decode_config(_ep4_query(num_tokens=8, activation="situ"), rtx)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 128
+
+
+def test_execution_capacity_validates_ep_local_world_size():
+    assert ExecutionCapacity(max_tokens=32, top_k=6).ep_local_world_size == 1
+    assert (
+        ExecutionCapacity(
+            max_tokens=32, top_k=6, ep_local_world_size=4
+        ).ep_local_world_size
+        == 4
+    )
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="ep_local_world_size"):
+            ExecutionCapacity(max_tokens=32, top_k=6, ep_local_world_size=bad)
+
+
+def test_mode2_ballot_grid_y_with_ep_local_divisor():
+    assert _mode2_ballot_grid_y(96, (32 * 6 + 3) // 4) == 12
+    assert _mode2_ballot_grid_y(96, (48 * 6 + 3) // 4) == 24
+    assert _mode2_ballot_grid_y(96, 32 * 6) == 96
+
+
+@pytest.mark.parametrize("intermediate_size", (1024, 1152, 2304))
+def test_validate_rejects_micro_fc1_tile_n64_on_128_aligned_compact_width(
+    intermediate_size,
+):
+    q = _ep4_query(num_tokens=4, intermediate_size=intermediate_size)
+    cfg_n64 = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        micro_fc1_tile_n=64,
+    )
+    with pytest.raises(ValueError, match="N64 FC1 tiles"):
+        validate_moe_decode_config(q, cfg_n64, None)
+    cfg_n128 = replace(cfg_n64, micro_fc1_tile_n=128)
+    validate_moe_decode_config(q, cfg_n128, None)
+
+
+def test_validate_accepts_micro_fc1_tile_n64_on_n64_tail_width():
+    q = _ep4_query(num_tokens=4, intermediate_size=576)
+    cfg_n64 = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        micro_fc1_tile_n=64,
+    )
+    validate_moe_decode_config(q, cfg_n64, None)
+
+
+@pytest.mark.parametrize("bad", (0, -1, True, None, "4"))
+def test_invalid_ep_local_world_size_does_not_alias_v33_or_raise_type_error(bad):
+    q_single = _ep4_query(num_tokens=4, ep_local_world_size=1)
+    q_bad = _ep4_query(num_tokens=4, ep_local_world_size=bad)
+    contract = contract_for_query(q_bad)
+    assert contract is TUNING
+    payload = q_bad.to_dict()
+    assert payload != q_single.to_dict()
+    assert payload["ep_local_world_size"] == bad
+    assert type(payload["ep_local_world_size"]) is type(bad)
+    with pytest.raises(ValueError, match="ep_local_world_size"):
+        contract.validate_query(q_bad, None)
+
+
+@pytest.mark.parametrize("bad", (0, -1, True, 1.5, "4"))
+def test_csf_decoder_rejects_invalid_route_divisor_unconditionally(bad):
+    decoder = object.__new__(Nvfp4CsfDecoder)
+    with pytest.raises(ValueError, match="route_divisor"):
+        decoder.decode(None, None, None, route_divisor=bad)
