@@ -1894,3 +1894,53 @@ def ld_global_nc_evict_u32(
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def ld_global_nc_evict_l2hint_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits (4 x uint32) via .nc with L1 evict_first and L2 cache policy."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_u16(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 16 bits zero-extended to uint32 via .nc with L1 evict_first and L2 policy."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L1::evict_first.L2::cache_hint.u16 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )

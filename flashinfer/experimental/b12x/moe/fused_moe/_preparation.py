@@ -17,7 +17,7 @@ from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
     FrozenMapping,
@@ -1211,6 +1211,11 @@ def _compact_launches(plan, caps):
     ordinal = plan.device.index
     sms = get_active_sm_count(plan.device)
     subgroup, threads = mxfp8_rows_quant_launch_options(m, "linear")
+    compact_pdl = sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_W4A8_COMPACT_PDL",
+        default=(sm120_decode_pdl_default(ordinal) or get_sm_version(ordinal) == 121),
+    )
     quantize = _get_compiled_mxfp8_rows_quant(
         plan.k,
         torch.bfloat16,
@@ -1219,6 +1224,7 @@ def _compact_launches(plan, caps):
         "linear",
         device_ordinal=ordinal,
         sm_count=sms,
+        release_dependents=compact_pdl,
     )
     kernels = {
         dtype: _compiled_direct_w4a8_compact(
@@ -1422,6 +1428,86 @@ def _program_carriers(
             # The A operands come from the fused boundary, not from the
             # kernel its run launches.
             trellis_options["trellis_pre_quantized_a"] = True
+        selected_tile_m = _impl._select_dynamic_tile_mn(
+            plan.routed_rows,
+            dynamic["n"],
+            plan.quant_mode,
+            num_experts=plan.weight_E,
+            activation=plan.activation,
+            planned_tile_m=dynamic["planned_tile_m"],
+        )[0]
+        core_plan = getattr(scratch, "_core_workspace_plan", None)
+        scratch_bytes = (
+            {
+                spec.name: math.prod(spec.shape) * spec.dtype.itemsize
+                for spec in core_plan.tensor_specs
+                if spec.name in ("packed_input", "packed_input_scale")
+            }
+            if core_plan is not None
+            else {}
+        )
+        materialize_intermediate = bool(
+            not dynamic["raw_routes"]
+            and (
+                dynamic["w4a8_n64_repacked"]
+                or _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=plan.quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=dynamic["n"],
+                    w4a8_repacked=dynamic["w4a8_repacked"],
+                    share_input_across_experts=dynamic["share_input_across_experts"],
+                    deterministic_output=plan.deterministic_output,
+                    planned_tile_m=dynamic["planned_tile_m"],
+                    trellis_codebook=trellis_codebook,
+                )
+            )
+        )
+        bf16_fast_prequant = _impl._w4a8_bf16_fast_prequant_eligible(
+            prequantized_input=dynamic["prequantized_input"],
+            external_route_plan=dynamic["external_route_plan"],
+            raw_routes=dynamic["raw_routes"],
+            quant_mode=plan.quant_mode,
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            materialize_intermediate=materialize_intermediate,
+            selected_tile_m=selected_tile_m,
+            direct_routing=dynamic["direct_routing"],
+            w4a8_trellis=bool(caps.weight_plan.trellis_bits or 0),
+            m=exact_m,
+            k=plan.k,
+            input_dtype=getattr(plan, "dtype", None),
+            packed_a_bytes=scratch_bytes.get("packed_input", 0),
+            scale_bytes=scratch_bytes.get("packed_input_scale", 0),
+        )
+        effective_prequant = bool(dynamic["prequantized_input"] or bf16_fast_prequant)
+        if bf16_fast_prequant:
+            from b12x._lib.quant.mxfp8_rows import (
+                _get_compiled_mxfp8_rows_quant,
+                mxfp8_rows_quant_launch_options,
+            )
+
+            subgroup_width, threads = mxfp8_rows_quant_launch_options(exact_m, "linear")
+            use_phase_pdl = sm120_consumer_pdl_enabled(
+                plan.device,
+                env_var="B12X_MOE_PHASE_PDL",
+                default=sm120_decode_pdl_default(plan.device),
+            )
+            launches.append(
+                _get_compiled_mxfp8_rows_quant(
+                    plan.k,
+                    torch.bfloat16,
+                    subgroup_width,
+                    threads,
+                    "linear",
+                    0.0,
+                    release_dependents=use_phase_pdl,
+                    device_ordinal=plan.device.index,
+                )
+            )
         for dtype in (torch.int32, torch.int64):
             launch, _ = _impl._get_dynamic_kernel(
                 plan.weight_E,
@@ -1451,7 +1537,7 @@ def _program_carriers(
                 direct_routing=dynamic["direct_routing"],
                 external_route_plan=dynamic["external_route_plan"],
                 share_input_across_experts=dynamic["share_input_across_experts"],
-                prequantized_input=dynamic["prequantized_input"],
+                prequantized_input=effective_prequant,
                 deterministic_output=plan.deterministic_output,
                 raw_routes=dynamic["raw_routes"],
                 split_fc1_scales=caps.split_fc1_scales,
@@ -1482,39 +1568,57 @@ def _program_carriers(
                 for dtype in (torch.int32, torch.int64)
             )
         if plan.deterministic_output:
-            from b12x.moe._shared.kernels.w4a16.kernel.sum import (
-                _select_w4a16_topk_sum_vec8_tiles_h,
-            )
-            from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
-                compile_w4a16_topk_sum,
-            )
-
-            # The dynamic kernel writes one result per routed pair. Its
-            # deterministic reduction is a separate retained launch. Warm every
-            # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
-            # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
-            element_dtype = _impl._w4a16_element_dtype(plan.dtype)
-            seen_tiles_h: set[int | None] = set()
-            for sum_m in (1, exact_m):
-                tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
-                    m=sum_m,
-                    topk=plan.num_topk,
-                    hidden_size=plan.k,
+            if plan.weight_E > 0 and plan.k % 256 == 0 and plan.dtype == torch.bfloat16:
+                use_sum_pdl = sm120_consumer_pdl_enabled(
+                    plan.device,
+                    env_var="B12X_MOE_PHASE_PDL",
+                    default=sm120_decode_pdl_default(plan.device),
                 )
-                if tiles_h in seen_tiles_h:
-                    continue
-                seen_tiles_h.add(tiles_h)
-                for dtype in (torch.int32, torch.int64):
+                for ids_dtype in (torch.int32, torch.int64):
                     launches.append(
-                        compile_w4a16_topk_sum(
-                            m=sum_m,
-                            topk=plan.num_topk,
-                            hidden_size=plan.k,
-                            element_dtype=element_dtype,
-                            apply_topk_weights=False,
-                            route_ids_dtype=dtype,
+                        _impl._get_compact_topk_sum_launcher(
+                            k=plan.k,
+                            num_topk=plan.num_topk,
+                            num_experts=plan.weight_E,
+                            ids_dtype=ids_dtype,
+                            use_pdl=use_sum_pdl,
+                            device=plan.device,
                         )
                     )
+            else:
+                from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+                    _select_w4a16_topk_sum_vec8_tiles_h,
+                )
+                from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+                    compile_w4a16_topk_sum,
+                )
+
+                # The dynamic kernel writes one result per routed pair. Its
+                # deterministic reduction is a separate retained launch. Warm every
+                # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
+                # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
+                element_dtype = _impl._w4a16_element_dtype(plan.dtype)
+                seen_tiles_h: set[int | None] = set()
+                for sum_m in (1, exact_m):
+                    tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
+                        m=sum_m,
+                        topk=plan.num_topk,
+                        hidden_size=plan.k,
+                    )
+                    if tiles_h in seen_tiles_h:
+                        continue
+                    seen_tiles_h.add(tiles_h)
+                    for dtype in (torch.int32, torch.int64):
+                        launches.append(
+                            compile_w4a16_topk_sum(
+                                m=sum_m,
+                                topk=plan.num_topk,
+                                hidden_size=plan.k,
+                                element_dtype=element_dtype,
+                                apply_topk_weights=False,
+                                route_ids_dtype=dtype,
+                            )
+                        )
     return tuple(launches)
 
 
@@ -1574,8 +1678,19 @@ def _fused_moe_pdl_key(
 ):
     del query_payload, config_payload, weight_payload, scale_counts
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_W4A8_COMPACT_PDL",
+            default=(
+                sm120_decode_pdl_default(ordinal) or get_sm_version(ordinal) == 121
+            ),
+        ),
         sm120_consumer_pdl_enabled(ordinal, default=True),
+        sm120_consumer_pdl_enabled(
+            ordinal,
+            env_var="B12X_MOE_PHASE_PDL",
+            default=sm120_decode_pdl_default(ordinal),
+        ),
     )
 
 
@@ -3051,7 +3166,16 @@ def compile_dynamic_route_plan(payload, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _route_topk_pdl_key(query_payload, ordinal):
+    del query_payload
+    return sm120_consumer_pdl_enabled(
+        ordinal,
+        env_var="B12X_ROUTE_TOPK_PDL",
+        default=sm120_decode_pdl_default(ordinal),
+    )
+
+
+@program_cache(scope="preparation", context_key=_route_topk_pdl_key)
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton
@@ -3063,6 +3187,29 @@ def compile_route_topk(query_payload, ordinal):
 
     query = MoeRouteQuery(**dict(query_payload))
     route_contract_for_query(query).validate_query(query, None)
+    logits_dtype = getattr(torch, query.logits_dtype)
+    from b12x.moe._shared.routing_cute import (
+        compile_cute_route_topk,
+        supports_cute_route_topk,
+    )
+
+    if query.ep_world_size == 1 and supports_cute_route_topk(
+        score_func=query.score_func,
+        num_experts=query.num_experts,
+        top_k=query.top_k,
+        logits_dtype=logits_dtype,
+    ):
+        return compile_cute_route_topk(
+            ordinal=ordinal,
+            logits_dtype=logits_dtype,
+            num_experts=query.num_experts,
+            top_k=query.top_k,
+            num_tokens=query.num_tokens,
+            renormalize=query.renormalize,
+            has_correction_bias=query.has_correction_bias,
+            has_image_bias=(query.has_image_correction_bias and query.has_image_mask),
+            has_valid_tokens=query.has_valid_tokens,
+        )
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     use_pdl = get_sm_version(ordinal) >= 120

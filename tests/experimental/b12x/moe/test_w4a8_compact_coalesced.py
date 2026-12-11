@@ -591,7 +591,7 @@ def test_w4a8_compact_coalesced_cuda_graph_live_route_mutation(fuse_input_quant:
 
 
 def test_coupled_prequant_m_le_128_tuning_policy():
-    """Heuristic and validator select coalesced micro for M<=64 and Dynamic M16 for 65<=M<=128."""
+    """Heuristic and validator select coalesced micro for M<=128 (<=1024 pairs) on SM120."""
     base = dict(
         quant_mode="w4a8_mx",
         quant_modes=("w4a8_mx",),
@@ -638,12 +638,17 @@ def test_coupled_prequant_m_le_128_tuning_policy():
                 ),
                 None,
             )
-
-    for t in (65, 96, 128):
+    for t in (96, 128):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         cfg = _heuristic_moe_decode_config(q, None)
         assert cfg.backend == "dynamic"
-        assert cfg.dynamic_tile_m == 16
+        validate_moe_decode_config(q, cfg, None)
+
+    for t in (129, 160):
+        q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
+        cfg = _heuristic_moe_decode_config(q, None)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 64
         assert cfg.dynamic_route_mode == "grouped"
         validate_moe_decode_config(q, cfg, None)
 
@@ -748,7 +753,12 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
         assert plan_mx._prepared.state.config.backend == "micro"
     else:
         assert plan_mx._prepared.state.config.backend == "dynamic"
-        assert plan_mx._prepared.state.config.dynamic_tile_m == 16
+        expected_tm = (
+            (128 if num_tokens * top_k >= 24 * e else 64)
+            if torch.cuda.get_device_capability(device) == (12, 0)
+            else 16
+        )
+        assert plan_mx._prepared.state.config.dynamic_tile_m == expected_tm
 
     sc_bf16 = torch.zeros(
         plan_bf16.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
@@ -904,9 +914,10 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm120) is True
         assert _heuristic_moe_decode_config(q, sm120).backend == "micro"
-    q65 = MoeDecodeQuery(**base, num_tokens=65, routed_rows=65 * 6)
-    assert _w4a8_mx_micro_preferred(q65, sm120) is False
-    assert _heuristic_moe_decode_config(q65, sm120).backend == "dynamic"
+    for t in (65, 96, 128, 129):
+        q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
+        assert _w4a8_mx_micro_preferred(q, sm120) is False
+        assert _heuristic_moe_decode_config(q, sm120).backend == "dynamic"
 
     for t in (1, 4, 8, 12, 16, 24, 32, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
@@ -922,8 +933,12 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
     # uncoalesced micro.
     q_k16 = MoeDecodeQuery(**{**base, "top_k": 16}, num_tokens=64, routed_rows=64 * 16)
     q_k20 = MoeDecodeQuery(**{**base, "top_k": 20}, num_tokens=64, routed_rows=64 * 20)
-    q_preq64 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=64, routed_rows=64 * 6)
-    q_preq65 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=65, routed_rows=65 * 6)
+    q_preq64 = MoeDecodeQuery(
+        **{**base, "prequantized_input": True}, num_tokens=64, routed_rows=64 * 6
+    )
+    q_preq65 = MoeDecodeQuery(
+        **{**base, "prequantized_input": True}, num_tokens=65, routed_rows=65 * 6
+    )
     for dev in (sm120, sm121):
         assert _w4a8_mx_micro_preferred(q_k16, dev) is True
         assert _heuristic_moe_decode_config(q_k16, dev).backend == "micro"

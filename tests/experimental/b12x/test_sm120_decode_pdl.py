@@ -238,6 +238,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
     from b12x.moe.fused_moe._preparation import (
         compile_dynamic_route_plan,
         compile_fused_moe,
+        compile_route_topk,
     )
 
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
@@ -255,6 +256,8 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         "B12X_MLA_COMPRESS_PDL",
         "B12X_MLA_KV_CACHE_PDL",
         "B12X_W4A8_COMPACT_PDL",
+        "B12X_MOE_PHASE_PDL",
+        "B12X_ROUTE_TOPK_PDL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -427,8 +430,8 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                 assert factory(*args) is entry_default
                 assert len(wo_calls) == 2
 
-    # compile_fused_moe combines opt-in B12X_W4A8_COMPACT_PDL (default=False)
-    # with default-ON SM120 consumer PDL (default=True).
+    # compile_fused_moe defaults B12X_W4A8_COMPACT_PDL, consumer PDL, and
+    # B12X_MOE_PHASE_PDL to True on SM120.
     moe_calls: list[object] = []
     moe_args = ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0)
     with monkeypatch.context() as mp:
@@ -440,29 +443,73 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         with PreparationProgramCache().activate():
             entry_default = compile_fused_moe(*moe_args)
             assert compile_fused_moe(*moe_args) is entry_default
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
+            assert compile_fused_moe(*moe_args) is entry_default
+            mp.setenv("B12X_MOE_PHASE_PDL", "1")
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 1
 
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
-            entry_compact_on = compile_fused_moe(*moe_args)
-            assert entry_compact_on is not entry_default
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            mp.delenv("B12X_MOE_PHASE_PDL", raising=False)
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            entry_compact_off = compile_fused_moe(*moe_args)
+            assert entry_compact_off is not entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_off
             assert len(moe_calls) == 2
 
             mp.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+            mp.setenv("B12X_MOE_PHASE_PDL", "0")
+            entry_phase_off = compile_fused_moe(*moe_args)
+            assert entry_phase_off is not entry_default
+            assert entry_phase_off is not entry_compact_off
+            assert compile_fused_moe(*moe_args) is entry_phase_off
+            assert len(moe_calls) == 3
+
+            mp.delenv("B12X_MOE_PHASE_PDL", raising=False)
             mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
             entry_global_off = compile_fused_moe(*moe_args)
             assert entry_global_off is not entry_default
-            assert entry_global_off is not entry_compact_on
+            assert entry_global_off is not entry_compact_off
+            assert entry_global_off is not entry_phase_off
             assert compile_fused_moe(*moe_args) is entry_global_off
-            assert len(moe_calls) == 3
+            assert len(moe_calls) == 4
 
             mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            assert compile_fused_moe(*moe_args) is entry_default
             mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
             assert compile_fused_moe(*moe_args) is entry_default
-            assert len(moe_calls) == 3
+            assert len(moe_calls) == 4
+
+    # compile_route_topk uses default-ON SM120 decode PDL via B12X_ROUTE_TOPK_PDL.
+    topk_calls: list[object] = []
+    topk_args = ({"num_tokens": 16, "num_experts": 128, "top_k": 6}, 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compile_route_topk,
+            "_function",
+            lambda *_a: (topk_calls.append(object()) or topk_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            entry_default = compile_route_topk(*topk_args)
+            assert compile_route_topk(*topk_args) is entry_default
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "1")
+            assert compile_route_topk(*topk_args) is entry_default
+            assert len(topk_calls) == 1
+
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "0")
+            entry_off = compile_route_topk(*topk_args)
+            assert entry_off is not entry_default
+            assert compile_route_topk(*topk_args) is entry_off
+            assert len(topk_calls) == 2
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+            mp.setenv("B12X_ROUTE_TOPK_PDL", "1")
+            assert compile_route_topk(*topk_args) is entry_default
+
+            mp.delenv("B12X_ROUTE_TOPK_PDL", raising=False)
+            assert compile_route_topk(*topk_args) is entry_off
+            mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+            assert compile_route_topk(*topk_args) is entry_default
+            assert len(topk_calls) == 2
 
     # compile_dynamic_route_plan uses default-ON SM120 consumer PDL.
     route_calls: list[object] = []

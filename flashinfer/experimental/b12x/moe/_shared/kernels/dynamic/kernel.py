@@ -22,6 +22,7 @@ from cutlass.cutlass_dsl import Uint64
 from cutlass.cutlass_dsl import Uint8
 from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+from b12x.moe._shared.kernels.prequant_route_cute import PrequantRoutePlanCute
 from b12x._lib.dense_gemm.config import _expand_packed_b_stage_smem
 from b12x._lib.dense_gemm.config import _reshape_acc_to_mn
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
@@ -198,6 +199,7 @@ class MoEDynamicKernelBackend:
         trellis_pre_quantized_a: bool = False,
         trellis_direct_lut: bool = False,
         use_pdl: bool = False,
+        phase_pdl: bool = False,
         trellis_codebook: str = LUT_E4M3,
         trellis_scaled: bool | None = None,
         trellis_identity_boundary: bool = False,
@@ -510,6 +512,7 @@ class MoEDynamicKernelBackend:
         if use_pdl and not self.external_route_plan:
             raise ValueError("use_pdl requires external_route_plan=True")
         self.use_pdl = bool(use_pdl)
+        self.phase_pdl = bool(phase_pdl)
         self.materialize_intermediate = bool(materialize_intermediate)
         # --- P8 owners ------------------------------------------------------
         # The P8 arms (TrellisMX procedural-NPK on SM120) run this same body:
@@ -808,6 +811,7 @@ class MoEDynamicKernelBackend:
                 # instead of rejecting them during otherwise valid
                 # monolithic-kernel construction.
                 activation=(self.activation if _p1_shared else "silu"),
+                use_pdl=self.phase_pdl,
             )
             self.materialized_phase2_kernel = W4A8MaterializedPhase2Kernel(
                 source_tile_m=materialized_source_tile_m,
@@ -823,6 +827,7 @@ class MoEDynamicKernelBackend:
                 trellis_identity_boundary=(
                     self.trellis_identity_boundary and _p2_shared
                 ),
+                use_pdl=self.phase_pdl,
             )
         owner = self._owner_phase_kernels(
             materialized_source_tile_m,
@@ -960,6 +965,24 @@ class MoEDynamicKernelBackend:
             and self.w4a8_split_materialized
             and not self.direct_routing
             and not self.w4a8_trellis
+        )
+        self.internal_prequant_fast_route = bool(
+            not self.external_route_plan
+            and self.prequantized_input
+            and self.w4a8_split_materialized
+            and not self.direct_routing
+            and not self.w4a8_trellis
+        )
+        self.prequant_route_planner = (
+            PrequantRoutePlanCute(
+                tile_m=mma_tiler_mn[0],
+                num_topk=self.num_topk,
+                store_pair_idx=bool(deterministic_output or raw_routes),
+                zero_scatter=bool(not deterministic_output and not raw_routes),
+                use_pdl=self.phase_pdl,
+            )
+            if self.internal_prequant_fast_route
+            else None
         )
         if self.prequantized_input and not (
             self.is_w4a8
@@ -2473,10 +2496,12 @@ class MoEDynamicKernelBackend:
             h, n, e = b_w13.shape[1], b_w13.shape[0] // 2, b_w13.shape[2]
             destination = 3 if self.w4a8_n64_repacked else 2
             self.csf_w13_reader = CsfInlineReader(
-                (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
+                (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2),
+                coherent=self.phase_pdl or self.use_pdl,
             )
             self.csf_down_reader = CsfInlineReader(
-                (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)
+                (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1),
+                coherent=self.phase_pdl or self.use_pdl,
             )
             if cutlass.const_expr(self.w4a8_n64_repacked):
                 self.materialized_phase1_kernel.csf_inline = True
@@ -2484,7 +2509,9 @@ class MoEDynamicKernelBackend:
                 self.materialized_phase2_kernel.csf_inline = True
                 self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
-        if cutlass.const_expr(not self.external_full_route_plan):
+        if cutlass.const_expr(
+            not self.external_full_route_plan and not self.internal_prequant_fast_route
+        ):
             sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
                 packed_a.shape, self.sf_vec_size
             )
@@ -2693,7 +2720,24 @@ class MoEDynamicKernelBackend:
                 and down_rp is not None
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
-        if cutlass.const_expr(not self.external_full_route_plan):
+        if cutlass.const_expr(self.internal_prequant_fast_route):
+            self.prequant_route_planner(
+                topk_ids,
+                topk_weights,
+                row_counts,
+                expert_write_rows,
+                expert_tile_base,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                scatter_output,
+                task_head,
+                producers_done_count,
+                gate_tile_cnt,
+                stream,
+            )
+        elif cutlass.const_expr(not self.external_full_route_plan):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors
             # and not byte-addressable).

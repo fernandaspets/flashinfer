@@ -493,6 +493,10 @@ def test_compile_route_topk_default_warmup_abi(monkeypatch):
         warmup=lambda *args, **kwargs: warmup_calls.append((args, kwargs)) or "compiled"
     )
     monkeypatch.setattr(routing, "_route_topk_kernel", stub_kernel)
+    monkeypatch.setattr(
+        "b12x.moe._shared.routing_cute.supports_cute_route_topk",
+        lambda **_kwargs: False,
+    )
     monkeypatch.setattr(_preparation, "get_sm_version", lambda _ordinal: 120)
     monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
     query = _sample_query(num_tokens=17, ep_world_size=1, ep_layout="interleaved")

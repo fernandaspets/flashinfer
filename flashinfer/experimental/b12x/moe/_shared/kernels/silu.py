@@ -109,6 +109,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         csf_inline_scales: bool = False,
         materialized_fc1_cta_budget: int = 2,
         use_pdl: bool = False,
+        phase_pdl: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -149,6 +150,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             csf_inline_scales=csf_inline_scales,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
             use_pdl=use_pdl,
+            phase_pdl=phase_pdl,
         )
 
 
@@ -229,6 +231,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        use_pdl: bool = False,
+        phase_pdl: bool = False,
     ):
         activation = SWIGLUOAI_UNINTERLEAVE
         super().__init__(
@@ -256,6 +260,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
                 activation, swiglu_alpha
             ),
             swiglu_beta=normalize_swiglu_beta_for_activation(activation, swiglu_beta),
+            use_pdl=use_pdl,
+            phase_pdl=phase_pdl,
         )
 
 

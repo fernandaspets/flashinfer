@@ -538,7 +538,7 @@ def _get_compiled_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.mxfp8_quant_cute",
-                5,
+                6,
                 cache_key,
             ),
         )
@@ -625,6 +625,7 @@ def quantize_mxfp8_rows_cute(
     expected_m: int | None = None,
     min_amax: float = 0.0,
     physical_k: int | None = None,
+    release_dependents: bool = False,
 ) -> None:
     """Quantize contiguous BF16 rows into dense-GEMM MXFP8 layouts.
 
@@ -657,6 +658,7 @@ def quantize_mxfp8_rows_cute(
         threads,
         value_order,
         min_amax,
+        release_dependents=release_dependents,
         write_scale_rows=scale_rows is not None,
         device_ordinal=source.device.index,
     )(
