@@ -4437,6 +4437,7 @@ class DenseGemmKernel:
                                         cutlass.Float8E8M0FNU
                                     )
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.fused_quant_a):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         row_local = lane // Int32(4)
@@ -4607,6 +4608,7 @@ class DenseGemmKernel:
                                 )
                             ] = cutlass.Uint8(scale_byte).bitcast(cutlass.Float8E8M0FNU)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.a_bf16_fused):
                         # MX-FP6 fused activation quantization (m=1 decode):
                         # quantize this K-tile's 32-element blocks from the
@@ -4698,6 +4700,7 @@ class DenseGemmKernel:
                                 )
 
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.use_m1_non_tma_a):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         for a_iter in cutlass.range_constexpr(
@@ -4723,6 +4726,8 @@ class DenseGemmKernel:
                                         tile_coord_mnl[2],
                                     )
                                 ]
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.direct_m1_wo_a_inputs):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         a_offset = tile_coord_mnl[2] * Int32(
@@ -5079,6 +5084,7 @@ class DenseGemmKernel:
                             st_shared_u16(sfa_smem_addr, sfa_pair)
                             st_shared_u16(sfb_smem_addr, sfb_pair)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     elif cutlass.const_expr(self.direct_sfa_prefix):
                         lane = Int32(tidx % self.num_threads_per_warp)
                         scale_k_tiles = (
@@ -5142,6 +5148,7 @@ class DenseGemmKernel:
                                     )
                                 ]
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                     else:
                         cute.copy(
                             tma_atom_sfa,
