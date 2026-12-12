@@ -3644,15 +3644,21 @@ def _heuristic_moe_decode_config(
                 #   wins M>=2048 (routed_rows > 64 * E).
                 # - Prequantized MXFP8 input (post-A2A or single-rank): tm=128
                 #   beats tm=64 once both per-expert density (routed_rows >= 32 * E)
-                #   and total routed volume (routed_rows >= 3072, >=24 M128 tiles)
-                #   saturate SM120. Measured across E={32,64,96,128} and
-                #   I={1024,1536,2048,2304} on RTX 5090 (uniform + Zipf):
-                #   without the 3072 floor, E=32 M=256 (routed_rows=1536,
-                #   rr/E=48) regresses +4.9% uniform / +23.3% Zipf at I=1024.
+                #   and total routed volume saturate SM120. Measured across
+                #   E={32,64,96,128}, I={1024,1536,2048,2304}, and intermediate
+                #   E={32,64} M={256,342..512} on RTX 5090 (uniform + Zipf):
+                #   - For I >= 1536 (e.g. 1536, 2048, 2304), tm=128 wins at
+                #     routed_rows >= 2048 (-3.1%..-9.2% E=64 Zipf, -6.7%..-12.9%
+                #     E=32 uniform across M=342..511), while M=256 (rr=1536)
+                #     still favors tm=64 (+1.3%..+5.9%).
+                #   - For I == 1024 (< 1536), smaller expert matrices stay L2-hot
+                #     and tm=64 wins through M=416 (rr=2496, +3.3%..+12.9%),
+                #     requiring the higher 3072 floor.
                 if query.prequantized_input:
+                    m128_floor = 2048 if query.intermediate_size >= 1536 else 3072
                     dynamic_tile_m = (
                         128
-                        if query.routed_rows >= max(32 * query.num_experts, 3072)
+                        if query.routed_rows >= max(32 * query.num_experts, m128_floor)
                         else 64
                     )
                 else:

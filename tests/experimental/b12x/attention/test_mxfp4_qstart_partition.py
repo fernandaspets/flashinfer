@@ -166,3 +166,161 @@ def test_qstart_max_groups_bound_tightness():
             )
             assert active == n_req + 2
             assert max_groups == active
+
+
+def _compile_real_warp_kernel_stepper():
+    """Compile the actual CUDA `_resolve_qstart_group_warp` source into a 32-lane CPU coroutine.
+
+    Rewrites only `cute.arch.shuffle_sync_up(...)` and `cute.arch.shuffle_sync(...)`
+    calls in the production function's AST into `yield` points so 32 simulated lanes
+    step lockstep through the exact production implementation on CPU, catching any
+    drift between `_resolve_qstart_group_warp` and the host reference.
+    """
+    import ast
+    import inspect
+    import textwrap
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer.mxfp4 import _resolve_qstart_group_warp
+
+    src = textwrap.dedent(inspect.getsource(_resolve_qstart_group_warp))
+    tree = ast.parse(src)
+    fn_def = tree.body[0]
+    assert isinstance(fn_def, ast.FunctionDef)
+    fn_def.decorator_list = []
+
+    class _YieldShuffles(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call):
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                "shuffle_sync_up",
+                "shuffle_sync",
+            ):
+                op = ast.Constant(value=node.func.attr)
+                val_arg = node.args[0]
+                if node.func.attr == "shuffle_sync_up":
+                    off_arg = (
+                        node.args[1]
+                        if len(node.args) > 1
+                        else next(
+                            kw.value for kw in node.keywords if kw.arg == "offset"
+                        )
+                    )
+                    return ast.Yield(
+                        value=ast.Tuple(elts=[op, val_arg, off_arg], ctx=ast.Load())
+                    )
+                src_arg = node.args[1]
+                return ast.Yield(
+                    value=ast.Tuple(elts=[op, val_arg, src_arg], ctx=ast.Load())
+                )
+            return node
+
+    tree = _YieldShuffles().visit(tree)
+    ast.fix_missing_locations(tree)
+
+    ns = {
+        "Int32": int,
+        "Int64": int,
+        "cutlass": SimpleNamespace(
+            Constexpr={int: int},
+            max=max,
+            min=min,
+            range_constexpr=range,
+        ),
+        "cute": SimpleNamespace(arch=SimpleNamespace()),
+    }
+    exec(compile(tree, "<_resolve_qstart_group_warp>", "exec"), ns)
+    warp_gen_fn = ns["_resolve_qstart_group_warp"]
+
+    def _run_32_lanes(
+        group: int, rows: int, query_start_loc: list[int], q_tile: int
+    ) -> tuple[int, int, int]:
+        n_req = max(len(query_start_loc) - 1, 0)
+        group_meta = [-999, -999, -999]
+        gens = [
+            warp_gen_fn(group, rows, query_start_loc, n_req, q_tile, lane, group_meta)
+            for lane in range(32)
+        ]
+        pending: list[tuple[str, int, int] | None] = [None] * 32
+        active = [True] * 32
+        send_vals: list[int | None] = [None] * 32
+        while any(active):
+            for lane in range(32):
+                if not active[lane]:
+                    continue
+                try:
+                    pending[lane] = gens[lane].send(send_vals[lane])
+                except StopIteration:
+                    active[lane] = False
+                    pending[lane] = None
+            if not any(active):
+                break
+            # All 32 lanes must hit the exact same warp shuffle collective together.
+            assert all(active), "warp divergence: subset of lanes exited before shuffle"
+            ops = {p[0] for p in pending if p is not None}
+            assert len(ops) == 1, f"warp shuffle mismatch across lanes: {ops}"
+            op = next(iter(ops))
+            vals = [p[1] for p in pending if p is not None]
+            args = [p[2] for p in pending if p is not None]
+            if op == "shuffle_sync_up":
+                assert len(set(args)) == 1
+                off = args[0]
+                send_vals = [
+                    vals[lane - off] if lane >= off else vals[lane]
+                    for lane in range(32)
+                ]
+            else:
+                assert op == "shuffle_sync"
+                send_vals = [vals[args[lane]] for lane in range(32)]
+        return group_meta[0], group_meta[1], group_meta[2]
+
+    return _run_32_lanes
+
+
+_REAL_WARP_KERNEL_STEPPER = _compile_real_warp_kernel_stepper()
+
+
+def test_qstart_real_cuda_source_32lane_lockstep_matches_reference():
+    """Execute the real `_resolve_qstart_group_warp` AST across 32 lockstep lanes on CPU."""
+    import inspect
+    import textwrap
+
+    from b12x.attention.dsa_indexer.hierarchical_fused import (
+        MultiQueryHierarchicalMXFP4,
+    )
+    from b12x.attention.dsa_indexer.mxfp4 import (
+        MultiQueryFusedMXFP4,
+        _qstart_max_groups,
+    )
+
+    cases = [
+        (0, [0]),
+        (8, [0]),
+        (8, [0, 0, 0]),
+        (80, [3, 16, 16, 25, 42, 61]),
+        (24, [0, 10, 5, 20]),
+        (30, [-5, 12, 4, 4, 35, 10, 40]),
+        (33, list(range(34))),
+        (129, list(range(130))),
+        (140, [5, 5, 6, 17, 11, 17, 17] + list(range(18, 95)) + [94, 120]),
+        (16, [0, 8, 16] + [16] * 70),
+    ]
+    for q_tile in (1, 4, 8):
+        for rows, q_starts in cases:
+            n_req = max(len(q_starts) - 1, 0)
+            max_groups = qstart_max_groups_host(rows, n_req, q_tile)
+            for g in range(max_groups + 2):
+                expected = resolve_qstart_group_host(g, rows, q_starts, q_tile)
+                got = _REAL_WARP_KERNEL_STEPPER(g, rows, q_starts, q_tile)
+                assert got == expected, (
+                    f"real CUDA AST drift at q_tile={q_tile} rows={rows} group={g}: "
+                    f"got {got} != expected {expected}"
+                )
+
+    max_src = textwrap.dedent(inspect.getsource(_qstart_max_groups))
+    assert "Int32(2)" in max_src
+    assert "q_tile - 1" in max_src
+    for cls in (MultiQueryFusedMXFP4, MultiQueryHierarchicalMXFP4):
+        src = textwrap.dedent(inspect.getsource(cls))
+        assert "_resolve_qstart_group_warp" in src
+        assert "group_rows" in src
