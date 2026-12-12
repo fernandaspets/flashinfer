@@ -228,7 +228,16 @@ def _resolve_aliased_layout(
 
 @dataclass(frozen=True)
 class EpDispatchResult:
-    """Contiguous rank-local + received remote token buffers ready for EP MoE."""
+    """Contiguous rank-local + received remote token buffers ready for EP MoE.
+
+    All tensor fields are views into the runtime's reusable scratch buffers
+    (and, when constructed with ``alias_from=...`` and ``alias_scratch=True``,
+    into the alias owner's scratch buffers). Callers must finish consuming an
+    ``EpDispatchResult`` before initiating the next round on the same runtime,
+    its alias owner, or any sibling alias; if the alias and owner have
+    different ``topk`` values, ``topk_ids`` and ``topk_weights`` are reshaped
+    flat views whose row strides do not align with the owner's rows.
+    """
 
     values: torch.Tensor
     scales: Optional[torch.Tensor]
@@ -258,9 +267,14 @@ class PCIeEpAllToAll:
     monotonic epoch ring, arrival counters, and (when ``alias_scratch=True``)
     compatible local scratch buffers with zero additional IPC allocation. The
     aliased runtime inherits the owner's bank stride and flag offsets so
-    non-overlapping interleaved rounds (e.g., main + speculative draft EP
+    strictly serialized interleaved rounds (e.g., main + speculative draft EP
     collectives) advance through the same flag ring with zero payload/flag
-    overlap or epoch collision.
+    overlap or epoch collision. Starting a round on an owner or sibling alias
+    while another member of the alias group has an open round (between
+    ``dispatch_start``/``combine_start`` and ``combine_wait``) fails closed
+    with ``RuntimeError``. When ``alias_scratch=True``, ``EpDispatchResult``
+    tensors are views into the owner's scratch storage and must be consumed
+    before the next owner or sibling-alias round begins.
     """
 
     def __init__(
@@ -333,6 +347,13 @@ class PCIeEpAllToAll:
             self._ipc = ipc if ipc is not None else CudaRTLibrary()
 
         self._alias_owner: Optional[PCIeEpAllToAll] = alias_owner
+        self._is_aliased: bool = alias_owner is not None
+        self._slab_bytes_owned: int = (
+            0 if alias_owner is not None else int(self.layout.total_slab_bytes)
+        )
+        self._active_round_owner: list[Optional[PCIeEpAllToAll]] = (
+            alias_owner._active_round_owner if alias_owner is not None else [None]
+        )
         self._closed = False
         self._ipc_imports_closed = alias_owner is not None
         self._ipc_exports_freed = alias_owner is not None
@@ -608,6 +629,8 @@ class PCIeEpAllToAll:
     @property
     def is_aliased(self) -> bool:
         """Whether this runtime borrows its IPC slab from another ``PCIeEpAllToAll``."""
+        if hasattr(self, "_is_aliased"):
+            return bool(self._is_aliased)
         return getattr(self, "_alias_owner", None) is not None
 
     def _is_closed(self) -> bool:
@@ -616,8 +639,32 @@ class PCIeEpAllToAll:
         owner = getattr(self, "_alias_owner", None)
         return owner is not None and owner._is_closed()
 
+    def _check_round_owner(self, op_name: str) -> None:
+        slot = getattr(self, "_active_round_owner", None)
+        if slot is None:
+            return
+        holder = slot[0]
+        if holder is not None and holder is not self:
+            raise RuntimeError(
+                f"PCIeEpAllToAll.{op_name}() cannot overlap with an in-flight round on "
+                "another runtime sharing the same aliased IPC slab; complete the active "
+                "round with combine_wait() or reset_state() first"
+            )
+
+    def _acquire_round_owner(self) -> None:
+        slot = getattr(self, "_active_round_owner", None)
+        if slot is not None:
+            slot[0] = self
+
+    def _release_round_owner(self) -> None:
+        slot = getattr(self, "_active_round_owner", None)
+        if slot is not None and slot[0] is self:
+            slot[0] = None
+
     @property
     def slab_bytes(self) -> int:
+        if hasattr(self, "_slab_bytes_owned"):
+            return int(self._slab_bytes_owned)
         if self.is_aliased:
             return 0
         return self.layout.total_slab_bytes
@@ -671,6 +718,9 @@ class PCIeEpAllToAll:
             self._ep_topk_weights.zero_()
             self._last_dispatch_m_loc = None
             self._last_dispatch_max_ep = None
+            slot = getattr(self, "_active_round_owner", None)
+            if slot is not None:
+                slot[0] = None
             alias_owner = getattr(self, "_alias_owner", None)
             if alias_owner is not None:
                 alias_owner._last_dispatch_m_loc = None
@@ -867,6 +917,7 @@ class PCIeEpAllToAll:
         """Plan deduplicated routes and push local tokens to peers on ``stream``."""
         if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("dispatch_start")
         if not isinstance(x, torch.Tensor) or x.ndim != 2:
             raise ValueError(
                 f"x must be a 2D tensor, got {type(x)!r} with shape {getattr(x, 'shape', None)}"
@@ -1023,6 +1074,7 @@ class PCIeEpAllToAll:
             )
         self._last_dispatch_m_loc = m_loc
         self._last_dispatch_max_ep = None
+        self._acquire_round_owner()
 
     def dispatch_wait(
         self,
@@ -1041,6 +1093,7 @@ class PCIeEpAllToAll:
         """
         if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("dispatch_wait")
         last_m = getattr(self, "_last_dispatch_m_loc", None)
         m_loc = self._resolve_m_loc(
             last_m
@@ -1203,6 +1256,7 @@ class PCIeEpAllToAll:
         """Push remote expert outputs back to their owning peers on ``stream``."""
         if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("combine_start")
         if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
             raise ValueError(
                 f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
@@ -1270,6 +1324,7 @@ class PCIeEpAllToAll:
                 Int32(push_grid),
                 cu_stream,
             )
+        self._acquire_round_owner()
 
     def combine_wait(
         self,
@@ -1285,6 +1340,7 @@ class PCIeEpAllToAll:
         """Wait for remote combine payloads and reduce local + remote (+ addend)."""
         if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("combine_wait")
         if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
             raise ValueError(
                 f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
@@ -1404,6 +1460,7 @@ class PCIeEpAllToAll:
                 Int32(wait_grid),
                 cu_stream,
             )
+        self._release_round_owner()
         return out
 
     def combine(
@@ -1535,6 +1592,7 @@ class PCIeEpAllToAll:
         if getattr(self, "_alias_owner", None) is not None:
             # Borrowed IPC slab: detach locally without unmapping or freeing
             # the owner's IPC handles or perturbing live owner traffic.
+            self._release_round_owner()
             self._closed = True
             self._ipc_imports_closed = True
             self._ipc_exports_freed = True

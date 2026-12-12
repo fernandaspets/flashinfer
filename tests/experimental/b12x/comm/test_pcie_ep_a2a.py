@@ -3789,11 +3789,18 @@ def test_pcie_ep_a2a_alias_close_and_reset_lifecycle(monkeypatch):
         e[1][2] == main._shared_slab.nbytes for e in ipc_events if e[0] == "memset"
     )
 
-    # Closing alias_first must NOT unmap or free main's IPC slab.
+    # Closing alias_first must NOT unmap or free main's IPC slab, and must keep
+    # alias accounting (is_aliased=True, slab_bytes=0) frozen across close().
     ipc_events.clear()
     alias_first.close()
     assert ipc_events == []
     assert alias_first._is_closed() is True
+    assert alias_first.is_aliased is True
+    assert alias_first.slab_bytes == 0
+    assert (
+        sum(r.slab_bytes for r in (main, alias_first, alias_second))
+        == main.layout.total_slab_bytes
+    )
     assert main._is_closed() is False
     assert main._owned_buffers != []
     with pytest.raises(RuntimeError, match="closed"):
@@ -3810,6 +3817,12 @@ def test_pcie_ep_a2a_alias_close_and_reset_lifecycle(monkeypatch):
     assert [e[0] for e in ipc_events] == ["unmap", "free"]
     assert main._is_closed() is True
     assert alias_second._is_closed() is True
+    assert alias_second.is_aliased is True
+    assert alias_second.slab_bytes == 0
+    assert (
+        sum(r.slab_bytes for r in (main, alias_first, alias_second))
+        == main.layout.total_slab_bytes
+    )
     with pytest.raises(RuntimeError, match="closed"):
         alias_second.reset_state()
     with pytest.raises(RuntimeError, match="closed"):
@@ -3822,12 +3835,262 @@ def test_pcie_ep_a2a_alias_close_and_reset_lifecycle(monkeypatch):
     ipc_events.clear()
     alias_second.close()
     assert ipc_events == []
+    assert alias_second.is_aliased is True
+    assert alias_second.slab_bytes == 0
 
 
-def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile():
-    """All 5 SM120 CuTe kernels compile cleanly (0 spills) for an aliased DSV41 C1024 draft layout."""
-    from dataclasses import replace
+def test_pcie_ep_a2a_alias_concurrent_round_guard_and_scratch_view_lifetime(
+    monkeypatch,
+):
+    """Overlapping rounds across owner/aliases fail closed; serialized handoff succeeds."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
 
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=2, rank=0)
+    noop = lambda *a, **kw: None  # noqa: E731
+    monkeypatch.setattr(mod, "_get_compiled_route_plan", lambda **kw: noop)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_push", lambda **kw: noop)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_wait", lambda **kw: noop)
+    monkeypatch.setattr(mod, "_get_compiled_combine_push", lambda **kw: noop)
+    monkeypatch.setattr(mod, "_get_compiled_combine_wait", lambda **kw: noop)
+    monkeypatch.setattr(mod, "require_min_compute_sms", noop)
+    monkeypatch.setattr(mod, "_resolve_cu_stream", lambda _s: 0)
+    monkeypatch.setattr(mod, "_is_current_stream_capturing", lambda _d: False)
+
+    fake_group = object()
+    dev = torch.device("cuda", 0)
+    main = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=32,
+        hidden_size=256,
+        local_experts=8,
+        topk=4,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        ipc=fake_ipc,
+    )
+    draft_a = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=16,
+        hidden_size=256,
+        local_experts=4,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        alias_from=main,
+        alias_scratch=True,
+    )
+    draft_b = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=16,
+        hidden_size=256,
+        local_experts=4,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        alias_from=main,
+        alias_scratch=False,
+    )
+    for rt in (main, draft_a, draft_b):
+        rt.device = torch.device("cpu")
+
+    x_main = torch.zeros((8, 256), dtype=torch.bfloat16)
+    ids_main = torch.zeros((8, 4), dtype=torch.int32)
+    w_main = torch.ones((8, 4), dtype=torch.float32)
+    ep_main = torch.zeros((16, 256), dtype=torch.bfloat16)
+    out_main = torch.zeros((8, 256), dtype=torch.bfloat16)
+
+    x_draft = torch.zeros((4, 256), dtype=torch.bfloat16)
+    ids_draft = torch.zeros((4, 2), dtype=torch.int32)
+    w_draft = torch.ones((4, 2), dtype=torch.float32)
+    ep_draft = torch.zeros((8, 256), dtype=torch.bfloat16)
+    out_draft = torch.zeros((4, 256), dtype=torch.bfloat16)
+
+    # Start main round: aliases must fail closed on every entry point until combine_wait().
+    main.dispatch_start(x_main, ids_main, w_main)
+    main_disp = main.dispatch_wait()
+    for alias in (draft_a, draft_b):
+        with pytest.raises(
+            RuntimeError, match="cannot overlap with an in-flight round"
+        ):
+            alias.dispatch_start(x_draft, ids_draft, w_draft)
+        with pytest.raises(
+            RuntimeError, match="cannot overlap with an in-flight round"
+        ):
+            alias.dispatch_wait()
+        with pytest.raises(
+            RuntimeError, match="cannot overlap with an in-flight round"
+        ):
+            alias.combine_start(ep_draft)
+        with pytest.raises(
+            RuntimeError, match="cannot overlap with an in-flight round"
+        ):
+            alias.combine_wait(ep_draft, out=out_draft)
+
+    main.combine_start(ep_main)
+    main.combine_wait(ep_main, out=out_main)
+
+    # After main finishes, draft_a can start; main and sibling draft_b fail closed.
+    draft_a.dispatch_start(x_draft, ids_draft, w_draft)
+    draft_a_disp = draft_a.dispatch_wait()
+    # alias_scratch=True returns views into main's scratch buffers.
+    assert draft_a_disp.values.data_ptr() == main_disp.values.data_ptr()
+    assert draft_a_disp.topk_ids.data_ptr() == main_disp.topk_ids.data_ptr()
+    with pytest.raises(RuntimeError, match="cannot overlap with an in-flight round"):
+        main.dispatch_start(x_main, ids_main, w_main)
+    with pytest.raises(RuntimeError, match="cannot overlap with an in-flight round"):
+        draft_b.dispatch_start(x_draft, ids_draft, w_draft)
+
+    # reset_state() also clears an interrupted round's guard cleanly.
+    draft_a.reset_state()
+    draft_b.dispatch_start(x_draft, ids_draft, w_draft)
+    draft_b_disp = draft_b.dispatch_wait()
+    # alias_scratch=False keeps private scratch storage distinct from main.
+    assert draft_b_disp.values.data_ptr() != main_disp.values.data_ptr()
+    assert draft_b_disp.topk_ids.data_ptr() != main_disp.topk_ids.data_ptr()
+    draft_b.combine_start(ep_draft)
+    draft_b.combine_wait(ep_draft, out=out_draft)
+
+
+def test_pcie_ep_a2a_alias_partial_scratch_fallback_and_device_mismatch(monkeypatch):
+    """Oversized alias scratch falls back per-buffer to private allocations; device mismatch never aliases."""
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll, _alias_or_alloc_tensor
+
+    # Direct check of _alias_or_alloc_tensor device guard (src.device != expected_src_device).
+    src_cpu = torch.zeros((64,), dtype=torch.int32, device="cpu")
+    buf, aliased = _alias_or_alloc_tensor(
+        src_cpu,
+        (32,),
+        dtype=torch.int32,
+        device=torch.device("cpu"),
+        expected_src_device=torch.device("cuda", 0),
+    )
+    assert aliased is False
+    assert buf.data_ptr() != src_cpu.data_ptr()
+
+    # Construct owner (mlt=64, topk=2 -> route_words=4, meta=1024) and alias
+    # (mlt=48, topk=8 -> route_words=8, so _send_route_meta needs 4*48*8=1536 > 1024
+    # AND _ep_topk_ids needs 192*8=1536 > owner 256*2=512), while IPC slab and _ep_values fit.
+    fake_ipc, alloc_calls, _, _ = _patch_cpu_ep_runtime_init(
+        monkeypatch, world_size=4, rank=0
+    )
+    fake_group = object()
+    dev = torch.device("cuda", 0)
+    owner = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=64,
+        hidden_size=512,
+        local_experts=16,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        ipc=fake_ipc,
+    )
+    alias = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=48,
+        hidden_size=512,
+        local_experts=16,
+        topk=8,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        alias_from=owner,
+        alias_scratch=True,
+    )
+    assert len(alloc_calls) == 1
+    assert alias.is_aliased is True
+    assert alias.slab_bytes == 0
+    # Compatible buffers still alias owner storage.
+    assert alias._ep_values.data_ptr() == owner._ep_values.data_ptr()
+    assert alias._send_peer_slot.data_ptr() == owner._send_peer_slot.data_ptr()
+    # Larger buffers fall back cleanly to private allocations and register in zero_ranges().
+    assert alias._send_route_meta.data_ptr() != owner._send_route_meta.data_ptr()
+    assert alias._ep_topk_ids.data_ptr() != owner._ep_topk_ids.data_ptr()
+    assert alias._ep_topk_weights.data_ptr() != owner._ep_topk_weights.data_ptr()
+    alias_zero_ptrs = {addr for addr, _ in alias.zero_ranges()}
+    assert alias._send_route_meta.data_ptr() in alias_zero_ptrs
+    assert alias._ep_topk_weights.data_ptr() in alias_zero_ptrs
+    assert alias._ep_values.data_ptr() not in alias_zero_ptrs
+
+
+def test_pcie_ep_a2a_alias_real_collective_contract_rejects_peer_mismatch(monkeypatch):
+    """Real _require_collective_contract rejects asymmetric aliased vs standalone peer setups."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie import pcie_oneshot
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
+
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=2, rank=0)
+    # Restore real _require_collective_contract and simulate rank 1 passing standalone contract.
+    monkeypatch.setattr(
+        mod, "_require_collective_contract", pcie_oneshot._require_collective_contract
+    )
+    peer_contracts: list[object] = []
+
+    def _fake_broadcast_gather(payload, group):
+        if peer_contracts:
+            return [payload, peer_contracts[0]]
+        return [payload, payload]
+
+    monkeypatch.setattr(
+        pcie_oneshot, "_broadcast_gather_object", _fake_broadcast_gather
+    )
+
+    fake_group = object()
+    dev = torch.device("cuda", 0)
+    main = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=64,
+        hidden_size=256,
+        local_experts=8,
+        topk=4,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        ipc=fake_ipc,
+    )
+
+    # Peer rank 1 has the standalone (unaliased) contract for the exact same draft shape.
+    standalone_peer_contract = (
+        "pcie_ep_a2a",
+        2,
+        32,
+        256,
+        4,
+        2,
+        "mxfp8",
+        "mxfp8",
+        "interleaved",
+        2,
+    )
+    peer_contracts.append(standalone_peer_contract)
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        PCIeEpAllToAll(
+            fake_group,
+            dev,
+            max_local_tokens=32,
+            hidden_size=256,
+            local_experts=4,
+            topk=2,
+            dispatch_codec="mxfp8",
+            combine_codec="mxfp8",
+            num_banks=2,
+            alias_from=main,
+        )
+
+
+def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
+    """All 5 SM120 CuTe kernels compile cleanly (0 spills) for the constructor's aliased DSV41 C1024 draft layout."""
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
     from b12x._lib.utils.pointers import make_ptr
@@ -3839,17 +4102,37 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile():
         _EpDispatchWaitUnpackLaunch,
         _EpRoutePlanLaunch,
     )
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
     from cutlass.cutlass_dsl import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
-    main_lay = EpSlabLayout.build(
-        world_size=4,
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=4, rank=0)
+    fake_group = object()
+    dev = torch.device("cuda", 0)
+    main = PCIeEpAllToAll(
+        fake_group,
+        dev,
         max_local_tokens=4096,
         hidden_size=5120,
+        local_experts=96,
         topk=6,
         dispatch_codec="mxfp8",
         combine_codec="mxfp8",
         num_banks=4,
+        ipc=fake_ipc,
     )
+    draft = PCIeEpAllToAll(
+        fake_group,
+        dev,
+        max_local_tokens=1024,
+        hidden_size=5120,
+        local_experts=16,
+        topk=3,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=4,
+        alias_from=main,
+    )
+    main_lay = main.layout
     draft_own = EpSlabLayout.build(
         world_size=4,
         max_local_tokens=1024,
@@ -3859,16 +4142,8 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile():
         combine_codec="mxfp8",
         num_banks=4,
     )
-    draft_aliased = replace(
-        draft_own,
-        dispatch_recv_offset=main_lay.dispatch_recv_offset,
-        combine_recv_offset=main_lay.combine_recv_offset,
-        dispatch_flags_offset=main_lay.dispatch_flags_offset,
-        combine_flags_offset=main_lay.combine_flags_offset,
-        bank_stride_bytes=main_lay.bank_stride_bytes,
-        total_slab_bytes=main_lay.total_slab_bytes,
-    )
-    # Cache key isolation: aliased layout hashes distinctly from both main and standalone draft.
+    draft_aliased = draft.layout
+    # Cache key isolation: constructor's aliased layout hashes distinctly from both main and standalone draft.
     assert len({main_lay, draft_own, draft_aliased}) == 3
 
     cu = cuda.CUstream(0)
