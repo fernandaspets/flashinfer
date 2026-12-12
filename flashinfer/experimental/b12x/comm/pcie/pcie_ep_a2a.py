@@ -252,6 +252,15 @@ class EpDispatchResult:
     overflow_tokens: Optional[torch.Tensor] = None
 
 
+@dataclass
+class _AliasRoundGuard:
+    """Shared in-flight round lockstep state across an IPC-slab owner and its aliases."""
+
+    owner: Optional["PCIeEpAllToAll"] = None
+    open_rounds: int = 0
+    dispatch_pending_combine: int = 0
+
+
 class PCIeEpAllToAll:
     """Zero-sync PCIe P2P token-deduplicated EP All-to-All runtime.
 
@@ -260,8 +269,8 @@ class PCIeEpAllToAll:
     time per rank; multi-bank slabs permit cross-rank arrival skew, not
     overlapping ``dispatch_start(N+1)`` before ``combine_wait(N)`` completes on
     the same instance. After any mid-round failure once ``*_start`` has run, all
-    ranks must call collective ``reset_state()`` or ``close()`` before issuing
-    further rounds.
+    ranks must call collective ``reset_state()`` on the active runtime (or
+    ``close()``) before issuing further rounds.
 
     Passing ``alias_from=<owner>`` borrows an existing runtime's IPC slab,
     monotonic epoch ring, arrival counters, and (when ``alias_scratch=True``)
@@ -269,12 +278,13 @@ class PCIeEpAllToAll:
     aliased runtime inherits the owner's bank stride and flag offsets so
     strictly serialized interleaved rounds (e.g., main + speculative draft EP
     collectives) advance through the same flag ring with zero payload/flag
-    overlap or epoch collision. Starting a round on an owner or sibling alias
-    while another member of the alias group has an open round (between
-    ``dispatch_start``/``combine_start`` and ``combine_wait``) fails closed
-    with ``RuntimeError``. When ``alias_scratch=True``, ``EpDispatchResult``
-    tensors are views into the owner's scratch storage and must be consumed
-    before the next owner or sibling-alias round begins.
+    overlap or epoch collision. Starting a round or calling ``reset_state()`` on
+    an owner or sibling alias while another member of the alias group has an
+    open round (between ``dispatch_start``/``combine_start`` and
+    ``combine_wait``) fails closed with ``RuntimeError``. When
+    ``alias_scratch=True``, ``EpDispatchResult`` tensors are views into the
+    owner's scratch storage and must be consumed before the next owner or
+    sibling-alias round begins.
     """
 
     def __init__(
@@ -351,8 +361,8 @@ class PCIeEpAllToAll:
         self._slab_bytes_owned: int = (
             0 if alias_owner is not None else int(self.layout.total_slab_bytes)
         )
-        self._active_round_owner: list[Optional[PCIeEpAllToAll]] = (
-            alias_owner._active_round_owner if alias_owner is not None else [None]
+        self._round_guard: _AliasRoundGuard = (
+            alias_owner._round_guard if alias_owner is not None else _AliasRoundGuard()
         )
         self._closed = False
         self._ipc_imports_closed = alias_owner is not None
@@ -639,34 +649,70 @@ class PCIeEpAllToAll:
         owner = getattr(self, "_alias_owner", None)
         return owner is not None and owner._is_closed()
 
+    def _describe_runtime(self) -> str:
+        role = "alias" if self.is_aliased else "owner"
+        layout = getattr(self, "layout", None)
+        if layout is not None:
+            return (
+                f"{role} id={id(self):#x} "
+                f"(max_local_tokens={layout.max_local_tokens}, topk={layout.topk})"
+            )
+        return f"{role} id={id(self):#x}"
+
     def _check_round_owner(self, op_name: str) -> None:
-        slot = getattr(self, "_active_round_owner", None)
-        if slot is None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is None:
             return
-        holder = slot[0]
+        holder = guard.owner
         if holder is not None and holder is not self:
             raise RuntimeError(
-                f"PCIeEpAllToAll.{op_name}() cannot overlap with an in-flight round on "
-                "another runtime sharing the same aliased IPC slab; complete the active "
-                "round with combine_wait() or reset_state() first"
+                f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                f"overlap with {guard.open_rounds} in-flight round(s) held by "
+                f"{holder._describe_runtime()} sharing the same aliased IPC slab; "
+                "complete the active round on that holder with combine_wait() or "
+                "recover it with reset_state() first"
             )
 
-    def _acquire_round_owner(self) -> None:
-        slot = getattr(self, "_active_round_owner", None)
-        if slot is not None:
-            slot[0] = self
+    def _acquire_round_owner(self, *, is_dispatch: bool) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is None:
+            return
+        guard.owner = self
+        if is_dispatch:
+            guard.open_rounds += 1
+            guard.dispatch_pending_combine += 1
+        elif guard.dispatch_pending_combine > 0:
+            guard.dispatch_pending_combine -= 1
+        else:
+            guard.open_rounds += 1
 
     def _release_round_owner(self) -> None:
-        slot = getattr(self, "_active_round_owner", None)
-        if slot is not None and slot[0] is self:
-            slot[0] = None
+        guard = getattr(self, "_round_guard", None)
+        if guard is None or guard.owner is not self:
+            return
+        if guard.open_rounds > 1:
+            guard.open_rounds -= 1
+        else:
+            guard.owner = None
+            guard.open_rounds = 0
+            guard.dispatch_pending_combine = 0
+
+    def _clear_round_owner(self) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is not None and guard.owner is self:
+            guard.owner = None
+            guard.open_rounds = 0
+            guard.dispatch_pending_combine = 0
 
     @property
     def slab_bytes(self) -> int:
-        if hasattr(self, "_slab_bytes_owned"):
-            return int(self._slab_bytes_owned)
+        """Live IPC slab bytes owned by this runtime (0 for aliases or after export free)."""
         if self.is_aliased:
             return 0
+        if getattr(self, "_ipc_exports_freed", False):
+            return 0
+        if hasattr(self, "_slab_bytes_owned"):
+            return int(self._slab_bytes_owned)
         return self.layout.total_slab_bytes
 
     def reset_state(self) -> None:
@@ -675,6 +721,11 @@ class PCIeEpAllToAll:
         Synchronizes the device and runs distributed barriers before and after
         zeroing so in-flight BAR1 writes drain first and no peer can publish
         ``gen=1`` before every rank's IPC slab is cleared.
+
+        When used with ``alias_from``, ``reset_state()`` is only legal when the
+        alias group is quiescent or when called on the runtime holding an
+        interrupted round for recovery; calling it on a different member while
+        another runtime holds an active round fails closed with ``RuntimeError``.
         """
         if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
@@ -683,6 +734,7 @@ class PCIeEpAllToAll:
             raise RuntimeError(
                 "PCIeEpAllToAll.reset_state() cannot be called during CUDA graph capture"
             )
+        self._check_round_owner("reset_state")
         group = getattr(self, "group", None)
         if (
             group is None
@@ -718,9 +770,7 @@ class PCIeEpAllToAll:
             self._ep_topk_weights.zero_()
             self._last_dispatch_m_loc = None
             self._last_dispatch_max_ep = None
-            slot = getattr(self, "_active_round_owner", None)
-            if slot is not None:
-                slot[0] = None
+            self._clear_round_owner()
             alias_owner = getattr(self, "_alias_owner", None)
             if alias_owner is not None:
                 alias_owner._last_dispatch_m_loc = None
@@ -1074,7 +1124,7 @@ class PCIeEpAllToAll:
             )
         self._last_dispatch_m_loc = m_loc
         self._last_dispatch_max_ep = None
-        self._acquire_round_owner()
+        self._acquire_round_owner(is_dispatch=True)
 
     def dispatch_wait(
         self,
@@ -1324,7 +1374,7 @@ class PCIeEpAllToAll:
                 Int32(push_grid),
                 cu_stream,
             )
-        self._acquire_round_owner()
+        self._acquire_round_owner(is_dispatch=False)
 
     def combine_wait(
         self,
@@ -1592,7 +1642,7 @@ class PCIeEpAllToAll:
         if getattr(self, "_alias_owner", None) is not None:
             # Borrowed IPC slab: detach locally without unmapping or freeing
             # the owner's IPC handles or perturbing live owner traffic.
-            self._release_round_owner()
+            self._clear_round_owner()
             self._closed = True
             self._ipc_imports_closed = True
             self._ipc_exports_freed = True

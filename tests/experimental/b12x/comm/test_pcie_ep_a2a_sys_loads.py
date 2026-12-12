@@ -11,13 +11,16 @@ plain weak L1-cached ``ld.global`` loads.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
+import pytest
 from cutlass.cutlass_dsl import BFloat16, Float32, Int32, Uint8, Uint32
 
 from b12x._lib.utils.pointers import make_ptr
@@ -28,7 +31,38 @@ from b12x.comm.pcie._ep_a2a_cute import (
 )
 
 
+def _resolve_ptxas() -> str | None:
+    """Locate ptxas from PATH, CUDA_HOME / /usr/local/cuda, or Triton's bundled toolchain."""
+    found = shutil.which("ptxas")
+    if found:
+        return found
+    candidates: list[Path] = []
+    cuda_home = os.environ.get("CUDA_HOME")
+    if cuda_home:
+        candidates.append(Path(cuda_home) / "bin" / "ptxas")
+    candidates.append(Path("/usr/local/cuda/bin/ptxas"))
+    try:
+        import triton
+
+        candidates.append(
+            Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas"
+        )
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
+    ptxas = _resolve_ptxas()
+    if ptxas is None:
+        pytest.skip("ptxas not available")
     with tempfile.TemporaryDirectory(prefix="ep_a2a_sys_ptx_") as tmpdir:
         ptx_dir = Path(tmpdir)
         cute.compile(
@@ -42,7 +76,7 @@ def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
         for ptx_file in ptx_files:
             cubin = ptx_file.with_suffix(".cubin")
             proc = subprocess.run(
-                ["ptxas", "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
+                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
                 capture_output=True,
                 text=True,
                 check=True,
