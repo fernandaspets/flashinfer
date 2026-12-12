@@ -137,8 +137,8 @@ def test_push_compile_disk_key_includes_threads(monkeypatch):
         cp_threads, cp_spec = recorded["comm.pcie_ep_combine_push"]
         assert dp_threads == 320
         assert cp_threads == 320
-        assert dp_spec.version == 6
-        assert cp_spec.version == 7
+        assert dp_spec.version == 7
+        assert cp_spec.version == 8
         assert any(f.value == 320 for f in dp_spec.fields)
         assert any(f.value == 320 for f in cp_spec.fields)
     finally:
