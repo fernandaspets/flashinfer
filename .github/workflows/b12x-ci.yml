@@ -67,30 +67,79 @@ jobs:
             flashinfer/experimental/b12x \
             tests/experimental/b12x
 
-      - name: Check ruff lint and formatting on PR-changed Python files
+      - name: Resolve PR-changed Python files
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          base_sha="${{ github.event.pull_request.base.sha }}"
-          if git rev-parse --verify -q HEAD^2 >/dev/null; then
-            base_ref="HEAD^1"
-          elif [[ -n "${base_sha}" ]] && git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-            base_ref="${base_sha}"
-          else
-            fetch_args=(fetch --no-tags --depth=1 origin "${base_sha}")
+          list_file="${RUNNER_TEMP:-/tmp}/b12x-changed-py.zlist"
+          rm -f "${list_file}"
+
+          git_fetch() {
             if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+              local auth_b64
               auth_b64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
-              git -c "http.extraheader=Authorization: Basic ${auth_b64}" "${fetch_args[@]}"
+              git -c "http.extraheader=Authorization: Basic ${auth_b64}" fetch --no-tags "$@"
             else
-              git "${fetch_args[@]}"
+              git fetch --no-tags "$@"
             fi
-            base_ref="FETCH_HEAD"
+          }
+
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="$(git rev-parse HEAD)"
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            diff_base="HEAD^1"
+            echo "Resolved PR diff base via merge parent: ${diff_base}"
+          else
+            if [[ -z "${base_sha}" ]]; then
+              echo "ERROR: pull_request.base.sha is empty and HEAD is not a merge commit." >&2
+              exit 1
+            fi
+            if git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              echo "PR base commit ${base_sha} already present locally."
+            else
+              echo "Fetching missing PR base commit ${base_sha} from origin (depth=1)."
+              git_fetch --depth=1 origin "${base_sha}"
+            fi
+
+            diff_base=""
+            for attempt in 1 2 3 4 5 6 7 8; do
+              if diff_base="$(git merge-base "${base_sha}" HEAD 2>/dev/null)"; then
+                break
+              fi
+              if [[ "$(git rev-parse --is-shallow-repository)" != "true" ]]; then
+                break
+              fi
+              echo "No merge-base yet (attempt ${attempt}); deepening shallow history (+64 commits)."
+              git_fetch --deepen=64 origin "${head_sha}" "${base_sha}"
+            done
+            if [[ -z "${diff_base}" && "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+              echo "Unshallowing history to locate PR merge-base."
+              git_fetch --unshallow origin "${head_sha}" "${base_sha}" || git_fetch --unshallow origin
+              diff_base="$(git merge-base "${base_sha}" HEAD)"
+            fi
+            if [[ -z "${diff_base}" ]]; then
+              echo "ERROR: could not determine merge-base between ${base_sha} and HEAD." >&2
+              exit 1
+            fi
+            echo "Resolved PR diff merge-base: ${diff_base} (base_sha=${base_sha})"
           fi
-          mapfile -d '' -t changed_py < <(
-            git diff -z --name-only --diff-filter=ACMR "${base_ref}" HEAD -- '*.py' '*.pyi'
-          )
+
+          # Capture git diff exit status directly; process substitution with mapfile hides errors.
+          git diff -z --name-only --diff-filter=ACMR "${diff_base}" HEAD -- '*.py' '*.pyi' > "${list_file}"
+
+      - name: Check ruff lint and formatting on PR-changed Python files
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          list_file="${RUNNER_TEMP:-/tmp}/b12x-changed-py.zlist"
+          if [[ ! -f "${list_file}" ]]; then
+            echo "ERROR: changed-file list ${list_file} was not produced." >&2
+            exit 1
+          fi
+          mapfile -d '' -t changed_py < "${list_file}"
+          rm -f "${list_file}"
           if (( ${#changed_py[@]} == 0 )); then
             echo "No added or modified Python files in this pull request."
             exit 0
