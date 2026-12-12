@@ -168,7 +168,7 @@ def test_qstart_max_groups_bound_tightness():
             assert max_groups == active
 
 
-def _compile_real_warp_kernel_stepper():
+def _compile_real_warp_kernel_stepper(target_fn=None):
     """Compile the actual CUDA `_resolve_qstart_group_warp` source into a 32-lane CPU coroutine.
 
     Rewrites only `cute.arch.shuffle_sync_up(...)` and `cute.arch.shuffle_sync(...)`
@@ -181,21 +181,29 @@ def _compile_real_warp_kernel_stepper():
     import textwrap
     from types import SimpleNamespace
 
-    from b12x.attention.dsa_indexer.mxfp4 import _resolve_qstart_group_warp
+    if target_fn is None:
+        from b12x.attention.dsa_indexer.mxfp4 import (
+            _resolve_qstart_group_warp as target_fn,
+        )
 
-    src = textwrap.dedent(inspect.getsource(_resolve_qstart_group_warp))
+    src = textwrap.dedent(inspect.getsource(target_fn))
     tree = ast.parse(src)
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef)
     fn_def.decorator_list = []
 
     class _YieldShuffles(ast.NodeTransformer):
+        def __init__(self):
+            super().__init__()
+            self.rewrites = 0
+
         def visit_Call(self, node: ast.Call):
             self.generic_visit(node)
             if isinstance(node.func, ast.Attribute) and node.func.attr in (
                 "shuffle_sync_up",
                 "shuffle_sync",
             ):
+                self.rewrites += 1
                 op = ast.Constant(value=node.func.attr)
                 val_arg = node.args[0]
                 if node.func.attr == "shuffle_sync_up":
@@ -215,7 +223,12 @@ def _compile_real_warp_kernel_stepper():
                 )
             return node
 
-    tree = _YieldShuffles().visit(tree)
+    transformer = _YieldShuffles()
+    tree = transformer.visit(tree)
+    assert transformer.rewrites > 0, (
+        f"{fn_def.name} AST rewrite found no cute.arch.shuffle_sync* calls; "
+        "update _compile_real_warp_kernel_stepper to match refactored warp collectives"
+    )
     ast.fix_missing_locations(tree)
 
     ns = {
@@ -229,8 +242,8 @@ def _compile_real_warp_kernel_stepper():
         ),
         "cute": SimpleNamespace(arch=SimpleNamespace()),
     }
-    exec(compile(tree, "<_resolve_qstart_group_warp>", "exec"), ns)
-    warp_gen_fn = ns["_resolve_qstart_group_warp"]
+    exec(compile(tree, f"<{fn_def.name}>", "exec"), ns)
+    warp_gen_fn = ns[fn_def.name]
 
     def _run_32_lanes(
         group: int, rows: int, query_start_loc: list[int], q_tile: int
@@ -324,3 +337,15 @@ def test_qstart_real_cuda_source_32lane_lockstep_matches_reference():
         src = textwrap.dedent(inspect.getsource(cls))
         assert "_resolve_qstart_group_warp" in src
         assert "group_rows" in src
+
+
+def test_qstart_warp_stepper_asserts_nonzero_ast_rewrites():
+    """Fail clearly if warp shuffles are refactored out of the target function."""
+
+    def _no_shuffles(group, rows, query_start_loc, n_req, q_tile, lane, group_meta):
+        group_meta[0] = 0
+        group_meta[1] = 0
+        group_meta[2] = 0
+
+    with pytest.raises(AssertionError, match="no cute.arch.shuffle_sync"):
+        _compile_real_warp_kernel_stepper(_no_shuffles)
