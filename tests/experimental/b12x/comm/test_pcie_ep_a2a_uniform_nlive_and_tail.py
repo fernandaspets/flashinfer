@@ -14,12 +14,7 @@ Verifies two hardening properties in PCIeEpAllToAll CuTe kernels:
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import subprocess
-import tempfile
-from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -46,68 +41,16 @@ from b12x.comm.pcie.pcie_ep_a2a import (
     _resolve_default_ctas,
 )
 
-
-def _resolve_ptxas() -> str | None:
-    """Locate ptxas from PATH, CUDA_HOME / /usr/local/cuda, or Triton's bundled toolchain."""
-    found = shutil.which("ptxas")
-    if found:
-        return found
-    candidates: list[Path] = []
-    cuda_home = os.environ.get("CUDA_HOME")
-    if cuda_home:
-        candidates.append(Path(cuda_home) / "bin" / "ptxas")
-    candidates.append(Path("/usr/local/cuda/bin/ptxas"))
-    try:
-        import triton
-
-        candidates.append(
-            Path(triton.__file__).resolve().parent
-            / "backends"
-            / "nvidia"
-            / "bin"
-            / "ptxas"
-        )
-    except Exception:
-        pass
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+from ._ptxas_helpers import compile_and_ptxas_check
 
 
 def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
-    ptxas = _resolve_ptxas()
-    if ptxas is None:
-        pytest.skip("ptxas not available")
-    with tempfile.TemporaryDirectory(prefix="ep_a2a_nlive_ptx_") as tmpdir:
-        ptx_dir = Path(tmpdir)
-        cute.compile(
-            launcher,
-            *args,
-            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
-        )
-        ptx_files = sorted(ptx_dir.glob("*.ptx"))
-        assert ptx_files, f"no PTX emitted for {launcher}"
-        ptx_text = "\n".join(p.read_text() for p in ptx_files)
-        for ptx_file in ptx_files:
-            cubin = ptx_file.with_suffix(".cubin")
-            proc = subprocess.run(
-                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            stats = proc.stderr + proc.stdout
-            m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", stats)
-            m_spill_st = re.search(r"(\d+)\s+bytes\s+spill\s+stores", stats)
-            m_spill_ld = re.search(r"(\d+)\s+bytes\s+spill\s+loads", stats)
-            m_regs = re.search(r"Used\s+(\d+)\s+registers", stats)
-            assert m_regs is not None, f"ptxas did not report registers: {stats}"
-            assert (int(m_stack.group(1)) if m_stack else 0) == 0, stats
-            assert (int(m_spill_st.group(1)) if m_spill_st else 0) == 0, stats
-            assert (int(m_spill_ld.group(1)) if m_spill_ld else 0) == 0, stats
-            assert int(m_regs.group(1)) <= max_regs, stats
-        return ptx_text
+    return compile_and_ptxas_check(
+        launcher,
+        *args,
+        max_regs=max_regs,
+        tmpdir_prefix="ep_a2a_nlive_ptx_",
+    )
 
 
 def _assert_single_thread_live_local_smem_broadcast(
