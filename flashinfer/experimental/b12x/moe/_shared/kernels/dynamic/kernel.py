@@ -1003,6 +1003,7 @@ class MoEDynamicKernelBackend:
                 store_pair_idx=bool(deterministic_output or raw_routes),
                 zero_scatter=bool(not deterministic_output and not raw_routes),
                 use_pdl=self.phase_pdl,
+                sort_experts_desc=bool(mma_tiler_mn[0] == 128),
             )
             if self.internal_prequant_fast_route
             else None
