@@ -60,7 +60,9 @@ from ._ep_a2a_cute import (
     _EpDispatchPushLaunch,
     _EpDispatchWaitUnpackLaunch,
     _EpRoutePlanLaunch,
+    _default_combine_push_threads,
     _default_combine_wait_threads,
+    _default_dispatch_push_threads,
     _default_dispatch_wait_threads,
 )
 from .pcie_oneshot import (
@@ -1312,14 +1314,15 @@ def _get_compiled_dispatch_push(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
     dev_idx = _resolve_device_index(device)
-    disk_key = ("pcie_ep_dispatch_push", layout, my_rank)
+    threads = _default_dispatch_push_threads(layout)
+    disk_key = ("pcie_ep_dispatch_push", layout, my_rank, threads)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
         cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_dispatch_push")
-    launcher = _EpDispatchPushLaunch(layout=layout, my_rank=my_rank)
+    launcher = _EpDispatchPushLaunch(layout=layout, my_rank=my_rank, threads=threads)
     with _cuda_device_context(device):
         compiled = b12x_compile(
             launcher,
@@ -1337,7 +1340,7 @@ def _get_compiled_dispatch_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_push", 5, disk_key
+                "comm.pcie_ep_dispatch_push", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1391,14 +1394,15 @@ def _get_compiled_combine_push(
     *, layout: EpSlabLayout, my_rank: int, device: torch.device
 ):
     dev_idx = _resolve_device_index(device)
-    disk_key = ("pcie_ep_combine_push", layout, my_rank)
+    threads = _default_combine_push_threads(layout)
+    disk_key = ("pcie_ep_combine_push", layout, my_rank, threads)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
         cached = _EP_A2A_CACHE.get(cache_key)
     if cached is not None:
         return cached
     raise_if_kernel_resolution_frozen("pcie_ep_combine_push")
-    launcher = _EpCombinePushLaunch(layout=layout, my_rank=my_rank)
+    launcher = _EpCombinePushLaunch(layout=layout, my_rank=my_rank, threads=threads)
     with _cuda_device_context(device):
         compiled = b12x_compile(
             launcher,
@@ -1412,7 +1416,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 6, disk_key
+                "comm.pcie_ep_combine_push", 7, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
