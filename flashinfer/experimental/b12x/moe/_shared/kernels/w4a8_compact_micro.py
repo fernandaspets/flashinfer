@@ -15,7 +15,7 @@ from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.w4a8_compact_projection import (
     W4A8CompactCoalesceRoutesKernel,
@@ -47,7 +47,7 @@ def _align_up(x: int, alignment: int = _ALIGN) -> int:
 def _coalesced_eligible(max_tokens: int, num_topk: int, fc1_tile_n: int = 128) -> bool:
     return (
         int(fc1_tile_n) in (64, 128)
-        and 2 <= int(max_tokens) <= _COALESCED_MAX_TOKENS
+        and 1 <= int(max_tokens) <= _COALESCED_MAX_TOKENS
         and int(max_tokens) * int(num_topk) <= _COALESCED_MAX_PAIRS
     )
 
@@ -168,6 +168,8 @@ class _DirectW4A8CompactLaunch:
         # (coalesce -> FC1 -> FC2 -> topk_sum). The non-coalesced path dispatches
         # materialized phase-2 kernels that keep standard launch ordering.
         self.use_pdl = bool(use_pdl) and self.coalesced
+        self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = self.n64_tail or (self.n >= 1024 and self.n % 128 == 0)
         if self.coalesced:
             max_pairs = self.capacity * self.topk
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
@@ -185,6 +187,7 @@ class _DirectW4A8CompactLaunch:
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8CompactCoalescedFC2Kernel(
                 k,
@@ -192,6 +195,7 @@ class _DirectW4A8CompactLaunch:
                 max_pairs,
                 csf_inline=csf_inline_scales,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.topk_sum = W4A8CompactTopkSumKernel(
                 k, num_topk, experts, use_pdl=self.use_pdl
@@ -206,14 +210,15 @@ class _DirectW4A8CompactLaunch:
                 max_copy_groups=fc1_max_copy_groups,
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
         else:
             self.projection = W4A8CompactMicroProjectionKernel(
@@ -224,14 +229,15 @@ class _DirectW4A8CompactLaunch:
                 csf_inline=csf_inline_scales,
                 max_copy_groups=fc1_max_copy_groups,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
 
         if not self.coalesced and self.capacity == 16:
@@ -529,7 +535,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            44,
+            48,
             (
                 max_tokens,
                 num_topk,
@@ -577,7 +583,10 @@ def _compiled_direct_w4a8_compact(
         sm120_consumer_pdl_enabled(
             device_index,
             env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) == 121),
+            default=(
+                sm120_decode_pdl_default(device_index)
+                or get_sm_version(device_index) == 121
+            ),
         )
         if use_pdl is None
         else bool(use_pdl)

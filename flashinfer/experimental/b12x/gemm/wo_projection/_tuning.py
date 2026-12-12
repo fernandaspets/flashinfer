@@ -53,6 +53,72 @@ class WoProjectionConfig:
     wo_a_split_k: int = 1
     wo_a_warps: int = 4
     wo_b_warps: int = 4
+    wo_b_prefill_variant: str | None = None
+
+
+def _wo_b_prefill_128x256_eligible_variants(
+    query: WoProjectionQuery,
+    device,
+    *,
+    respect_env: bool = True,
+) -> tuple[str, ...]:
+    """Return legal SM120 128x256x64 prefill variants for the WO-B GEMM."""
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+    from b12x._lib.dense_gemm.config import (
+        PREFILL_128X256_VARIANTS,
+        _prefill_128x256_atom241_race_enabled,
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+        _use_low_sm_dense_tactics,
+    )
+    from b12x.gemm._tuning import _mxfp8_128x256_row_eligible
+
+    if respect_env and not _prefill_128x256_v15_enabled():
+        return ()
+    if query.sfb_k_replicated or query.wo_b_tiled:
+        return ()
+    k_b = query.groups * query.rank
+    if k_b % 128 != 0 or query.hidden % 16 != 0:
+        return ()
+    sm_count = None
+    if device is not None:
+        cap = getattr(device, "compute_capability", None)
+        if cap is None:
+            identity = getattr(device, "identity", None)
+            cap = getattr(identity, "compute_capability", None)
+        if cap != (12, 0):
+            return ()
+        raw_sm = getattr(device, "sm_count", None)
+        if raw_sm is None:
+            identity = getattr(device, "identity", None)
+            raw_sm = getattr(identity, "sm_count", None)
+        if raw_sm is not None:
+            sm_count = int(raw_sm)
+            if _use_low_sm_dense_tactics(sm_count):
+                return ()
+    if not _mxfp8_128x256_row_eligible(query.max_tokens, query.hidden, sm_count):
+        return ()
+    sk_sm = 188 if sm_count is None else sm_count
+    variants: list[str] = []
+    for variant in PREFILL_128X256_VARIANTS:
+        if variant == "v15_241_dp":
+            if respect_env and not _prefill_128x256_atom241_race_enabled():
+                continue
+        elif variant == "v15_241_sk":
+            if query.dynamic_tokens:
+                continue
+            if respect_env and not (
+                _prefill_128x256_streamk_enabled()
+                and _prefill_128x256_atom241_race_enabled()
+            ):
+                continue
+            if (
+                streamk_required_bytes(query.max_tokens, query.hidden, 1, k_b, sk_sm)
+                <= 0
+            ):
+                continue
+        variants.append(variant)
+    return tuple(variants)
 
 
 def _a16_tc_gemv_eligible(query, device):
@@ -156,7 +222,8 @@ def _validate(query, config, device):
         if not _a16_tc_gemv_eligible(query, device):
             raise ValueError("WO A16 TC-GEMV backend is ineligible for this query")
         if (
-            type(config.decode_tile_n) is not int
+            config.wo_b_prefill_variant is not None
+            or type(config.decode_tile_n) is not int
             or config.decode_tile_n not in (16, 32)
             or type(config.wo_a_split_k) is not int
             or config.wo_a_split_k not in (1, 2, 4)
@@ -181,6 +248,18 @@ def _validate(query, config, device):
     override = query.codegen.get("wo_b_fused_tile", "")
     if override and config.decode_tile_n not in (0, int(override.split("x")[1])):
         raise ValueError("WO decode tile conflicts with the captured tile control")
+    if config.wo_b_prefill_variant is not None:
+        if config.decode_tile_n != 0:
+            raise ValueError(
+                "WO wo_b_prefill_variant cannot be combined with decode_tile_n"
+            )
+        legal = _wo_b_prefill_128x256_eligible_variants(
+            query, device, respect_env=False
+        )
+        if config.wo_b_prefill_variant not in legal:
+            raise ValueError(
+                f"WO wo_b_prefill_variant={config.wo_b_prefill_variant!r} is ineligible for this query"
+            )
 
 
 def _is_sm121(device) -> bool:
@@ -198,10 +277,24 @@ def _is_sm121(device) -> bool:
     )
 
 
+def _prefer_mxfp8_over_a16(query, device) -> bool:
+    """Return True when high-SM SM120 MXFP8 TMA DenseGemm beats A16 TC-GEMV.
+
+    On SM120 GPUs with >= 128 SMs (RTX 5090 / RTX PRO 6000), single-launch A16
+    TC-GEMV still wins for TP4 (groups=2, 18.9 MB/L) decode, whereas for DP4
+    (groups >= 8, 75.6 MB/L) MXFP8 TMA DenseGemm wins in both cold and hot L2
+    across M=1..32 (up to 1.76x at M=32) and for groups >= 4 at M >= 16.
+    """
+    if device is None or device.compute_capability != (12, 0) or device.sm_count < 128:
+        return False
+    return query.groups >= 8 or (query.groups >= 4 and query.max_tokens >= 16)
+
+
 def _default(query, device):
     if (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
+        and not _prefer_mxfp8_over_a16(query, device)
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     ):
@@ -258,6 +351,11 @@ def _parameters(query, device):
     backends = ("mxfp8", "a16_tc_gemv") if a16_ok else ("mxfp8",)
     all_tiles = tuple(dict.fromkeys((*mxfp8_tiles, *(a16_tiles if a16_ok else ()))))
 
+    wo_b_variants = (
+        None,
+        *_wo_b_prefill_128x256_eligible_variants(query, device, respect_env=True),
+    )
+
     def eligible(choice):
         if choice["backend"] == "mxfp8":
             return (
@@ -265,6 +363,11 @@ def _parameters(query, device):
                 and choice["wo_a_split_k"] == 1
                 and choice["wo_a_warps"] == 4
                 and choice["wo_b_warps"] == 4
+                and choice["wo_b_prefill_variant"] in wo_b_variants
+                and (
+                    choice["wo_b_prefill_variant"] is None
+                    or choice["decode_tile_n"] == 0
+                )
             )
         return (
             a16_ok
@@ -272,13 +375,22 @@ def _parameters(query, device):
             and choice["wo_a_split_k"] in a16_splits
             and choice["wo_a_warps"] in (4, 8)
             and choice["wo_b_warps"] in (4, 8)
+            and choice["wo_b_prefill_variant"] is None
         )
+
+    mxfp8_preferred = _prefer_mxfp8_over_a16(query, device)
 
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
-        # without activation quantization, consistently beating MXFP8 DenseGemm
-        # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
-        return not a16_ok or query.dynamic_tokens or choice["backend"] == "a16_tc_gemv"
+        # without activation quantization, beating MXFP8 DenseGemm in cold DRAM
+        # for TP4 (groups=2) M <= 32 even when hot-L2 single-layer tuning prefers
+        # MXFP8. On high-SM SM120 DP4 (groups >= 8) and wide M >= 16 (groups >= 4),
+        # MXFP8 TMA DenseGemm wins in both cold and hot DRAM, so prefer MXFP8.
+        if not a16_ok or query.dynamic_tokens:
+            return True
+        if mxfp8_preferred:
+            return choice["backend"] == "mxfp8"
+        return choice["backend"] == "a16_tc_gemv"
 
     return ParameterSpace.create(
         TUNING.knobs,
@@ -288,6 +400,7 @@ def _parameters(query, device):
             "wo_a_split_k": a16_splits if a16_ok else (1,),
             "wo_a_warps": (4, 8) if a16_ok else (4,),
             "wo_b_warps": (4, 8) if a16_ok else (4,),
+            "wo_b_prefill_variant": wo_b_variants,
         },
         predicates=(eligible,),
         efficiency_predicates=(prefer_a16,),
@@ -298,7 +411,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -319,8 +432,13 @@ TUNING = TuningContract(
         Knob(name="wo_a_split_k", values=(1, 2, 4), binding=ParameterBinding.COMPILE),
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="wo_b_prefill_variant",
+            values=(None, "v15_421_dp", "v15_241_dp", "v15_241_sk"),
+            binding=ParameterBinding.COMPILE,
+        ),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=11,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )

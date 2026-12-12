@@ -206,6 +206,106 @@ def _route_topk_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit(do_not_specialize=["num_experts"])
+def _route_topk_ep_local_kernel(
+    logits_ptr,
+    topk_logits_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    correction_bias_ptr,
+    image_correction_bias_ptr,
+    image_mask_ptr,
+    logits_row_stride,
+    topk_row_stride,
+    ids_row_stride,
+    weights_row_stride,
+    correction_bias_stride,
+    image_correction_bias_stride,
+    image_mask_stride,
+    routed_scaling_factor,
+    num_experts,
+    num_valid_tokens_ptr,
+    ep_rank_ptr,
+    BLOCK_E: tl.constexpr,
+    TOP_K: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    SCORE_FUNC: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    HAS_IMAGE_BIAS: tl.constexpr,
+    HAS_VALID_TOKENS: tl.constexpr,
+    EP_WORLD_SIZE: tl.constexpr,
+    EP_CONTIGUOUS: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    topk_offsets = tl.arange(0, TOPK_BLOCK)
+    topk_mask = topk_offsets < TOP_K
+
+    if HAS_VALID_TOKENS:
+        if pid >= tl.load(num_valid_tokens_ptr):
+            tl.store(
+                topk_logits_ptr + pid * topk_row_stride + topk_offsets, 0.0, topk_mask
+            )
+            tl.store(topk_ids_ptr + pid * ids_row_stride + topk_offsets, -1, topk_mask)
+            tl.store(
+                topk_weights_ptr + pid * weights_row_stride + topk_offsets,
+                0.0,
+                topk_mask,
+            )
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
+
+    topk_logits, topk_ids, topk_weights = _route_topk_values(
+        logits_ptr,
+        correction_bias_ptr,
+        image_correction_bias_ptr,
+        image_mask_ptr,
+        pid,
+        logits_row_stride,
+        correction_bias_stride,
+        image_correction_bias_stride,
+        image_mask_stride,
+        routed_scaling_factor,
+        num_experts,
+        BLOCK_E,
+        TOP_K,
+        TOPK_BLOCK,
+        RENORMALIZE,
+        SCORE_FUNC,
+        HAS_CORRECTION_BIAS,
+        HAS_IMAGE_BIAS,
+    )
+
+    ep_rank = tl.load(ep_rank_ptr).to(tl.int32)
+    valid_rank = (ep_rank >= 0) & (ep_rank < EP_WORLD_SIZE)
+    if EP_CONTIGUOUS:
+        per_rank = (num_experts // EP_WORLD_SIZE).to(tl.int32)
+        lo = ep_rank * per_rank
+        hi = lo + per_rank
+        owned = valid_rank & (topk_ids >= lo) & (topk_ids < hi)
+        local_ids = topk_ids - lo
+    else:
+        owned = valid_rank & (topk_ids >= 0) & ((topk_ids % EP_WORLD_SIZE) == ep_rank)
+        local_ids = topk_ids // EP_WORLD_SIZE
+    filtered_ids = tl.where(owned, local_ids, -1).to(tl.int32)
+    filtered_weights = tl.where(owned, topk_weights, 0.0)
+
+    out_base = pid * topk_row_stride + topk_offsets
+    tl.store(topk_logits_ptr + out_base, topk_logits, mask=topk_mask)
+    tl.store(
+        topk_ids_ptr + pid * ids_row_stride + topk_offsets, filtered_ids, mask=topk_mask
+    )
+    tl.store(
+        topk_weights_ptr + pid * weights_row_stride + topk_offsets,
+        filtered_weights,
+        mask=topk_mask,
+    )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 def route_topk(
     router_logits: torch.Tensor,
     topk_logits: torch.Tensor,
@@ -219,6 +319,9 @@ def route_topk(
     image_mask: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    ep_world_size: int = 1,
+    ep_layout: str = "interleaved",
+    ep_rank: torch.Tensor | None = None,
     _launcher=None,
 ) -> None:
     """Select experts into caller-owned buffers, breaking ties by larger expert ID.
@@ -229,6 +332,19 @@ def route_topk(
     logits and weights without reading their input logits. A slot with no
     selectable expert, because every remaining selection score is NaN, receives
     ID -1, a NaN logit and zero weight.
+
+    When ``ep_world_size > 1`` (must be a positive integer dividing
+    ``num_experts``), global expert IDs are mapped in-kernel to rank-local IDs
+    according to ``ep_layout``: ``"interleaved"`` assigns global IDs satisfying
+    ``id % ep_world_size == ep_rank`` to ``id // ep_world_size``, and
+    ``"contiguous"`` assigns ``[ep_rank * per_rank, (ep_rank + 1) * per_rank)``
+    to ``id - ep_rank * per_rank``. (``ep_layout`` selects expert ownership
+    partitioning and is distinct from ``flashinfer.moe_ep.EpLayout``.)
+    ``ep_rank`` must be a single-element ``int32`` tensor on the logits device
+    when ``ep_world_size > 1`` and ``None`` when ``ep_world_size == 1``.
+    Non-local slots are masked to ID ``-1`` and weight ``0.0`` while
+    ``topk_logits`` stays unfiltered. An out-of-range ``ep_rank`` value masks
+    every route slot to ID ``-1`` and weight ``0.0`` without host sync.
     """
     if router_logits.ndim != 2:
         raise ValueError(
@@ -289,6 +405,31 @@ def route_topk(
         raise ValueError("top_k must be positive")
     if top_k > num_experts:
         raise ValueError(f"top_k={top_k} exceeds num_experts={num_experts}")
+    if (
+        isinstance(ep_world_size, bool)
+        or not isinstance(ep_world_size, int)
+        or ep_world_size < 1
+        or num_experts % ep_world_size != 0
+    ):
+        raise ValueError(
+            f"ep_world_size ({ep_world_size}) must be a positive integer dividing num_experts ({num_experts})"
+        )
+    if ep_layout not in ("interleaved", "contiguous"):
+        raise ValueError(
+            f"ep_layout must be 'interleaved' or 'contiguous', got {ep_layout!r}"
+        )
+    if ep_world_size > 1:
+        if (
+            ep_rank is None
+            or ep_rank.shape != (1,)
+            or ep_rank.dtype != torch.int32
+            or ep_rank.device != router_logits.device
+        ):
+            raise ValueError(
+                "ep_rank must be int32 [1] on the logits device when ep_world_size > 1"
+            )
+    elif ep_rank is not None:
+        raise ValueError("ep_rank must be None when ep_world_size == 1")
     if num_tokens == 0:
         return
     block_e = triton.next_power_of_2(num_experts)
@@ -314,7 +455,39 @@ def route_topk(
     )
     use_pdl = get_sm_version(router_logits.device) >= 120
     if _launcher is not None:
+        from .routing_cute import CuteRouteTopKLauncher
+
+        if isinstance(_launcher, CuteRouteTopKLauncher):
+            _launcher.launch(
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias,
+                image_correction_bias,
+                image_mask,
+                num_valid_tokens,
+                float(routed_scaling_factor),
+            )
+            return
         # Compiled Triton launchers take the full positional source signature.
+        if ep_world_size > 1:
+            _launcher[(num_tokens, 1, 1)](
+                *args,
+                ep_rank,
+                block_e,
+                top_k,
+                topk_block,
+                renormalize,
+                score_func,
+                correction_bias is not None,
+                image_correction_bias is not None and image_mask is not None,
+                num_valid_tokens is not None,
+                ep_world_size,
+                ep_layout == "contiguous",
+                use_pdl,
+            )
+            return
         _launcher[(num_tokens, 1, 1)](
             *args,
             block_e,
@@ -326,6 +499,24 @@ def route_topk(
             image_correction_bias is not None and image_mask is not None,
             num_valid_tokens is not None,
             use_pdl,
+        )
+        return
+    if ep_world_size > 1:
+        _route_topk_ep_local_kernel[(num_tokens,)](
+            *args,
+            ep_rank,
+            BLOCK_E=block_e,
+            TOP_K=top_k,
+            TOPK_BLOCK=topk_block,
+            RENORMALIZE=renormalize,
+            SCORE_FUNC=score_func,
+            HAS_CORRECTION_BIAS=correction_bias is not None,
+            HAS_IMAGE_BIAS=image_correction_bias is not None and image_mask is not None,
+            HAS_VALID_TOKENS=num_valid_tokens is not None,
+            EP_WORLD_SIZE=ep_world_size,
+            EP_CONTIGUOUS=(ep_layout == "contiguous"),
+            USE_PDL=use_pdl,
+            num_warps=4 if block_e <= 512 else 8,
         )
         return
     _route_topk_kernel[(num_tokens,)](

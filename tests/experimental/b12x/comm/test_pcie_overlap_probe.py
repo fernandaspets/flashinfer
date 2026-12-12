@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from b12x.comm.pcie.overlap_probe import (
+from b12x.tools.pcie_overlap_probe import (
     BackendDecision,
     ProbeConfig,
     decide_query_split,

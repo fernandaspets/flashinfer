@@ -9,7 +9,20 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._impl import Caps, _State
 
 
-@program_cache(scope="preparation")
+def _mla_compress_pdl_key(query_payload, device_ordinal):
+    del query_payload
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
+
+    return (
+        sm120_consumer_pdl_enabled(
+            device_ordinal,
+            env_var="B12X_MLA_COMPRESS_PDL",
+            default=sm120_decode_pdl_default(device_ordinal),
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_mla_compress_pdl_key)
 def compile_mla_compress(query_payload, device_ordinal):
     from ._cute import compile_compress
 

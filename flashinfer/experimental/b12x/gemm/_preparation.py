@@ -92,6 +92,7 @@ def _lower_query(query, device, constraints):
         alpha=alpha,
         expected_m=query.expected_m,
         allow_bf16_atomic_reduction=query.allow_bf16_atomic_reduction,
+        strided_a=query.strided_a,
         sm_count=query.sm_count if query.sm_count is not None else device.sm_count,
         **constraints,
     )
@@ -105,12 +106,35 @@ def _configured_lowering(query, config, device):
     return _lower_query(query, device, launch_options(query, config))
 
 
-def _split_k_elements(p):
-    return (
-        p.policy.split_k_slices * p.m * p.n
-        if p.policy.split_k_slices > 1 and not p.policy.split_k_atomic_bf16
-        else 0
-    )
+def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
+    if p.policy.split_k_slices > 1 and not p.policy.split_k_atomic_bf16:
+        return p.l * p.policy.split_k_slices * p.m * p.n
+    if (
+        allow_streamk_scratch
+        and p.mma_tiler_mn == (128, 256)
+        and not p.quantize_c
+        and not p.plain_fp8
+        and not p.block_fp8
+        and not p.swap_ab
+        and p.prefill_streamk is not False
+    ):
+        from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+        from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
+
+        use_sk, _ = resolve_prefill_128x256_flags(p)
+        if use_sk:
+            sk_bytes = streamk_required_bytes(
+                p.m,
+                p.n,
+                p.l,
+                p.k,
+                p.sm_count,
+                tile_m=p.mma_tiler_mn[0],
+                tile_n=p.mma_tiler_mn[1],
+            )
+            if sk_bytes > 0:
+                return (sk_bytes + 3) // 4
+    return 0
 
 
 @dataclass(frozen=True)
@@ -170,7 +194,12 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
 
     def memory(config, device):
         p = lower(config, device)
-        needed = _split_k_elements(p)
+        needed = _split_k_elements(
+            p,
+            allow_streamk_scratch=(
+                query.workspace_form == "provided" or p.prefill_streamk is True
+            ),
+        )
         scratch = ()
         if query.workspace_form == "provided" and needed:
             scratch = (
@@ -221,7 +250,9 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
         core = _materialize_dense(p, resolved_device)
         workspace = None
         if query.workspace_form == "owned":
-            needed = _split_k_elements(p)
+            needed = _split_k_elements(
+                p, allow_streamk_scratch=(p.prefill_streamk is True)
+            )
             if needed:
                 existing = current_prepared_state()
                 previous = None if existing is None else existing.workspace
@@ -469,6 +500,9 @@ def mm(
     return out
 
 
+MXFP8_MM_BASES_SUPPORTS_STRIDED_A = True
+
+
 @torch.library.custom_op(
     "b12x::dense_mxfp8_prepared_bases",
     mutates_args=("out_base", "workspace_base"),
@@ -497,12 +531,29 @@ def _mxfp8_mm_bases_prepared(
         raise ValueError(
             "MXFP8 physical-base launch requires a prepared unit-alpha output plan"
         )
+    if query.strided_a:
+        a_valid_layout = (
+            a_values_base.ndim == 2
+            and a_values_base.dtype == torch.float8_e4m3fn
+            and a_values_base.stride(1) == 1
+            and (
+                a_values_base.shape[0] <= 1
+                or (
+                    a_values_base.stride(0) >= a_values_base.shape[1]
+                    and a_values_base.stride(0) % 16 == 0
+                )
+            )
+        )
+    else:
+        a_valid_layout = (
+            a_values_base.ndim == 2
+            and a_values_base.dtype == torch.float8_e4m3fn
+            and a_values_base.is_contiguous()
+        )
     if (
-        a_values_base.ndim != 2
+        not a_valid_layout
         or b_values_base.ndim != 2
-        or a_values_base.dtype != torch.float8_e4m3fn
         or b_values_base.dtype != torch.float8_e4m3fn
-        or not a_values_base.is_contiguous()
         or not b_values_base.is_contiguous()
         or out_base.shape != (a_values_base.shape[0], b_values_base.shape[0])
         or out_base.dtype != torch.bfloat16
@@ -521,8 +572,11 @@ def _mxfp8_mm_bases_prepared(
         raise ValueError("MXFP8 physical-base operands require matching K")
     sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k)
     sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k)
+    a_3d = (
+        a_values_base.unsqueeze(-1) if query.strided_a else a_values_base.view(m, k, 1)
+    )
     state.run(
-        a_values_base.view(m, k, 1),
+        a_3d,
         sfa,
         b_values_base.view(n, k, 1),
         sfb,

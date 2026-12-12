@@ -150,13 +150,20 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
             == expected_gb10_tk
         )
 
-    # (1792, 5120) retains (128, 64) / BK128 on high-SM devices.
-    assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+    # (1792, 5120) retains (128, 64) / BK128 at expected_m == 2048 and promotes to
+    # (128, 128) / BK64 for expected_m >= 4096 on high-SM devices.
+    expect_1792_bk64 = expected_m >= 4096
+    assert (
+        _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+        is expect_1792_bk64
+    )
     plan_1792 = _select_default_dense_gemm_plan(
         expected_m, 1792, 5120, sm_count, is_mxfp8=True, expected_m=expected_m
     )
-    assert plan_1792.mma_tiler_mn == (128, 64)
-    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
+    assert plan_1792.mma_tiler_mn == ((128, 128) if expect_1792_bk64 else (128, 64))
+    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == (
+        64 if expect_1792_bk64 else 128
+    )
 
 
 @pytest.mark.parametrize("expected_m", [4096, 8192])
@@ -349,11 +356,11 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert not hasattr(wo_tc, "_WOA_FLAGS_CACHE")
     assert not hasattr(wo_tc, "cached_wo_a16_tc_gemv_flags")
 
-    # bf16_gemv split-K declares scratch memory (not persistent memory).
+    # bf16_gemv split-K declares scratch memory (not persistent memory) when DSMEM is not used (max_rows > 16).
     query = GemvQuery(
         source_dtype="bfloat16",
         weight_dtype="bfloat16",
-        max_rows=16,
+        max_rows=32,
         in_features=2048,
         out_features=128,
         source_contiguous=True,
@@ -372,7 +379,7 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert mem.persistent == ()
     assert len(mem.scratch) == 1
     assert mem.scratch[0].name == "bf16_gemv.tc_splitk"
-    assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(16, 128, 4)
+    assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(32, 128, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -521,10 +528,10 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from b12x.moe.fused_moe._tuning import TUNING as MOE_TUNING
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
-    assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
+    assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 128
     assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 64
 
-    # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
+    # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M64 above the
     # threshold; inline CSF enabled by default.
     sm120_tokens = (
         1,
@@ -544,12 +551,12 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
             assert cfg.backend == "micro"
         else:
             assert cfg.backend == "dynamic"
-            assert cfg.dynamic_tile_m == 16
+            assert cfg.dynamic_tile_m == 64
             assert cfg.dynamic_route_mode == "grouped"
         assert cfg.csf_inline_scales is True
 
-    # High-density prefill amortizes expansion (routed_rows > 16 * 384).
-    cfg_prefill = MOE_TUNING.default_config(_query(2048), RTX)
+    # High-density prefill amortizes expansion (routed_rows > dynamic_tile_m * 384).
+    cfg_prefill = MOE_TUNING.default_config(_query(8192), RTX)
     assert cfg_prefill.backend == "dynamic"
     assert cfg_prefill.csf_inline_scales is False
 
@@ -863,13 +870,24 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
         ).min_blocks_per_mp
         == 4
     )
-    assert (
-        W4A8CompactCoalescedFC1Kernel(
-            5120, 960, 8, 64, act, tile_n=128, max_copy_groups=2, pipeline_stages=2
-        ).min_blocks_per_mp
-        == 2
+    # Native max_pairs=64 upgrades to 4-stage SMEM ring (min_blocks_per_mp=1),
+    # while csf_inline / wider max_pairs keeps 2 stages (min_blocks_per_mp=2).
+    fc1_4stage = W4A8CompactCoalescedFC1Kernel(
+        5120, 960, 8, 64, act, tile_n=128, max_copy_groups=2, pipeline_stages=2
     )
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert fc1_4stage.stages == 4 and fc1_4stage.min_blocks_per_mp == 1
+    fc1_2stage = W4A8CompactCoalescedFC1Kernel(
+        5120,
+        960,
+        8,
+        128,
+        act,
+        tile_n=128,
+        max_copy_groups=2,
+        pipeline_stages=2,
+    )
+    assert fc1_2stage.stages == 2 and fc1_2stage.min_blocks_per_mp == 2
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert split_lagged_partials_shape(256, 5120) == (256, 160, 32)
 
 

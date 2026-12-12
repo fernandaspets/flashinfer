@@ -16,7 +16,7 @@ from b12x.preparation import (
     PreparedCall,
     current_plan,
 )
-from .test_defaults import Config, contract
+from .test_defaults import Config, Query, contract
 from .test_session import _deterministic_timer, declaration, session
 
 
@@ -122,12 +122,12 @@ def test_scratch_limit_reports_an_empty_eligible_catalog(tmp_path):
             engine.prepare((item,))
 
 
-def test_cache_identity_follows_admitted_catalog_not_byte_limit(tmp_path, monkeypatch):
+def test_cached_winner_that_fits_survives_scratch_limit_changes(tmp_path, monkeypatch):
     _deterministic_timer(monkeypatch)
     for limit, source, measured in (
         (512, "tuned", 2),
         (768, "cached", 0),
-        (1024, "tuned", 3),
+        (1024, "cached", 0),
         (None, "cached", 0),
     ):
         with session(tmp_path) as engine:
@@ -136,6 +136,117 @@ def test_cache_identity_follows_admitted_catalog_not_byte_limit(tmp_path, monkey
             assert result.selections["scratch"].source == source
             assert result.selections["scratch"].config == Config(2)
             assert result.benchmarked_candidates == measured
+
+
+def test_winner_above_a_lower_limit_races_admitted_candidates_only(
+    tmp_path, monkeypatch
+):
+    _deterministic_timer(monkeypatch)
+    sizes = {1: 256, 2: 1024, 4: 512}
+    item = _request(tuning=contract())
+    original = item.plan._memory_requirements
+    item = replace(
+        item,
+        plan=replace(
+            item.plan,
+            _memory_requirements=lambda config, device: original(
+                Config(sizes.get(config.width, 256) // 256), device
+            ),
+        ),
+    )
+    for limit, source, width, measured in (
+        (None, "tuned", 2, 3),
+        (768, "tuned", 1, 2),
+        (768, "cached", 1, 0),
+        (None, "cached", 2, 0),
+        (2048, "cached", 2, 0),
+    ):
+        with session(tmp_path) as engine:
+            engine.configure_scratch_limit(limit)
+            result = engine.prepare((item,))
+            assert result.selections["scratch"].source == source
+            assert result.selections["scratch"].config == Config(width)
+            assert result.benchmarked_candidates == measured
+
+
+MiB = 1 << 20
+
+# export7t tuned under a 2,000 MiB candidate scratch limit; c128b replayed its
+# cache under about 1,425 MiB. Every export-7 winner needs at most 572.4 MiB,
+# but catalogs hold losers between the two limits, and some hold candidates
+# above both. Values are scratch MiB by width; each op's winner is the width
+# whose output, width times rows, is closest to 6. Dependencies chain the keys.
+_EXPORT7T_OPS = {
+    "moe.decode": (3, {1: 64, 2: 572.4, 4: 1600, 8: 2400}, ()),
+    "norm.mhc": (6, {1: 16, 2: 1800, 3: 1500, 4: 3000, 5: 100}, ()),
+    "gemm.mm": (2, {1: 8, 3: 400, 6: 1500}, ("moe.decode",)),
+    "attention.decode": (3, {1: 32, 2: 96}, ("gemm.mm",)),
+}
+
+
+def _export7t_requests():
+    requests = []
+    for name, (rows, scratch, dependencies) in _EXPORT7T_OPS.items():
+        widths = tuple(sorted(scratch))
+
+        def memory(config, device, scratch=scratch):
+            return MemoryRequirements(
+                scratch=(
+                    ScratchBufferSpec(
+                        name="workspace",
+                        shape=(int(scratch[config.width] * MiB),),
+                        dtype=torch.uint8,
+                        device=torch.device("cpu"),
+                    ),
+                ),
+            )
+
+        plan = replace(
+            declaration(tuning=contract(default=widths[0], values=widths)),
+            query=Query(rows),
+            _memory_requirements=memory,
+            _materialize=lambda selection, device, rows=rows: SimpleNamespace(
+                value=selection.config.width * rows
+            ),
+        )
+        requests.append(
+            plan.request(
+                name=name,
+                prepare_call=lambda state: PreparedCall(run=lambda: state.value),
+                benchmark_call=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+                dependencies=dependencies,
+            )
+        )
+    return tuple(requests)
+
+
+def test_export7t_selections_replay_cached_under_the_c128b_scratch_limit(
+    tmp_path, monkeypatch
+):
+    _deterministic_timer(monkeypatch)
+    results = []
+    for limit in (2000 * MiB, 1425 * MiB):
+        with session(tmp_path) as engine:
+            engine.configure_scratch_limit(limit)
+            results.append(engine.prepare(_export7t_requests()))
+    export, replay = results
+    assert export.benchmarked_candidates == 3 + 4 + 3 + 2
+    assert {name: selected.config for name, selected in export.selections.items()} == {
+        "moe.decode": Config(2),
+        "norm.mhc": Config(1),
+        "gemm.mm": Config(3),
+        "attention.decode": Config(2),
+    }
+    assert replay.benchmarked_candidates == 0
+    assert replay.cache_hits == len(_EXPORT7T_OPS)
+    assert {name: selected.source for name, selected in replay.selections.items()} == {
+        name: "cached" for name in _EXPORT7T_OPS
+    }
+    assert {name: selected.config for name, selected in replay.selections.items()} == {
+        name: selected.config for name, selected in export.selections.items()
+    }
 
 
 def test_coalesced_bindings_all_constrain_the_catalog(tmp_path, monkeypatch):
@@ -317,7 +428,7 @@ def test_prepared_selections_still_require_admissible_scratch(
         assert item.plan.prepared is prepared
 
 
-def test_collective_catalog_contains_only_admitted_configurations(tmp_path):
+def test_collective_catalog_advertises_its_local_admission(tmp_path):
     item = _request(tuning=replace(contract(), collective_signature=lambda query: ()))
     item = replace(item, collective=CollectiveRequirement("scratch:0", (0, 1)))
     with session(tmp_path) as engine:
@@ -328,7 +439,9 @@ def test_collective_catalog_contains_only_admitted_configurations(tmp_path):
             state = job.advance()
         requirement = state.ready_collective_tuning
         assert requirement.step == "catalog"
-        assert [entry[0]["width"] for entry in requirement.payload["candidates"]] == [
+        catalog = requirement.payload["candidates"]
+        assert [entry[0]["width"] for entry in catalog] == [1, 2, 4]
+        assert [catalog[i][0]["width"] for i in requirement.payload["admitted"]] == [
             1,
             2,
         ]
