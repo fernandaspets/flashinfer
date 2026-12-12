@@ -36,7 +36,7 @@ from .mxfp4 import (
     _packed_word,
     _qstart_max_groups,
     _radix_select_u16_to_slots,
-    _resolve_qstart_group,
+    _resolve_qstart_group_warp,
     _resolve_request_row,
     _smem_ld_i32,
     _smem_st_i32,
@@ -1197,23 +1197,29 @@ class MultiQueryHierarchicalMXFP4:
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
 
-        if tx == Int32(0):
-            r_base = group * Int32(self.q_tile)
-            r_lim = cutlass.min(r_base + Int32(self.q_tile), rows)
-            g_prow = Int32(-2)
+        if warp == Int32(0):
             if request_mode == Int32(2):
-                r_base, r_lim, g_prow = _resolve_qstart_group(
-                    group, rows, request_meta, num_requests, self.q_tile
+                _resolve_qstart_group_warp(
+                    group,
+                    rows,
+                    request_meta,
+                    num_requests,
+                    self.q_tile,
+                    lane,
+                    group_meta,
                 )
-            group_meta[0] = r_base
-            group_meta[1] = r_lim
-            group_meta[2] = g_prow
+            elif lane == Int32(0):
+                r_base = group * Int32(self.q_tile)
+                group_meta[0] = r_base
+                group_meta[1] = cutlass.min(r_base + Int32(self.q_tile), rows)
+                group_meta[2] = Int32(-2)
         cute.arch.sync_threads()
         row_base = Int32(group_meta[0])
         row_limit = Int32(group_meta[1])
         group_prow = Int32(group_meta[2])
 
         if row_base < row_limit:
+            group_rows = row_limit - row_base
             active_val = cutlass.max(Int32(active[0]), Int32(0))
             if tx < Int32(self.q_tile):
                 r = row_base + tx
@@ -1242,7 +1248,7 @@ class MultiQueryHierarchicalMXFP4:
                 _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
 
             q_base_aligned = (get_ptr_as_int64(q, Int64(0)) & Int64(3)) == Int64(0)
-            total_q_words = Int32(self.q_tile * num_ht * 128)
+            total_q_words = group_rows * Int32(num_ht * 128)
             idx = tx
             while idx < total_q_words:
                 ql = idx // Int32(num_ht * 128)
@@ -1272,7 +1278,7 @@ class MultiQueryHierarchicalMXFP4:
                 idx += Int32(1024)
 
             qs_base_aligned = (get_ptr_as_int64(qs, Int64(0)) & Int64(3)) == Int64(0)
-            total_qs_words = Int32(self.q_tile * num_ht * 8)
+            total_qs_words = group_rows * Int32(num_ht * 8)
             idx = tx
             while idx < total_qs_words:
                 ql = idx // Int32(num_ht * 8)
@@ -1293,7 +1299,7 @@ class MultiQueryHierarchicalMXFP4:
                 qs_smem[idx] = word
                 idx += Int32(1024)
 
-            total_w_words = Int32(self.q_tile * weight_pairs_per_row)
+            total_w_words = group_rows * Int32(weight_pairs_per_row)
             idx = tx
             while idx < total_w_words:
                 ql = idx // Int32(weight_pairs_per_row)
@@ -1368,7 +1374,8 @@ class MultiQueryHierarchicalMXFP4:
                 a3_1 = Uint32(0)
                 sfa = Uint32(0x7F7F7F7F)
 
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                ql = Int32(0)
+                while ql < group_rows:
                     ext_q = Int32(q_extents[ql])
                     if (base_col < ext_q) & (base_col < end):
                         prow_idx = Int32(q_page_rows[ql])
@@ -1680,9 +1687,10 @@ class MultiQueryHierarchicalMXFP4:
                                 blk_smem[
                                     (ql << Int32(6)) + (warp << Int32(1)) + Int32(1)
                                 ] = Uint16(f32_to_raw_bits(bm1) >> Uint32(16))
+                    ql = ql + Int32(1)
 
                 cute.arch.sync_threads()
-                if tx < Int32(self.q_tile * 64):
+                if tx < group_rows * Int32(64):
                     ql_b = tx >> Int32(6)
                     b_off = tx & Int32(63)
                     blk_id = (tile >> Int32(3)) + b_off
@@ -1692,7 +1700,8 @@ class MultiQueryHierarchicalMXFP4:
                         block_values_u16[
                             Int64(r_b) * block_row_stride + Int64(blk_id)
                         ] = Uint16(blk_smem[tx])
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                ql = Int32(0)
+                while ql < group_rows:
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                     if cnt > Int32(carry_cap - 512):
                         new_cnt, new_cut = _trim_smem_u16_512(
@@ -1714,10 +1723,12 @@ class MultiQueryHierarchicalMXFP4:
                                 Int32(new_cut),
                             )
                         cute.arch.sync_threads()
+                    ql = ql + Int32(1)
                 cute.arch.sync_threads()
                 tile += Int32(512)
 
-            for ql in cutlass.range(self.q_tile, unroll=1):
+            ql = Int32(0)
+            while ql < group_rows:
                 r = row_base + ql
                 if r < row_limit:
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
@@ -1760,6 +1771,7 @@ class MultiQueryHierarchicalMXFP4:
                             tx,
                         )
                         cute.arch.sync_threads()
+                ql = ql + Int32(1)
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 

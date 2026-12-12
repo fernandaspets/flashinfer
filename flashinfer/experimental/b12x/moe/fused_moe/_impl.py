@@ -3642,13 +3642,18 @@ def _heuristic_moe_decode_config(
                 # - BF16 input: micro wins M<=128 (or <=32 dense W=1); tm=64
                 #   (3-stage N128 P1 + TMA K64 P2) wins M=256..1024; tm=128
                 #   wins M>=2048 (routed_rows > 64 * E).
-                # - Prequantized MXFP8 DP-EP input (post-A2A): tm=128 beats
-                #   tm=64 starting at M=512 (routed_rows >= 32 * E: -21..-290 us
-                #   uniform, -45..-459 us Zipf on SM120) and across every
-                #   HeteroSplit receive envelope.
+                # - Prequantized MXFP8 input (post-A2A or single-rank): tm=128
+                #   beats tm=64 once both per-expert density (routed_rows >= 32 * E)
+                #   and total routed volume (routed_rows >= 3072, >=24 M128 tiles)
+                #   saturate SM120. Measured across E={32,64,96,128} and
+                #   I={1024,1536,2048,2304} on RTX 5090 (uniform + Zipf):
+                #   without the 3072 floor, E=32 M=256 (routed_rows=1536,
+                #   rr/E=48) regresses +4.9% uniform / +23.3% Zipf at I=1024.
                 if query.prequantized_input:
                     dynamic_tile_m = (
-                        128 if query.routed_rows >= 32 * query.num_experts else 64
+                        128
+                        if query.routed_rows >= max(32 * query.num_experts, 3072)
+                        else 64
                     )
                 else:
                     dynamic_tile_m = (
