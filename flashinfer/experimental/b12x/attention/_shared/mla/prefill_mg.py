@@ -305,16 +305,30 @@ def _cache_block_stride_bytes(
     is_glm: bool = False,
     model_type: int | None = None,
     record_bytes: int | None = None,
+    cache_kind: str = "swa",
 ) -> int:
     from b12x.attention._shared.mla.compressed_reference import (
         COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     )
+    from b12x.attention._shared.mla.kv_cache import page_nbytes as cache_page_nbytes
 
     is_dsv41 = model_type == ModelType.DSV41
-    if is_glm or is_dsv41:
-        # GLM-family / DSV4.1 per-token contiguous record: 656B (ARBITRARY_FP32),
-        # 432B (NVFP4_E4M3), 528B (DSV4.1 SWA), or 288B (DSV4.1 indexed).
-        # ``record_bytes`` comes from traits.kv_gmem_stride (or 288 for DSV4.1 extra).
+    if is_dsv41:
+        # Derive both DSV4.1 SWA (528 B/tok) and indexed (288 B/tok) page
+        # payloads from kv_cache.page_nbytes unless an explicit override is
+        # supplied by a caller/test.
+        expected = (
+            int(page_size) * int(record_bytes)
+            if record_bytes is not None
+            else cache_page_nbytes(
+                int(page_size),
+                cache_format="deepseek_v41",
+                cache_kind=cache_kind,
+            )
+        )
+    elif is_glm:
+        # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
+        # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
         rec = int(record_bytes) if record_bytes is not None else _GLM_IO_STRIDE
         expected = int(page_size) * rec
     else:
@@ -9894,7 +9908,10 @@ def run_unified_prefill_mg(
             page_size=int(page_block_size),
             is_glm=bool(is_glm),
             model_type=int(model_type),
-            record_bytes=int(traits.kv_gmem_stride),
+            record_bytes=(
+                None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+            ),
+            cache_kind="swa",
         )
 
     q = q.contiguous()
@@ -9925,7 +9942,7 @@ def run_unified_prefill_mg(
                 page_size=pbs_extra,
                 is_glm=False,
                 model_type=int(model_type),
-                record_bytes=288 if model_type == ModelType.DSV41 else None,
+                cache_kind="indexed",
             )
         extra_topk = int(extra_indices.shape[1])
         num_extra_tiles = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW

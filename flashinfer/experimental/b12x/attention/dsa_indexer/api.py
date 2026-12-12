@@ -152,6 +152,15 @@ def bind(
     A supplied device scalar bounds scoring and must cover every row's visible
     cache length. MXFP4 selection requires the device scalar.
 
+    For FP8 plans, ``index_k_cache`` may vary its page count (``shape[0]``)
+    across ``bind()`` / ``rebind_cache()`` calls (for example, when a pool
+    grows), but its page width (``shape[1]``), dtype, non-overlapping page
+    strides (``stride(0) >= shape[1]``, ``stride(1) == 1`` matching the
+    prepared declaration verbatim), and ``data_ptr`` alignment (at least the
+    declared alignment) are hard runtime requirements. Changing ``stride(0)``
+    or lowering ``data_ptr`` alignment requires preparing a new plan rather
+    than rebinding in place.
+
     Only MXFP4 accepts request grouping metadata. Supply at most one of
     ``request_ids`` (a request row per query) and ``query_start_loc`` (query
     offsets delimiting each request).
