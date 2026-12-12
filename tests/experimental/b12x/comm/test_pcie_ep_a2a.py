@@ -6,8 +6,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -32,102 +30,13 @@ from b12x.comm.pcie._ep_a2a_cute import (
 )
 from b12x.comm.pcie.pcie_ep_a2a import ep_all_to_all_reference
 
-
-def _resolve_ptxas() -> str | None:
-    """Locate ptxas from PATH, CUDA_HOME / /usr/local/cuda, or Triton's bundled toolchain."""
-    found = shutil.which("ptxas")
-    if found:
-        return found
-    candidates: list[Path] = []
-    cuda_home = os.environ.get("CUDA_HOME")
-    if cuda_home:
-        candidates.append(Path(cuda_home) / "bin" / "ptxas")
-    candidates.append(Path("/usr/local/cuda/bin/ptxas"))
-    try:
-        import triton
-
-        candidates.append(
-            Path(triton.__file__).resolve().parent
-            / "backends"
-            / "nvidia"
-            / "bin"
-            / "ptxas"
-        )
-    except Exception:
-        pass
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
-
-
-def _ptxas_major_version(ptxas: str) -> int | None:
-    """Return the CUDA major version reported by `ptxas --version`, or None if unparseable."""
-    try:
-        proc = subprocess.run(
-            [ptxas, "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return None
-    m = re.search(r"release\s+(\d+)\.\d+", proc.stdout + proc.stderr)
-    return int(m.group(1)) if m is not None else None
-
-
-def _compile_and_ptxas_check(
-    launcher,
-    *args,
-    max_regs: int = 128,
-    max_stack_bytes: int = 0,
-    max_spill_bytes: int = 0,
-):
-    """Compile a CuTe launcher offline to sm_120a PTX and inspect ptxas spills."""
-    ptxas = _resolve_ptxas()
-    if ptxas is None:
-        pytest.skip("ptxas not available")
-    with tempfile.TemporaryDirectory(prefix="ep_a2a_ptx_") as tmpdir:
-        ptx_dir = Path(tmpdir)
-        cute.compile(
-            launcher,
-            *args,
-            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
-        )
-        ptx_files = sorted(ptx_dir.glob("*.ptx"))
-        assert ptx_files, f"no PTX emitted for {launcher}"
-        ptx_text = "\n".join(p.read_text() for p in ptx_files)
-        for ptx_file in ptx_files:
-            cubin = ptx_file.with_suffix(".cubin")
-            proc = subprocess.run(
-                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            stats = proc.stderr + proc.stdout
-            m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", stats)
-            m_spill_st = re.search(r"(\d+)\s+bytes\s+spill\s+stores", stats)
-            m_spill_ld = re.search(r"(\d+)\s+bytes\s+spill\s+loads", stats)
-            m_regs = re.search(r"Used\s+(\d+)\s+registers", stats)
-            assert m_regs is not None, f"ptxas did not report registers: {stats}"
-            stack_b = int(m_stack.group(1)) if m_stack else 0
-            spill_st = int(m_spill_st.group(1)) if m_spill_st else 0
-            spill_ld = int(m_spill_ld.group(1)) if m_spill_ld else 0
-            regs = int(m_regs.group(1))
-            assert stack_b <= max_stack_bytes, (
-                f"excessive stack frame ({stack_b} B > {max_stack_bytes} B) for {launcher}:\n{stats}"
-            )
-            assert spill_st <= max_spill_bytes, (
-                f"excessive spill stores ({spill_st} B > {max_spill_bytes} B) for {launcher}:\n{stats}"
-            )
-            assert spill_ld <= max_spill_bytes, (
-                f"excessive spill loads ({spill_ld} B > {max_spill_bytes} B) for {launcher}:\n{stats}"
-            )
-            assert regs <= max_regs, (
-                f"excessive register count ({regs} > {max_regs}) for {launcher}:\n{stats}"
-            )
-        return ptx_text
+from ._ptxas_helpers import (
+    compile_and_ptxas_check as _compile_and_ptxas_check,
+    is_triton_cuda129_ptxas as _is_triton_cuda129_ptxas,
+    ptxas_version as _ptxas_version,
+    require_ptxas as _require_ptxas,
+    resolve_ptxas as _resolve_ptxas,
+)
 
 
 def test_ep_slab_layout_geometry_and_alignment():
@@ -530,48 +439,33 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
     p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
     p_f32 = make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    # Always verify strict 0-spill on 4-bank DispatchPush (my_rank=1 matches the
-    # main SM120 zero-spill test). On my_rank=0, CUDA 12.x ptxas (e.g. Triton's
-    # bundled CUDA 12.9 ptxas on CPU-only runners) exhibits a 1-register (4 B spill /
-    # 8 B stack) prologue allocation cliff at 48 regs that CUDA 13+ ptxas resolves
-    # with 0 B stack / 0 B spill across all four ranks.
-    _compile_and_ptxas_check(
-        _EpDispatchPushLaunch(layout=lay4, my_rank=1),
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_u32,
-        p_u8,
-        p_u8,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(512),
-        Int32(16),
-        stream,
-    )
-    ptxas_path = _resolve_ptxas()
-    ptxas_major = _ptxas_major_version(ptxas_path) if ptxas_path is not None else None
-    is_cuda12_ptxas = ptxas_major is not None and ptxas_major < 13
-    _compile_and_ptxas_check(
-        _EpDispatchPushLaunch(layout=lay4, my_rank=0),
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_u32,
-        p_u8,
-        p_u8,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(512),
-        Int32(16),
-        stream,
-        max_stack_bytes=8 if is_cuda12_ptxas else 0,
-        max_spill_bytes=4 if is_cuda12_ptxas else 0,
-    )
+    # Verify all four ranks of 4-bank DispatchPush compile with strict 0 B stack /
+    # 0 B spill. Only Triton's bundled CUDA 12.9 ptxas on CPU-only runners exhibits
+    # a 1-register (8 B stack / 4 B spill) prologue allocation cliff at 48 regs on
+    # my_rank=0 while ranks 1..3 remain 0 B / 0 B; CUDA 13+ and all non-Triton
+    # toolkits stay strictly 0 B / 0 B across all four ranks.
+    ptxas_path = _require_ptxas()
+    is_triton_129 = _is_triton_cuda129_ptxas(ptxas_path)
+    for my_rank in range(4):
+        allow_triton_129_rank0_cliff = my_rank == 0 and is_triton_129
+        _compile_and_ptxas_check(
+            _EpDispatchPushLaunch(layout=lay4, my_rank=my_rank),
+            p_bf16,
+            p_i32_4,
+            p_i32,
+            p_i32,
+            p_u32,
+            p_u8,
+            p_u8,
+            p_i64,
+            p_u32,
+            p_u32,
+            Int32(512),
+            Int32(16),
+            stream,
+            max_stack_bytes=8 if allow_triton_129_rank0_cliff else 0,
+            max_spill_bytes=4 if allow_triton_129_rank0_cliff else 0,
+        )
     _compile_and_ptxas_check(
         _EpDispatchWaitUnpackLaunch(layout=lay4, my_rank=0),
         p_u8_256,
@@ -2159,16 +2053,16 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         )
 
     def _last_scalar_i32_param_reg(
-        ptx: str, *, label: str, min_scalar_params: int = 1
+        ptx: str, *, label: str, exact_scalar_params: int
     ) -> str:
         entry_m = re.search(r"\.visible\s+\.entry\s+\S+\((.*?)\)", ptx, re.S)
         assert entry_m is not None, f"missing .visible .entry signature in {label}"
         scalar_params = re.findall(
             r"\.param\s+\.(?:u32|s32|b32)\s+([^\s,\[]+)", entry_m.group(1)
         )
-        assert len(scalar_params) >= min_scalar_params, (
-            f"expected >= {min_scalar_params} scalar 32-bit .entry params in {label}, "
-            f"got {scalar_params}"
+        assert len(scalar_params) == exact_scalar_params, (
+            f"expected exactly {exact_scalar_params} scalar 32-bit .entry params "
+            f"in {label}, got {len(scalar_params)}: {scalar_params}"
         )
         max_ep_param = scalar_params[-1]
         load_m = re.search(
@@ -2189,7 +2083,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             dispatch_codec="mxfp8",
             combine_codec=c_codec,
         )
-        # _EpCombinePushLaunch must take max_ep_tokens as its final 32-bit scalar
+        # _EpCombinePushLaunch must take max_ep_tokens as its sole 32-bit scalar
         # kernel param and clamp both the push loop and published flags against
         # (max_ep_tokens - r_off).
         ptx_cp = _compile_and_ptxas_check(
@@ -2206,7 +2100,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         )
         cp_reg = re.escape(
             _last_scalar_i32_param_reg(
-                ptx_cp, label="_EpCombinePushLaunch", min_scalar_params=1
+                ptx_cp, label="_EpCombinePushLaunch", exact_scalar_params=1
             )
         )
         # 3 remote peers x 1 SMEM-cached clamp of (max_ep_tokens - r_off) shared by push + flag publish.
@@ -2215,10 +2109,9 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             f"expected >=3 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
         )
 
-        # _EpCombineWaitReduceLaunch must take max_ep_tokens as its final 32-bit
-        # scalar kernel param (index may shift when cutlass>=4.9 prunes unused
-        # addend for has_addend=False) and branch around the local ep_out
-        # ld.global.v4.u32 when t >= max_ep_tokens.
+        # _EpCombineWaitReduceLaunch must take exactly 2 32-bit scalar kernel params
+        # (max_local_tokens, max_ep_tokens) and branch directly on the (t >= max_ep_tokens)
+        # predicate around the local ep_out ld.global.v4.u32.
         for has_addend in (False, True):
             ptx_cw = _compile_and_ptxas_check(
                 _EpCombineWaitReduceLaunch(
@@ -2239,24 +2132,55 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             )
             cw_reg = re.escape(
                 _last_scalar_i32_param_reg(
-                    ptx_cw, label="_EpCombineWaitReduceLaunch", min_scalar_params=2
+                    ptx_cw,
+                    label="_EpCombineWaitReduceLaunch",
+                    exact_scalar_params=2,
                 )
             )
-            assert (
-                re.search(
-                    rf"(?:setp\.(?:ge|lt)\.s32\s+%p\d+,\s+%r\d+,\s+{cw_reg}"
-                    rf"|setp\.(?:le|gt)\.s32\s+%p\d+,\s+{cw_reg},\s+%r\d+);",
+            # Capture exact predicate registers for `t >= max_ep_tokens` (skip on true)
+            # and `t < max_ep_tokens` (skip on false), keeping max_ep_tokens strictly on
+            # the semantically required operand side.
+            ge_preds = set(
+                re.findall(
+                    rf"setp\.ge\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg};",
                     ptx_cw,
                 )
-                is not None
-            ), "expected t vs max_ep_tokens predicate in combine_wait"
+            ) | set(
+                re.findall(
+                    rf"setp\.le\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+;",
+                    ptx_cw,
+                )
+            )
+            lt_preds = set(
+                re.findall(
+                    rf"setp\.lt\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg};",
+                    ptx_cw,
+                )
+            ) | set(
+                re.findall(
+                    rf"setp\.gt\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+;",
+                    ptx_cw,
+                )
+            )
+            assert ge_preds or lt_preds, (
+                f"expected operand-oriented t vs max_ep_tokens ({cw_reg}) predicate "
+                "in combine_wait"
+            )
             cw_lines = ptx_cw.splitlines()
             first_ld_idx = next(
                 i for i, line in enumerate(cw_lines) if "ld.global.v4.u32" in line
             )
             pre_ld = "\n".join(cw_lines[max(0, first_ld_idx - 8) : first_ld_idx])
-            assert re.search(r"@%p\d+\s+bra\s+\$L__", pre_ld) is not None, (
-                f"expected guarded branch before ep_out ld.global.v4.u32:\n{pre_ld}"
+            guarded = any(
+                re.search(rf"@{re.escape(pred)}\s+bra\s+\$L__", pre_ld) is not None
+                for pred in ge_preds
+            ) or any(
+                re.search(rf"@!{re.escape(pred)}\s+bra\s+\$L__", pre_ld) is not None
+                for pred in lt_preds
+            )
+            assert guarded, (
+                f"expected max_ep_tokens guard branch ({ge_preds=}, {lt_preds=}) "
+                f"before ep_out ld.global.v4.u32:\n{pre_ld}"
             )
 
     # Verify KernelCompileSpec versions bumped for updated combine kernel signatures.
@@ -4187,14 +4111,25 @@ def test_pcie_ep_a2a_alias_validation_safe_on_single_gpu_host(monkeypatch):
 def test_pcie_ep_a2a_resolve_ptxas_falls_back_to_triton_and_skips_when_absent(
     monkeypatch, tmp_path
 ):
-    """_resolve_ptxas locates Triton-bundled ptxas when PATH/CUDA_HOME lack it, and skips if absent."""
+    """Shared ptxas helpers locate Triton-bundled ptxas, skip locally, fail closed in CI, and pin 12.9."""
     fake_ptxas = tmp_path / "backends" / "nvidia" / "bin" / "ptxas"
     fake_ptxas.parent.mkdir(parents=True)
-    fake_ptxas.write_text("#!/bin/sh\nexit 0\n")
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.9, V12.9.86'\n"
+    )
     fake_ptxas.chmod(0o755)
+
+    other_ptxas = tmp_path / "sys_cuda" / "bin" / "ptxas"
+    other_ptxas.parent.mkdir(parents=True)
+    other_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.9, V12.9.86'\n"
+    )
+    other_ptxas.chmod(0o755)
 
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     orig_is_file = Path.is_file
 
     def _hide_system_cuda(self: Path) -> bool:
@@ -4211,11 +4146,34 @@ def test_pcie_ep_a2a_resolve_ptxas_falls_back_to_triton_and_skips_when_absent(
 
     monkeypatch.setitem(sys.modules, "triton", _FakeTriton)
     assert _resolve_ptxas() == str(fake_ptxas)
+    assert _ptxas_version(str(fake_ptxas)) == (12, 9)
+    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is True
+    # Non-Triton CUDA 12.9 binary must NOT receive the Triton 12.9 tolerance.
+    assert _is_triton_cuda129_ptxas(str(other_ptxas)) is False
+    # Other Triton versions or unparseable version output must fail closed.
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.0'\n"
+    )
+    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+    )
+    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
+    fake_ptxas.write_text("#!/bin/sh\necho 'unparseable'\n")
+    assert _ptxas_version(str(fake_ptxas)) is None
+    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
 
     fake_ptxas.unlink()
     assert _resolve_ptxas() is None
     with pytest.raises(pytest.skip.Exception, match="ptxas not available"):
         _compile_and_ptxas_check(None)
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(pytest.fail.Exception, match="ptxas not available in CI"):
+        _compile_and_ptxas_check(None)
+    monkeypatch.delenv("CI")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(pytest.fail.Exception, match="ptxas not available in CI"):
+        _require_ptxas()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
