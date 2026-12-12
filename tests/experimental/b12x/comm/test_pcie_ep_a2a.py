@@ -2157,7 +2157,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
         assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 7
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 6
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 7
         assert recorded_specs["comm.pcie_ep_combine_wait"].version == 8
     finally:
         with mod._EP_A2A_CACHE_LOCK:
