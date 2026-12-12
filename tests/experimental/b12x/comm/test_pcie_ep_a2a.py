@@ -1926,6 +1926,7 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
     )
     compile_specs: list[object] = []
     guarded_devices: list[torch.device] = []
+    pdl_devices: list[torch.device] = []
 
     @contextmanager
     def _record_guard(dev):
@@ -1936,12 +1937,17 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
         compile_specs.append(compile_spec)
         return object()
 
+    def _fake_pdl_enabled(dev):
+        pdl_devices.append(dev)
+        return True
+
     with mod._EP_A2A_CACHE_LOCK:
         saved = dict(mod._EP_A2A_CACHE)
         mod._EP_A2A_CACHE.clear()
     monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
     monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "_cuda_device_context", _record_guard)
+    monkeypatch.setattr(mod, "_ep_a2a_pdl_enabled", _fake_pdl_enabled)
     monkeypatch.setattr(mod, "b12x_compile", _fake_compile)
     try:
         c0 = mod._get_compiled_dispatch_push(
@@ -1955,6 +1961,7 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
         # Disk-cache spec keys must be identical across device ordinals 0 and 1.
         assert compile_specs[0] == compile_specs[1]
         assert guarded_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
+        assert pdl_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
