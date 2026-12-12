@@ -104,11 +104,30 @@ def _combine_should_swap(cnt_a: int, cnt_b: int) -> bool:
 
 
 def _order_combine_peers_by_count(
-    rank: int, recv_counts: list[int] | tuple[int, ...], world_size: int
+    rank: int,
+    recv_counts: list[int] | tuple[int, ...],
+    world_size: int,
+    *,
+    recv_offsets: list[int] | tuple[int, ...] | None = None,
+    max_local_tokens: int | None = None,
+    max_ep_tokens: int | None = None,
 ) -> list[int]:
-    """Reference asymmetric ascending peer schedule matching ``_EpCombinePushLaunch``."""
+    """Reference asymmetric ascending peer schedule matching ``_EpCombinePushLaunch``.
+
+    When ``recv_offsets``, ``max_local_tokens``, and/or ``max_ep_tokens`` are
+    provided, each peer count is clamped identically to ``_EpCombinePushLaunch``:
+    ``max(0, min(raw_cnt, max_local_tokens, max_ep_tokens - max(0, recv_offsets[p])))``.
+    """
     peers = [_peer_for_step(rank, step, world_size) for step in range(1, world_size)]
-    counts = [max(0, int(recv_counts[p])) for p in peers]
+    counts: list[int] = []
+    for p in peers:
+        cnt = max(0, int(recv_counts[p]))
+        if max_local_tokens is not None:
+            cnt = min(cnt, int(max_local_tokens))
+        if recv_offsets is not None and max_ep_tokens is not None:
+            safe_off = max(0, int(recv_offsets[p]))
+            cnt = max(0, min(cnt, int(max_ep_tokens) - safe_off))
+        counts.append(cnt)
     n = len(peers)
     for _ in range(max(0, n - 1)):
         for j in range(n - 1):
@@ -722,6 +741,7 @@ class _EpRoutePlanLaunch:
             block=[self._threads, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
+            use_pdl=self._use_pdl,
         )
 
     @cute.kernel
@@ -2694,9 +2714,7 @@ class _EpCombineWaitReduceLaunch:
             cute.arch.griddepcontrol_wait()
         if tid == Int32(self._rank):
             raw_live = live_local[0].to(Int32)
-            s_n_live[0] = cutlass.max(
-                Int32(0), cutlass.min(raw_live, max_local_tokens)
-            )
+            s_n_live[0] = cutlass.max(Int32(0), cutlass.min(raw_live, max_local_tokens))
         cute.arch.sync_threads()
 
         n_live = s_n_live[0]

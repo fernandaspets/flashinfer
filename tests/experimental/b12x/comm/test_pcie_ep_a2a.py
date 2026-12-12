@@ -3032,11 +3032,15 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
 
     # Simulate an SM120 device capability so the consumer PDL default turns on unless overridden.
     monkeypatch.setattr(mod, "sm120_decode_pdl_default", lambda _dev: True)
-    monkeypatch.setattr(mod, "sm120_consumer_pdl_enabled", lambda dev, env_var, default: (
-        False
-        if os.environ.get(env_var) == "0"
-        else (True if os.environ.get(env_var) == "1" else bool(default))
-    ))
+    monkeypatch.setattr(
+        mod,
+        "sm120_consumer_pdl_enabled",
+        lambda dev, env_var, default: (
+            False
+            if os.environ.get(env_var) == "0"
+            else (True if os.environ.get(env_var) == "1" else bool(default))
+        ),
+    )
     monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
     assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
     monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
@@ -3089,7 +3093,7 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
             layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
         )
         by_id = {kid: spec for kid, spec, _ in recorded}
-        assert by_id["comm.pcie_ep_route_plan"].version == 4
+        assert by_id["comm.pcie_ep_route_plan"].version == 5
         assert by_id["comm.pcie_ep_dispatch_push"].version == 7
         assert by_id["comm.pcie_ep_dispatch_wait"].version == 8
         assert by_id["comm.pcie_ep_combine_push"].version == 8
@@ -3109,13 +3113,17 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
             mod._EP_A2A_CACHE.clear()
             mod._EP_A2A_CACHE.update(saved_cache)
 
-    # Verify combine_start runtime safety guard falls back to per_peer_release=False
-    # if a caller manually builds a legacy 4*num_banks _arrived buffer, and uses True
-    # when allocated with ep_arrived_words(layout).
+    # Verify both prime()/_compile_all() and combine_start() share the same
+    # runtime safety guard: per_peer_release=False for legacy 4*num_banks
+    # _arrived buffers and True when allocated with ep_arrived_words(layout).
     seen_ppr: list[bool] = []
     monkeypatch.setattr(mod, "current_cuda_stream", lambda: cuda.CUstream(0))
     monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
+    monkeypatch.setattr(mod, "_get_compiled_route_plan", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_push", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_wait", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_combine_wait", lambda **_kw: None)
     monkeypatch.setattr(
         mod,
         "_get_compiled_combine_push",
@@ -3127,10 +3135,44 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
         world_size=4, rank=0, max_local_tokens=32, hidden_size=256, topk=4
     )
     ep_out = torch.empty((128, 256), dtype=torch.bfloat16)
+    ep.prime()
     ep.combine_start(ep_out)
     ep._arrived = torch.zeros((4 * ep.layout.num_banks,), dtype=torch.uint32)
+    ep.prime()
     ep.combine_start(ep_out)
-    assert seen_ppr == [True, False]
+    assert seen_ppr == [True, True, False, False]
+
+    # Verify all five CuTe launchers wire `use_pdl=self._use_pdl` in `.launch(...)`.
+    import ast
+    import inspect
+    import textwrap
+
+    for cls in (
+        _EpRoutePlanLaunch,
+        _EpDispatchPushLaunch,
+        _EpDispatchWaitUnpackLaunch,
+        _EpCombinePushLaunch,
+        _EpCombineWaitReduceLaunch,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(cls.__call__)))
+        launch_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "launch"
+        ]
+        assert len(launch_calls) == 1, f"{cls.__name__} expected 1 .launch() call"
+        pdl_kw = [kw for kw in launch_calls[0].keywords if kw.arg == "use_pdl"]
+        assert len(pdl_kw) == 1, (
+            f"{cls.__name__}.__call__ missing use_pdl=... in .launch()"
+        )
+        assert (
+            isinstance(pdl_kw[0].value, ast.Attribute)
+            and isinstance(pdl_kw[0].value.value, ast.Name)
+            and pdl_kw[0].value.value.id == "self"
+            and pdl_kw[0].value.attr == "_use_pdl"
+        )
 
 
 @pytest.mark.parametrize(

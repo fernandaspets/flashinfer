@@ -408,6 +408,9 @@ class PCIeEpAllToAll:
             if t.numel() > 0
         )
 
+    def _combine_per_peer_release(self) -> bool:
+        return int(self._arrived.numel()) >= ep_arrived_words(self.layout)
+
     def _compile_all(self, *, has_addend: bool = False) -> None:
         with _cuda_device_context(self.device):
             _get_compiled_route_plan(
@@ -428,7 +431,7 @@ class PCIeEpAllToAll:
                 layout=self.layout,
                 my_rank=self.rank,
                 device=self.device,
-                per_peer_release=True,
+                per_peer_release=self._combine_per_peer_release(),
             )
             _get_compiled_combine_wait(
                 layout=self.layout,
@@ -914,9 +917,7 @@ class PCIeEpAllToAll:
             align=16,
         )
         with _cuda_device_context(self.device):
-            per_peer_release = int(self._arrived.numel()) >= ep_arrived_words(
-                self.layout
-            )
+            per_peer_release = self._combine_per_peer_release()
             compiled_combine_push = _get_compiled_combine_push(
                 layout=self.layout,
                 my_rank=self.rank,
@@ -1329,7 +1330,7 @@ def _get_compiled_route_plan(
             Int32(1),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_route_plan", 4, disk_key
+                "comm.pcie_ep_route_plan", 5, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
