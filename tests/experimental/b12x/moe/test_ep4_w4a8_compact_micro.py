@@ -225,3 +225,57 @@ def test_csf_decoder_rejects_invalid_route_divisor_unconditionally(bad):
     decoder = object.__new__(Nvfp4CsfDecoder)
     with pytest.raises(ValueError, match="route_divisor"):
         decoder.decode(None, None, None, route_divisor=bad)
+
+
+def test_ep4_prequantized_sm120_m128_crossover_and_m16_pruning():
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # Prequantized DP-EP wide-intermediate (N=2304, E=96, K=6): M128 starts at M=512 (32 * E).
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=256, prequantized_input=True), rtx
+        ).dynamic_tile_m
+        == 64
+    )
+    for tokens in (512, 1024, 2048, 12288):
+        cfg = _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=tokens, prequantized_input=True), rtx
+        )
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 128
+
+    # Non-prequantized BF16 keeps the > 64 * E threshold (M=1024 -> 64, M=2048 -> 128).
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=1024, prequantized_input=False), rtx
+        ).dynamic_tile_m
+        == 64
+    )
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=2048, prequantized_input=False), rtx
+        ).dynamic_tile_m
+        == 128
+    )
+
+    # Standard tuning prunes dynamic_tile_m=16 on SM120 wide-intermediate prequantized EP4
+    # for M >= 128 (including large hetero-receive envelopes), while audit still exposes it.
+    for tokens in (128, 512, 12288):
+        q_std = _ep4_query(
+            num_tokens=tokens, prequantized_input=True, deterministic_output=False
+        )
+        std_tiles = {
+            c.dynamic_tile_m
+            for _, c in contract_for_query(q_std).choices(q_std, rtx)
+            if c.backend == "dynamic"
+        }
+        assert 16 not in std_tiles
+        assert {64, 128}.issubset(std_tiles)
+
+        q_audit = replace(q_std, autotune_effort="audit")
+        audit_tiles = {
+            c.dynamic_tile_m
+            for _, c in contract_for_query(q_audit).choices(q_audit, rtx)
+            if c.backend == "dynamic"
+        }
+        assert 16 in audit_tiles
