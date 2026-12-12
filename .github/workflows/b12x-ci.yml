@@ -87,43 +87,68 @@ jobs:
           }
 
           base_sha="${{ github.event.pull_request.base.sha }}"
+          base_ref="${{ github.event.pull_request.base.ref }}"
+          pr_head_sha="${{ github.event.pull_request.head.sha }}"
           head_sha="$(git rev-parse HEAD)"
+
+          is_platform_merge=0
           if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            if [[ -n "${pr_head_sha}" ]]; then
+              if [[ "${head_sha}" != "${pr_head_sha}" && "$(git rev-parse HEAD^2)" == "${pr_head_sha}" ]]; then
+                if [[ -z "${base_sha}" ]] || ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null || git merge-base --is-ancestor "${base_sha}" HEAD^1; then
+                  is_platform_merge=1
+                fi
+              fi
+            elif [[ -n "${base_sha}" ]] && git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              if git merge-base --is-ancestor "${base_sha}" HEAD^1 && ! git merge-base --is-ancestor "${base_sha}" HEAD^2; then
+                is_platform_merge=1
+              fi
+            fi
+          fi
+
+          if (( is_platform_merge == 1 )); then
             diff_base="HEAD^1"
-            echo "Resolved PR diff base via merge parent: ${diff_base}"
+            echo "Resolved PR diff base via platform merge parent: ${diff_base}"
           else
-            if [[ -z "${base_sha}" ]]; then
-              echo "ERROR: pull_request.base.sha is empty and HEAD is not a merge commit." >&2
+            if [[ -z "${base_sha}" && -z "${base_ref}" ]]; then
+              echo "ERROR: pull_request.base.sha and pull_request.base.ref are both empty and HEAD is not a platform merge commit." >&2
               exit 1
             fi
-            if git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-              echo "PR base commit ${base_sha} already present locally."
+            base_target="${base_sha}"
+            if [[ -n "${base_target}" ]] && git cat-file -e "${base_target}^{commit}" 2>/dev/null; then
+              echo "PR base commit ${base_target} already present locally."
+            elif [[ -n "${base_target}" ]] && git_fetch --depth=1 origin "${base_target}"; then
+              echo "Fetched PR base commit ${base_target} from origin (depth=1)."
+            elif [[ -n "${base_ref}" ]]; then
+              echo "PR base commit ${base_sha:-<empty>} unavailable; falling back to base ref ${base_ref}."
+              git_fetch --depth=1 origin "refs/heads/${base_ref}:refs/remotes/origin/${base_ref}"
+              base_target="$(git rev-parse "refs/remotes/origin/${base_ref}")"
             else
-              echo "Fetching missing PR base commit ${base_sha} from origin (depth=1)."
-              git_fetch --depth=1 origin "${base_sha}"
+              echo "ERROR: could not fetch PR base commit ${base_sha:-<empty>} and pull_request.base.ref is empty." >&2
+              exit 1
             fi
 
             diff_base=""
             for attempt in 1 2 3 4 5 6 7 8; do
-              if diff_base="$(git merge-base "${base_sha}" HEAD 2>/dev/null)"; then
+              if diff_base="$(git merge-base "${base_target}" HEAD 2>/dev/null)"; then
                 break
               fi
               if [[ "$(git rev-parse --is-shallow-repository)" != "true" ]]; then
                 break
               fi
               echo "No merge-base yet (attempt ${attempt}); deepening shallow history (+64 commits)."
-              git_fetch --deepen=64 origin "${head_sha}" "${base_sha}"
+              git_fetch --deepen=64 origin "${head_sha}" "${base_target}"
             done
             if [[ -z "${diff_base}" && "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
               echo "Unshallowing history to locate PR merge-base."
-              git_fetch --unshallow origin "${head_sha}" "${base_sha}" || git_fetch --unshallow origin
-              diff_base="$(git merge-base "${base_sha}" HEAD)"
+              git_fetch --unshallow origin "${head_sha}" "${base_target}" || git_fetch --unshallow origin
+              diff_base="$(git merge-base "${base_target}" HEAD)"
             fi
             if [[ -z "${diff_base}" ]]; then
-              echo "ERROR: could not determine merge-base between ${base_sha} and HEAD." >&2
+              echo "ERROR: could not determine merge-base between ${base_target} and HEAD." >&2
               exit 1
             fi
-            echo "Resolved PR diff merge-base: ${diff_base} (base_sha=${base_sha})"
+            echo "Resolved PR diff merge-base: ${diff_base} (base_target=${base_target})"
           fi
 
           # Capture git diff exit status directly; process substitution with mapfile hides errors.
@@ -146,8 +171,8 @@ jobs:
           fi
           echo "Checking ${#changed_py[@]} changed Python file(s) with ruff 0.12.8:"
           printf '  %s\n' "${changed_py[@]}"
-          uvx ruff@0.12.8 check "${changed_py[@]}"
-          uvx ruff@0.12.8 format --check "${changed_py[@]}"
+          uvx ruff@0.12.8 check -- "${changed_py[@]}"
+          uvx ruff@0.12.8 format --check -- "${changed_py[@]}"
 
       - name: Run stdlib b12x architecture and pipeline-fencing lint tests
         env:

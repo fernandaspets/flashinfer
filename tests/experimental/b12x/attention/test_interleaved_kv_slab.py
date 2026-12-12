@@ -35,6 +35,8 @@ from b12x.attention._shared.mla.traits import (
     make_unified_traits,
 )
 from b12x.attention.dsa_indexer import (
+    _impl as dsa_impl,
+    _mxfp4_preparation as dsa_mxfp4_prep,
     api as dsa_api,
     kernel as dsa_kernel,
     paged as dsa_paged,
@@ -151,6 +153,7 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
     cases = (
         (
             "swa",
+            "swa",
             128,
             528,
             _DSV41_SWA_PAGE_BYTES,
@@ -159,6 +162,7 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
         ),
         (
             "l2_indexed",
+            "indexed",
             64,
             288,
             18_432,
@@ -167,6 +171,7 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
         ),
         (
             "l20_indexed",
+            "indexed",
             128,
             288,
             36_864,
@@ -176,22 +181,42 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
     )
 
     helpers = (
-        lambda cache, ps, rec: decode_kernel._cache_block_stride_bytes(
-            cache, page_size=ps, model_type=int(ModelType.DSV41), record_bytes=rec
+        lambda cache, ps, rec, kind: decode_kernel._cache_block_stride_bytes(
+            cache,
+            page_size=ps,
+            model_type=int(ModelType.DSV41),
+            record_bytes=rec,
+            cache_kind=kind,
         ),
-        lambda cache, ps, rec: prefill_dispatch._cache_block_stride_bytes(
-            cache, page_size=ps, model_type=ModelType.DSV41, record_bytes=rec
+        lambda cache, ps, rec, kind: prefill_dispatch._cache_block_stride_bytes(
+            cache,
+            page_size=ps,
+            model_type=ModelType.DSV41,
+            record_bytes=rec,
+            cache_kind=kind,
         ),
-        lambda cache, ps, rec: prefill_mg._cache_block_stride_bytes(
+        lambda cache, ps, rec, kind: prefill_mg._cache_block_stride_bytes(
             cache,
             page_size=ps,
             is_glm=False,
             model_type=int(ModelType.DSV41),
             record_bytes=rec,
+            cache_kind=kind,
         ),
     )
 
-    for _label, page_size, record_bytes, payload, interleaved, expected_stride in cases:
+    for (
+        _label,
+        cache_kind,
+        page_size,
+        record_bytes,
+        payload,
+        interleaved,
+        expected_stride,
+    ) in cases:
+        assert payload == page_nbytes(
+            page_size, cache_format="deepseek_v41", cache_kind=cache_kind
+        )
         contig = torch.empty((4, payload), dtype=torch.uint8)
         overlapping = torch.as_strided(
             torch.empty(payload + 4096, dtype=torch.uint8),
@@ -204,12 +229,15 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
             stride=(payload - 16, 1),
         )
         for resolve in helpers:
-            assert resolve(contig, page_size, record_bytes) == payload
-            assert resolve(interleaved, page_size, record_bytes) == expected_stride
-            with pytest.raises(ValueError, match="smaller than page payload"):
-                resolve(overlapping, page_size, record_bytes)
-            with pytest.raises(ValueError, match="smaller than page payload"):
-                resolve(just_under, page_size, record_bytes)
+            for rec in (record_bytes, None):
+                assert resolve(contig, page_size, rec, cache_kind) == payload
+                assert (
+                    resolve(interleaved, page_size, rec, cache_kind) == expected_stride
+                )
+                with pytest.raises(ValueError, match="smaller than page payload"):
+                    resolve(overlapping, page_size, rec, cache_kind)
+                with pytest.raises(ValueError, match="smaller than page payload"):
+                    resolve(just_under, page_size, rec, cache_kind)
 
 
 def test_validate_compressed_cache_layout_rejects_overlapping_stride() -> None:
@@ -274,8 +302,14 @@ def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """FP8 DSA runtime views, support gate, gather, and bind() fail closed on bad strides."""
-    slab = torch.empty((4, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    raw_slab = torch.empty(4 * _DSV41_SLAB_BYTES + 16, dtype=torch.uint8)
+    align_off = (-raw_slab.data_ptr()) % 16
+    slab = raw_slab[align_off : align_off + 4 * _DSV41_SLAB_BYTES].view(
+        4, _DSV41_SLAB_BYTES
+    )
+    assert slab.data_ptr() % 16 == 0
     interleaved = slab[:, 0:_FP8_INDEX_PAGE_BYTES]
+    assert interleaved.data_ptr() % 16 == 0
     overlapping = torch.as_strided(
         torch.empty(_FP8_INDEX_PAGE_BYTES + 4096, dtype=torch.uint8),
         size=(4, _FP8_INDEX_PAGE_BYTES),
@@ -291,6 +325,55 @@ def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
     with pytest.raises(ValueError, match="rank 2"):
         dsa_kernel._split_index_k_cache_runtime_views(
             torch.empty((4, 64, 132), dtype=torch.uint8)
+        )
+
+    # Consistent ValueError surface across paged_decode_logits and kernel entry points
+    # (while the boolean predicate supports_paged_logits_kernel stays False).
+    q_dummy = torch.empty((1, 4, 128), dtype=torch.float8_e4m3fn)
+    w_dummy = torch.empty((1, 4), dtype=torch.float32)
+    pt_dummy = torch.zeros((1, 4), dtype=torch.int32)
+    sl_dummy = torch.full((1,), 64, dtype=torch.int32)
+    assert not dsa_kernel.supports_paged_logits_kernel(
+        q_fp8=q_dummy,
+        weights=w_dummy,
+        index_k_cache=overlapping,
+        real_page_table=pt_dummy,
+        seqlens_per_query=sl_dummy,
+        page_size=64,
+    )
+    meta_dummy = dsa_impl.IndexerPagedDecodeMetadata(
+        real_page_table=pt_dummy,
+        cache_seqlens_int32=sl_dummy,
+        paged_mqa_schedule_metadata=None,
+    )
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_impl.paged_decode_logits(
+            q_fp8=q_dummy,
+            weights=w_dummy,
+            index_k_cache=overlapping,
+            metadata=meta_dummy,
+            page_size=64,
+        )
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_kernel.run_paged_logits_kernel(
+            q_fp8=q_dummy,
+            weights=w_dummy,
+            index_k_cache=overlapping,
+            real_page_table=pt_dummy,
+            seqlens_per_query=sl_dummy,
+            page_size=64,
+        )
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_kernel.run_paged_tiled_logits_kernel(
+            q_fp8=q_dummy,
+            weights=w_dummy,
+            index_k_cache=overlapping,
+            real_page_table=pt_dummy,
+            seqlens_per_query=sl_dummy,
+            tile_logits=torch.empty((16, 512), dtype=torch.float32),
+            tile_block_q=16,
+            tile_block_k=512,
+            page_size=64,
         )
 
     # _prepare_shared_paged_supertile validates before touching scratch or launching Triton.
@@ -342,8 +425,13 @@ def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
 
     scratch = torch.empty(1, dtype=torch.uint8)
     # Matching interleaved layout with a grown physical pool (4 -> 16 pages) succeeds.
-    grown_slab = torch.empty((16, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    raw_grown = torch.empty(16 * _DSV41_SLAB_BYTES + 16, dtype=torch.uint8)
+    grown_off = (-raw_grown.data_ptr()) % 16
+    grown_slab = raw_grown[grown_off : grown_off + 16 * _DSV41_SLAB_BYTES].view(
+        16, _DSV41_SLAB_BYTES
+    )
     grown_interleaved = grown_slab[:, 0:_FP8_INDEX_PAGE_BYTES]
+    assert grown_interleaved.data_ptr() % 16 == 0
     bound = dsa_indexer.bind(
         plan, scratch=scratch, **{**inputs, "index_k_cache": grown_interleaved}
     )
@@ -362,19 +450,20 @@ def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
             plan, scratch=scratch, **{**inputs, "index_k_cache": overlapping}
         )
 
-    # Misaligned offset when plan declared 16-byte alignment fails closed.
-    unaligned_slab = torch.empty((4, _DSV41_SLAB_BYTES + 16), dtype=torch.uint8)
+    # Misaligned offset when plan declared 16-byte alignment fails closed unconditionally.
+    unaligned_raw = torch.empty(4 * _DSV41_SLAB_BYTES + 32, dtype=torch.uint8)
+    unaligned_base = (-unaligned_raw.data_ptr()) % 16
     unaligned_view = torch.as_strided(
-        unaligned_slab,
+        unaligned_raw,
         size=(4, _FP8_INDEX_PAGE_BYTES),
         stride=(_DSV41_SLAB_BYTES, 1),
-        storage_offset=1,
+        storage_offset=unaligned_base + 1,
     )
-    if interleaved.data_ptr() % 16 == 0:
-        with pytest.raises(ValueError, match="prepared alignment"):
-            dsa_indexer.bind(
-                plan, scratch=scratch, **{**inputs, "index_k_cache": unaligned_view}
-            )
+    assert unaligned_view.data_ptr() % 16 == 1
+    with pytest.raises(ValueError, match="prepared alignment"):
+        dsa_indexer.bind(
+            plan, scratch=scratch, **{**inputs, "index_k_cache": unaligned_view}
+        )
 
 
 @torch.no_grad()
@@ -520,7 +609,9 @@ def test_dsv41_interleaved_slab_writers_bit_exact_and_no_clobber() -> None:
 
 
 @torch.no_grad()
-def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
+def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """All 5 MXFP4 DSA routes match contiguous pools 0-ULP on [32, 113_920] inside CUDAGraph."""
     device = _require_device()
     torch.manual_seed(29)
@@ -535,18 +626,78 @@ def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
     #   4) HierarchicalFusedMXFP4 (L20, ps=128, rows=1, candidate_topk_blocks=2048)
     #   5) MultiQueryHierarchicalMXFP4 (L20, ps=128, rows=16, candidate_topk_blocks=2048)
     route_specs = (
-        ("fused_dense", "l8_index", 64, 4, 24, 0, 0),
-        ("fused_candidates", "l8_index", 64, 4, 24, 2048, 0),
-        ("multiquery_dense", "l8_index", 64, 16, 24, 0, 0),
-        ("hierarchical_single", "l20_index", 128, 1, 20, 0, 2048),
-        ("multiquery_hierarchical", "l20_index", 128, 16, 20, 0, 2048),
+        (
+            "fused_dense",
+            "l8_index",
+            64,
+            4,
+            24,
+            0,
+            0,
+            "attention.indexer.fused_indexer",
+            False,
+        ),
+        (
+            "fused_candidates",
+            "l8_index",
+            64,
+            4,
+            24,
+            2048,
+            0,
+            "attention.indexer.fused_indexer",
+            True,
+        ),
+        (
+            "multiquery_dense",
+            "l8_index",
+            64,
+            16,
+            24,
+            0,
+            0,
+            "attention.indexer.mxfp4_multiquery_local",
+            False,
+        ),
+        (
+            "hierarchical_single",
+            "l20_index",
+            128,
+            1,
+            20,
+            0,
+            2048,
+            "attention.indexer.mxfp4_hierarchical_local",
+            False,
+        ),
+        (
+            "multiquery_hierarchical",
+            "l20_index",
+            128,
+            16,
+            20,
+            0,
+            2048,
+            "attention.indexer.mxfp4_mq_hier_local",
+            False,
+        ),
     )
 
     with PreparationSession(
         device=device, autotune=False, compile_workers=2
     ) as session:
         plans = []
-        for name, _plane, ps, rows, pt_w, max_cand, cand_blocks in route_specs:
+        for (
+            name,
+            _plane,
+            ps,
+            rows,
+            pt_w,
+            max_cand,
+            cand_blocks,
+            _expected_prog,
+            _expected_cand,
+        ) in route_specs:
             caps = dsa_indexer.Caps(
                 device=device,
                 num_q_heads=32,
@@ -584,9 +735,20 @@ def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
             )
             contig_pools[plane_name] = contig
 
-        for (name, plane_name, ps, rows, pt_w, max_cand, cand_blocks), (_, plan) in zip(
-            route_specs, plans, strict=True
-        ):
+        seen_route_signatures: set[tuple[str, bool, bool, bool]] = set()
+        real_run_compiled = dsa_mxfp4_prep.run_compiled
+
+        for (
+            name,
+            plane_name,
+            ps,
+            rows,
+            pt_w,
+            max_cand,
+            cand_blocks,
+            expected_prog,
+            expected_cand,
+        ), (_, plan) in zip(route_specs, plans, strict=True):
             q_bf16 = torch.randn((rows, 32, 128), dtype=torch.bfloat16, device=device)
             q_mxfp4 = torch.empty((rows, 32, 64), dtype=torch.uint8, device=device)
             q_scales = torch.empty((rows, 32, 4), dtype=torch.uint8, device=device)
@@ -664,8 +826,38 @@ def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
                 **extra_ref,
             )
 
+            # Observe the concrete compiled kernel family executed on the eager warmup
+            # call so future selector changes cannot silently collapse the 5 routes.
+            state = binding_slab.runtime.state
+            dispatched: list[str] = []
+
+            def _spy_run_compiled(
+                compiled, args, _real=real_run_compiled, _log=dispatched
+            ):
+                programs = getattr(compiled, "__b12x_programs__", ())
+                for prog in programs:
+                    _log.append(prog.name)
+                return _real(compiled, args)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(dsa_mxfp4_prep, "run_compiled", _spy_run_compiled)
+                dsa_indexer.run(binding_slab)
+            assert expected_prog in dispatched, (
+                f"{name}: expected {expected_prog!r} to execute, observed {dispatched!r}"
+            )
+            has_cand = bool(state.programs.facts["constructor"]["candidates"])
+            assert has_cand is expected_cand, (
+                f"{name}: expected candidates={expected_cand}, got {has_cand}"
+            )
+            sig = (
+                expected_prog,
+                has_cand,
+                state.multiquery_dense is not None,
+                state.multiquery_hierarchical is not None,
+            )
+            seen_route_signatures.add(sig)
+
             # Capture and replay interleaved slab execution inside CUDAGraph.
-            dsa_indexer.run(binding_slab)
             torch.cuda.synchronize(device)
             out_idx_slab.fill_(-1)
             out_scr_slab.zero_()
@@ -684,6 +876,8 @@ def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
             _assert_mxfp4_topk_parity(
                 out_idx_slab, out_scr_slab, out_idx_ref, out_scr_ref
             )
+
+        assert len(seen_route_signatures) == len(route_specs)
 
 
 @torch.no_grad()

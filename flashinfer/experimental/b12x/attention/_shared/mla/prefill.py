@@ -52,12 +52,24 @@ def _cache_block_stride_bytes(
     page_size: int,
     model_type: ModelType,
     record_bytes: int | None = None,
+    cache_kind: str = "swa",
 ) -> int:
     from b12x.attention._shared.mla.compressed_reference import (
         COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     )
+    from b12x.attention._shared.mla.kv_cache import page_nbytes as cache_page_nbytes
 
-    if is_glm_model_type(model_type) or model_type == ModelType.DSV41:
+    if model_type == ModelType.DSV41:
+        expected = (
+            int(page_size) * int(record_bytes)
+            if record_bytes is not None
+            else cache_page_nbytes(
+                int(page_size),
+                cache_format="deepseek_v41",
+                cache_kind=cache_kind,
+            )
+        )
+    elif is_glm_model_type(model_type):
         # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
         # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
         rec = int(record_bytes) if record_bytes is not None else _GLM_KV_GMEM_STRIDE
@@ -288,7 +300,10 @@ def run_unified_prefill(
             kv_cache,
             page_size=int(page_block_size),
             model_type=model_type,
-            record_bytes=int(traits.kv_gmem_stride),
+            record_bytes=(
+                None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+            ),
+            cache_kind="swa",
         )
 
     q = q.contiguous()

@@ -290,9 +290,6 @@ def _compile_real_warp_kernel_stepper(target_fn=None):
     return _run_32_lanes
 
 
-_REAL_WARP_KERNEL_STEPPER = _compile_real_warp_kernel_stepper()
-
-
 def test_qstart_real_cuda_source_32lane_lockstep_matches_reference():
     """Execute the real `_resolve_qstart_group_warp` AST across 32 lockstep lanes on CPU."""
     import inspect
@@ -305,6 +302,8 @@ def test_qstart_real_cuda_source_32lane_lockstep_matches_reference():
         MultiQueryFusedMXFP4,
         _qstart_max_groups,
     )
+
+    real_warp_kernel_stepper = _compile_real_warp_kernel_stepper()
 
     cases = [
         (0, [0]),
@@ -324,7 +323,7 @@ def test_qstart_real_cuda_source_32lane_lockstep_matches_reference():
             max_groups = qstart_max_groups_host(rows, n_req, q_tile)
             for g in range(max_groups + 2):
                 expected = resolve_qstart_group_host(g, rows, q_starts, q_tile)
-                got = _REAL_WARP_KERNEL_STEPPER(g, rows, q_starts, q_tile)
+                got = real_warp_kernel_stepper(g, rows, q_starts, q_tile)
                 assert got == expected, (
                     f"real CUDA AST drift at q_tile={q_tile} rows={rows} group={g}: "
                     f"got {got} != expected {expected}"

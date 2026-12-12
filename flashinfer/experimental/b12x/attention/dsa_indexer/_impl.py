@@ -15,6 +15,7 @@ from .kernel import (
     IndexerOutputMode,
     PAGED_MQA_LOGITS_SCHEDULE_PAGES_PER_SPLIT,
     _should_use_schedule_multi_row_kernel,
+    _validate_index_k_cache_non_overlapping,
     clear_indexer_kernel_cache,
     _should_use_schedule_single_row_kernel,
     run_paged_logits_kernel,
@@ -667,6 +668,7 @@ def paged_decode_logits(
                     f"real_page_table page id {bad} exceeds index_k_cache page capacity {max_page_capacity}"
                 )
 
+    _validate_index_k_cache_non_overlapping(index_k_cache)
     if not supports_paged_logits_kernel(
         q_fp8=q_fp8[:valid_q_rows],
         weights=weights_f[:valid_q_rows],

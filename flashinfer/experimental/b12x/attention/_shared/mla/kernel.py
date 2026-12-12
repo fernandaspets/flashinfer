@@ -2595,12 +2595,24 @@ def _cache_block_stride_bytes(
     page_size: int,
     model_type: int,
     record_bytes: int | None = None,
+    cache_kind: str = "swa",
 ) -> int:
     from b12x.attention._shared.mla.compressed_reference import (
         COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     )
+    from b12x.attention._shared.mla.kv_cache import page_nbytes as cache_page_nbytes
 
-    if is_glm_model_type(model_type) or model_type == ModelType.DSV41:
+    if model_type == ModelType.DSV41:
+        expected = (
+            int(page_size) * int(record_bytes)
+            if record_bytes is not None
+            else cache_page_nbytes(
+                int(page_size),
+                cache_format="deepseek_v41",
+                cache_kind=cache_kind,
+            )
+        )
+    elif is_glm_model_type(model_type):
         # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
         # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
         rec = int(record_bytes) if record_bytes is not None else _GLM_KV_GMEM_STRIDE
@@ -3909,7 +3921,10 @@ def run_unified_decode(
         swa_k_cache,
         page_size=int(swa_page_size),
         model_type=int(model_type),
-        record_bytes=int(traits.kv_gmem_stride),
+        record_bytes=(
+            None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+        ),
+        cache_kind="swa",
     )
 
     # ── EXTRA (indexed) cache views. When there is no extra cache they alias the
@@ -3921,7 +3936,7 @@ def run_unified_decode(
             indexed_k_cache,
             page_size=pbs_extra,
             model_type=int(model_type),
-            record_bytes=288 if model_type == ModelType.DSV41 else None,
+            cache_kind="indexed",
         )
         extra_kv_flat = _cache_base_tensor(indexed_k_cache)
         extra_indices_t = indexed_indices.contiguous()
