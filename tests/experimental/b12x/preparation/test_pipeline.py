@@ -109,7 +109,31 @@ def test_lookahead_ready_first_cold_promotion_and_one_selection_write(
     # Selections reach the file in one write per job, and persist.
     assert len(writes) == 1
     reloaded = SelectionCache(tmp_path, engine._cache.identity)
+    assert reloaded.path == engine._cache.path
     assert len(reloaded.records) == 2
+
+
+def test_selection_cache_reload_identity_is_idempotent(tmp_path):
+    """Reloading SelectionCache with cache.identity resolves the same file with or without namespace."""
+    for idx, base_identity in enumerate(
+        (
+            {"schema_version": 23, "tuning_cache_version": 1},
+            {"schema_version": 23, "tuning_cache_version": 1, "namespace": {}},
+        )
+    ):
+        root = tmp_path / f"case-{idx}"
+        cache = SelectionCache(root, base_identity)
+        cache.save(
+            "k1",
+            assignment={"width": 2},
+            config={"width": 2},
+            coverage={"measured_count": 1},
+            programs=(),
+        )
+        reloaded = SelectionCache(root, cache.identity)
+        assert reloaded.path == cache.path
+        assert reloaded.identity == cache.identity
+        assert list(reloaded.records) == ["k1"]
 
 
 class _FakeCompilePool:

@@ -110,7 +110,11 @@ class SelectionCache:
             self.path = Path(root) / f"{digest(self.identity)}.json"
             self.progress_path = self.path.with_suffix(".progress.sqlite3")
         else:
-            self.identity = {**strict_identity, "namespace": file_namespace}
+            self.identity = (
+                {**strict_identity, "namespace": file_namespace}
+                if "namespace" in strict_identity
+                else strict_identity
+            )
             self.path = strict_path
             self.progress_path = self.path.with_suffix(".progress.sqlite3")
         self._own_records = self._read()
