@@ -2575,6 +2575,8 @@ def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
         return cache.reshape(-1)
     if cache.ndim < 2:
         return cache
+    if not all(cache.shape):
+        return torch.as_strided(cache, size=(0,), stride=(1,))
 
     # Kernels compute raw byte offsets as block * stride_kv_block + in-page byte.
     # Give Cute a 1-D view over the physical byte span for this layer so
