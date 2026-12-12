@@ -2073,9 +2073,20 @@ def _build_dsa_schedule_multi_row_kernel(
 def _split_index_k_cache_runtime_views(
     index_k_cache: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if index_k_cache.ndim != 2:
+        raise ValueError(
+            f"index_k_cache must have rank 2, got shape={tuple(index_k_cache.shape)}"
+        )
     if index_k_cache.stride(-1) != 1:
         raise ValueError(
             f"index_k_cache must have a contiguous last dimension, got stride={index_k_cache.stride()}"
+        )
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
+        index_k_cache.shape[1]
+    ):
+        raise ValueError(
+            "index_k_cache page stride must be at least page width "
+            f"{int(index_k_cache.shape[1])}, got stride={index_k_cache.stride()}"
         )
     num_pages = index_k_cache.shape[0]
     data_bytes = _PAGE_SIZE * _INDEX_HEAD_DIM
@@ -2143,6 +2154,10 @@ def supports_paged_logits_kernel(
     if index_k_cache.dtype != torch.uint8:
         return False
     if index_k_cache.stride(-1) != 1:
+        return False
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
+        index_k_cache.shape[1]
+    ):
         return False
     if real_page_table.dtype != torch.int32 or seqlens_per_query.dtype != torch.int32:
         return False

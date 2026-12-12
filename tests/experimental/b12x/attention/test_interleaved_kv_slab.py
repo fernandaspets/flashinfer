@@ -1,0 +1,1175 @@
+"""Interleaved KV slab contract and SM120 0-ULP parity tests.
+
+Covers the DeepSeek-V4.1-Flash 8-plane ``[num_pages, 113_920]`` (445 * 256 B,
+zero-padding) interleaved indexed/MXFP4-index KV slab plus 2-plane interleaved
+SWA slabs:
+  - CPU fail-closed contract checks for MLA cache layout, prefill/decode block
+    stride validation, empty non-contiguous base views, and FP8 DSA stride
+    validation.
+  - SM120 GPU 0-ULP parity vs contiguous pools across cache writers, all five
+    MXFP4 DSA routes (including CUDAGraph and dynamic pool growth), compressed
+    sparse MLA decode/extend/fused-MXFP8-WO (including CUDAGraph), and FP8 DSA.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x.attention import compressed_sparse_mla, dsa_indexer
+from b12x.attention.compressed_sparse_mla._tuning import TUNING as MLA_TUNING
+from b12x.attention._shared.mla import (
+    kernel as decode_kernel,
+    prefill as prefill_dispatch,
+    prefill_mg,
+)
+from b12x.attention._shared.mla.compressed_api import _validate_compressed_cache_layout
+from b12x.attention._shared.mla.kv_cache import page_nbytes
+from b12x.attention._shared.mla.traits import (
+    ComputeMode,
+    ModelType,
+    ScaleFormat,
+    make_unified_traits,
+)
+from b12x.attention.dsa_indexer import (
+    api as dsa_api,
+    kernel as dsa_kernel,
+    paged as dsa_paged,
+)
+from b12x.attention.dsa_indexer.reference import pack_index_k_cache_reference
+from b12x.gemm._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
+from b12x.preparation import PreparationSession, PreparedCall
+from tests.experimental.b12x.conftest import require_b12x
+
+_SM_SCALE = 512**-0.5
+
+# Exact DeepSeek-V4.1-Flash 8-plane interleaved indexed/index slab geometry:
+#   L2/L8/L14 indexed (ps=64, 18432 B) + L2/L8/L14 MXFP4 index (ps=64, 4352 B)
+#   L20 indexed (ps=128, 36864 B) + L20 MXFP4 index (ps=128, 8704 B)
+# Total: 3 * (18432 + 4352) + (36864 + 8704) = 113_920 B = 445 * 256 B.
+_DSV41_PLANES: tuple[tuple[str, int, int], ...] = (
+    ("l2_indexed", 0, 18_432),
+    ("l2_index", 18_432, 4_352),
+    ("l8_indexed", 22_784, 18_432),
+    ("l8_index", 41_216, 4_352),
+    ("l14_indexed", 45_568, 18_432),
+    ("l14_index", 64_000, 4_352),
+    ("l20_indexed", 68_352, 36_864),
+    ("l20_index", 105_216, 8_704),
+)
+_DSV41_SLAB_BYTES = 113_920
+_DSV41_SWA_PAGE_BYTES = 128 * 528  # 67_584 B = 264 * 256 B
+_DSV41_SWA_SLAB_BYTES = 2 * _DSV41_SWA_PAGE_BYTES  # 135_168 B
+_FP8_INDEX_PAGE_BYTES = 64 * (128 + 4)  # 8_448 B
+
+
+def _require_device() -> torch.device:
+    require_b12x()
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def _noop_prepare_call(_state) -> PreparedCall:
+    return PreparedCall(run=lambda: None)
+
+
+def _slice_dsv41_slab(slab: torch.Tensor) -> dict[str, torch.Tensor]:
+    return {
+        name: slab[:, offset : offset + width] for name, offset, width in _DSV41_PLANES
+    }
+
+
+def _assert_mxfp4_topk_parity(
+    actual_idx: torch.Tensor,
+    actual_scores: torch.Tensor,
+    ref_idx: torch.Tensor,
+    ref_scores: torch.Tensor,
+) -> None:
+    """Compare MXFP4 top-k outputs allowing CTA tie-breaking at the 512th cutoff."""
+    assert actual_idx.shape == ref_idx.shape
+    assert actual_scores.shape == ref_scores.shape
+    act_sorted, _ = torch.sort(actual_scores, dim=-1, descending=True)
+    ref_sorted, _ = torch.sort(ref_scores, dim=-1, descending=True)
+    assert torch.equal(act_sorted, ref_sorted)
+    for row in range(actual_idx.shape[0]):
+        cutoff = float(ref_sorted[row, -1].item())
+        act_strict = {
+            int(i)
+            for i, s in zip(actual_idx[row].tolist(), actual_scores[row].tolist())
+            if i >= 0 and s > cutoff
+        }
+        ref_strict = {
+            int(i)
+            for i, s in zip(ref_idx[row].tolist(), ref_scores[row].tolist())
+            if i >= 0 and s > cutoff
+        }
+        assert act_strict == ref_strict
+
+
+def test_cache_base_tensor_empty_and_interleaved_views() -> None:
+    """Both decode and prefill_mg _cache_base_tensor preserve offsets and handle empty views."""
+    slab = torch.empty((4, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    planes = _slice_dsv41_slab(slab)
+
+    for helper in (decode_kernel._cache_base_tensor, prefill_mg._cache_base_tensor):
+        for _name, offset, width in _DSV41_PLANES:
+            view = slab[:, offset : offset + width]
+            base = helper(view)
+            assert base.ndim == 1
+            assert base.stride() == (1,)
+            assert base.data_ptr() == view.data_ptr()
+            assert base.numel() == (4 - 1) * _DSV41_SLAB_BYTES + width
+
+        empty_pages = slab[:0, 68_352 : 68_352 + 36_864]
+        assert empty_pages.shape == (0, 36_864)
+        assert empty_pages.stride() == (_DSV41_SLAB_BYTES, 1)
+        empty_base = helper(empty_pages)
+        assert empty_base.shape == (0,)
+        assert empty_base.stride() == (1,)
+        assert empty_base.data_ptr() == empty_pages.data_ptr()
+
+        empty_cols = torch.as_strided(
+            slab, size=(4, 0), stride=(_DSV41_SLAB_BYTES, 1), storage_offset=18_432
+        )
+        assert empty_cols.shape == (4, 0)
+        assert empty_cols.stride() == (_DSV41_SLAB_BYTES, 1)
+        empty_cols_base = helper(empty_cols)
+        assert empty_cols_base.shape == (0,)
+        assert empty_cols_base.stride() == (1,)
+        assert empty_cols_base.data_ptr() == empty_cols.data_ptr()
+
+    assert len(planes) == 8
+
+
+def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
+    """Decode, prefill dispatch, and prefill_mg reject overlapping DSV4.1 strides."""
+    slab = torch.empty((4, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    swa_slab = torch.empty((4, _DSV41_SWA_SLAB_BYTES), dtype=torch.uint8)
+
+    cases = (
+        (
+            "swa",
+            128,
+            528,
+            _DSV41_SWA_PAGE_BYTES,
+            swa_slab[:, _DSV41_SWA_PAGE_BYTES:],
+            _DSV41_SWA_SLAB_BYTES,
+        ),
+        (
+            "l2_indexed",
+            64,
+            288,
+            18_432,
+            slab[:, 0:18_432],
+            _DSV41_SLAB_BYTES,
+        ),
+        (
+            "l20_indexed",
+            128,
+            288,
+            36_864,
+            slab[:, 68_352 : 68_352 + 36_864],
+            _DSV41_SLAB_BYTES,
+        ),
+    )
+
+    helpers = (
+        lambda cache, ps, rec: decode_kernel._cache_block_stride_bytes(
+            cache, page_size=ps, model_type=int(ModelType.DSV41), record_bytes=rec
+        ),
+        lambda cache, ps, rec: prefill_dispatch._cache_block_stride_bytes(
+            cache, page_size=ps, model_type=ModelType.DSV41, record_bytes=rec
+        ),
+        lambda cache, ps, rec: prefill_mg._cache_block_stride_bytes(
+            cache,
+            page_size=ps,
+            is_glm=False,
+            model_type=int(ModelType.DSV41),
+            record_bytes=rec,
+        ),
+    )
+
+    for _label, page_size, record_bytes, payload, interleaved, expected_stride in cases:
+        contig = torch.empty((4, payload), dtype=torch.uint8)
+        overlapping = torch.as_strided(
+            torch.empty(payload + 4096, dtype=torch.uint8),
+            size=(4, payload),
+            stride=(1024, 1),
+        )
+        just_under = torch.as_strided(
+            torch.empty(4 * payload, dtype=torch.uint8),
+            size=(4, payload),
+            stride=(payload - 16, 1),
+        )
+        for resolve in helpers:
+            assert resolve(contig, page_size, record_bytes) == payload
+            assert resolve(interleaved, page_size, record_bytes) == expected_stride
+            with pytest.raises(ValueError, match="smaller than page payload"):
+                resolve(overlapping, page_size, record_bytes)
+            with pytest.raises(ValueError, match="smaller than page payload"):
+                resolve(just_under, page_size, record_bytes)
+
+
+def test_validate_compressed_cache_layout_rejects_overlapping_stride() -> None:
+    """_validate_compressed_cache_layout accepts interleaved slabs and rejects overlaps."""
+    slab = torch.empty((4, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    swa_slab = torch.empty((4, _DSV41_SWA_SLAB_BYTES), dtype=torch.uint8)
+
+    _validate_compressed_cache_layout(
+        swa_slab[:, _DSV41_SWA_PAGE_BYTES:],
+        page_size=128,
+        name="swa_k_cache",
+        cache_format="deepseek_v41",
+        cache_kind="swa",
+    )
+    _validate_compressed_cache_layout(
+        slab[:, 68_352 : 68_352 + 36_864],
+        page_size=128,
+        name="indexed_k_cache",
+        cache_format="deepseek_v41",
+        cache_kind="indexed",
+    )
+    _validate_compressed_cache_layout(
+        slab[:0, 68_352 : 68_352 + 36_864],
+        page_size=128,
+        name="indexed_k_cache",
+        cache_format="deepseek_v41",
+        cache_kind="indexed",
+        allow_empty=True,
+    )
+
+    overlapping_v41 = torch.as_strided(
+        torch.empty(40_960, dtype=torch.uint8),
+        size=(4, 36_864),
+        stride=(1024, 1),
+    )
+    with pytest.raises(ValueError, match="page stride 1024 must be at least"):
+        _validate_compressed_cache_layout(
+            overlapping_v41,
+            page_size=128,
+            name="indexed_k_cache",
+            cache_format="deepseek_v41",
+            cache_kind="indexed",
+        )
+
+    v4_width = page_nbytes(64, cache_format="deepseek_v4", cache_kind="swa")
+    overlapping_v4 = torch.as_strided(
+        torch.empty(v4_width + 4096, dtype=torch.uint8),
+        size=(4, v4_width),
+        stride=(1024, 1),
+    )
+    with pytest.raises(ValueError, match="page stride 1024 must be at least"):
+        _validate_compressed_cache_layout(
+            overlapping_v4,
+            page_size=64,
+            name="swa_k_cache",
+            cache_format="deepseek_v4",
+            cache_kind="swa",
+        )
+
+
+def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP8 DSA runtime views, support gate, gather, and bind() fail closed on bad strides."""
+    slab = torch.empty((4, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    interleaved = slab[:, 0:_FP8_INDEX_PAGE_BYTES]
+    overlapping = torch.as_strided(
+        torch.empty(_FP8_INDEX_PAGE_BYTES + 4096, dtype=torch.uint8),
+        size=(4, _FP8_INDEX_PAGE_BYTES),
+        stride=(1024, 1),
+    )
+
+    q_view, s_view = dsa_kernel._split_index_k_cache_runtime_views(interleaved)
+    assert q_view.stride(0) == _DSV41_SLAB_BYTES
+    assert s_view.stride(0) == _DSV41_SLAB_BYTES // 4
+
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_kernel._split_index_k_cache_runtime_views(overlapping)
+    with pytest.raises(ValueError, match="rank 2"):
+        dsa_kernel._split_index_k_cache_runtime_views(
+            torch.empty((4, 64, 132), dtype=torch.uint8)
+        )
+
+    # _prepare_shared_paged_supertile validates before touching scratch or launching Triton.
+    with pytest.raises(ValueError, match="non-overlapping pages"):
+        dsa_paged._prepare_shared_paged_supertile(
+            index_k_cache=overlapping,
+            real_page_table=torch.zeros((1, 4), dtype=torch.int32),
+            seqlens_per_query=torch.full((1,), 64, dtype=torch.int32),
+            scratch=None,
+            q_rows=1,
+            page_table_width=4,
+            page_begin=0,
+            supertile_tokens=256,
+        )
+
+    # FP8 dsa_indexer.bind() rejects mismatched strides, overlaps, and alignment drops.
+    caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=4,
+        max_q_rows=2,
+        max_page_table_width=4,
+        topk=2,
+    )
+    inputs = dict(
+        q_fp8=torch.empty((2, 4, 128), dtype=torch.float8_e4m3fn),
+        query_weights=torch.empty((2, 4), dtype=torch.bfloat16),
+        index_k_cache=interleaved,
+        page_table=torch.zeros((2, 4), dtype=torch.int32),
+        cache_lengths=torch.full((2,), 64, dtype=torch.int32),
+        active_width=torch.full((1,), 256, dtype=torch.int32),
+        output_indices=torch.empty((2, 2), dtype=torch.int32),
+        output_scores=torch.empty((2, 2), dtype=torch.float32),
+    )
+    plan = dsa_indexer.plan(
+        caps, invocation=dsa_indexer.invocation_from_tensors(caps, **inputs)
+    )
+    dummy_caps = SimpleNamespace(
+        num_q_heads=4,
+        max_q_rows=2,
+        device=torch.device("cpu"),
+        shared_page_table=False,
+        output_physical_slots=False,
+    )
+    dummy_state = SimpleNamespace(
+        layout=SimpleNamespace(caps=dummy_caps),
+        bind=lambda **kw: kw,
+    )
+    monkeypatch.setattr(dsa_api, "require_prepared", lambda *_a, **_kw: dummy_state)
+
+    scratch = torch.empty(1, dtype=torch.uint8)
+    # Matching interleaved layout with a grown physical pool (4 -> 16 pages) succeeds.
+    grown_slab = torch.empty((16, _DSV41_SLAB_BYTES), dtype=torch.uint8)
+    grown_interleaved = grown_slab[:, 0:_FP8_INDEX_PAGE_BYTES]
+    bound = dsa_indexer.bind(
+        plan, scratch=scratch, **{**inputs, "index_k_cache": grown_interleaved}
+    )
+    assert bound.index_k_cache is grown_interleaved
+
+    # Mismatched contiguous stride fails closed instead of silently reading OOB.
+    contig_cache = torch.empty((16, _FP8_INDEX_PAGE_BYTES), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="do not match prepared FP8 DSA plan strides"):
+        dsa_indexer.bind(
+            plan, scratch=scratch, **{**inputs, "index_k_cache": contig_cache}
+        )
+
+    # Overlapping stride fails closed.
+    with pytest.raises(ValueError, match="contiguous non-overlapping pages"):
+        dsa_indexer.bind(
+            plan, scratch=scratch, **{**inputs, "index_k_cache": overlapping}
+        )
+
+    # Misaligned offset when plan declared 16-byte alignment fails closed.
+    unaligned_slab = torch.empty((4, _DSV41_SLAB_BYTES + 16), dtype=torch.uint8)
+    unaligned_view = torch.as_strided(
+        unaligned_slab,
+        size=(4, _FP8_INDEX_PAGE_BYTES),
+        stride=(_DSV41_SLAB_BYTES, 1),
+        storage_offset=1,
+    )
+    if interleaved.data_ptr() % 16 == 0:
+        with pytest.raises(ValueError, match="prepared alignment"):
+            dsa_indexer.bind(
+                plan, scratch=scratch, **{**inputs, "index_k_cache": unaligned_view}
+            )
+
+
+@torch.no_grad()
+def test_dsv41_interleaved_slab_writers_bit_exact_and_no_clobber() -> None:
+    """All 8 DSV4.1 indexed/index planes + SWA interleaved writers are 0-ULP and isolated."""
+    device = _require_device()
+    torch.manual_seed(17)
+    num_pages = 8
+    canary = 0xA5
+
+    slab = torch.full(
+        (num_pages, _DSV41_SLAB_BYTES), canary, dtype=torch.uint8, device=device
+    )
+    planes = _slice_dsv41_slab(slab)
+
+    # Prepare one MXFP4 writer plan per page size (64 for L2/L8/L14, 128 for L20).
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        writer_plans: dict[int, object] = {}
+        mla_writer_plans: dict[tuple[int, str], object] = {}
+        reqs = []
+        for ps in (64, 128):
+            caps = dsa_indexer.Caps(
+                device=device,
+                num_q_heads=32,
+                max_q_rows=2,
+                max_page_table_width=2,
+                topk=512,
+                page_size=ps,
+                cache_format="mxfp4",
+            )
+            p = dsa_indexer.plan(caps)
+            writer_plans[ps] = p
+            reqs.append(
+                p.request(name=f"mxfp4_writer_ps{ps}", prepare_call=_noop_prepare_call)
+            )
+        for ps, kind, max_rows in (
+            (64, "indexed", 3 * 64),
+            (128, "indexed", 3 * 128),
+            (128, "swa", 256),
+        ):
+            wp = compressed_sparse_mla.plan_cache_writer(
+                compressed_sparse_mla.CacheWriterQuery(
+                    max_rows=max_rows,
+                    page_size=ps,
+                    cache_kind=kind,
+                    cache_format="deepseek_v41",
+                ),
+                device=device,
+            )
+            mla_writer_plans[(ps, kind)] = wp
+            reqs.append(
+                wp.request(
+                    name=f"mla_writer_{kind}_ps{ps}", prepare_call=_noop_prepare_call
+                )
+            )
+        session.prepare(tuple(reqs))
+
+        # Populate selected pages on each plane and compare against contiguous reference.
+        refs: dict[str, torch.Tensor] = {}
+        for layer, ps in (("l2", 64), ("l8", 64), ("l14", 64), ("l20", 128)):
+            n_tok = 3 * ps
+            kv = torch.randn((n_tok, 512), dtype=torch.bfloat16, device=device)
+            idx_k = torch.randn((n_tok, 128), dtype=torch.bfloat16, device=device)
+            # Scatter across non-adjacent pages to catch any stride corruption.
+            page_ids = torch.tensor([1, 4, 6], dtype=torch.int64, device=device)
+            slots = (
+                page_ids.unsqueeze(1) * ps
+                + torch.arange(ps, dtype=torch.int64, device=device).unsqueeze(0)
+            ).reshape(-1)
+
+            idx_plane_name = f"{layer}_indexed"
+            key_plane_name = f"{layer}_index"
+            ref_indexed = torch.full(
+                (num_pages, ps * 288), canary, dtype=torch.uint8, device=device
+            )
+            ref_index = torch.full(
+                (num_pages, ps * 68), canary, dtype=torch.uint8, device=device
+            )
+
+            compressed_sparse_mla.write_cache(
+                kv,
+                planes[idx_plane_name],
+                slots,
+                plan=mla_writer_plans[(ps, "indexed")],
+            )
+            compressed_sparse_mla.write_cache(
+                kv,
+                ref_indexed,
+                slots,
+                plan=mla_writer_plans[(ps, "indexed")],
+            )
+            dsa_indexer.quantize_write_index_k_mxfp4(
+                writer_plans[ps],
+                idx_k,
+                index_k_cache=planes[key_plane_name],
+                slot_mapping=slots,
+            )
+            dsa_indexer.quantize_write_index_k_mxfp4(
+                writer_plans[ps],
+                idx_k,
+                index_k_cache=ref_index,
+                slot_mapping=slots,
+            )
+            refs[idx_plane_name] = ref_indexed
+            refs[key_plane_name] = ref_index
+
+        # Interleaved 2-plane SWA slab writer parity and isolation.
+        swa_slab = torch.full(
+            (num_pages, _DSV41_SWA_SLAB_BYTES), canary, dtype=torch.uint8, device=device
+        )
+        swa_plane0 = swa_slab[:, :_DSV41_SWA_PAGE_BYTES]
+        swa_plane1 = swa_slab[:, _DSV41_SWA_PAGE_BYTES:]
+        swa_ref = torch.full(
+            (num_pages, _DSV41_SWA_PAGE_BYTES), canary, dtype=torch.uint8, device=device
+        )
+        swa_kv = torch.randn((256, 512), dtype=torch.bfloat16, device=device)
+        swa_slots = torch.cat(
+            [
+                torch.arange(128, dtype=torch.int64, device=device) + 2 * 128,
+                torch.arange(128, dtype=torch.int64, device=device) + 5 * 128,
+            ]
+        )
+        compressed_sparse_mla.write_cache(
+            swa_kv,
+            swa_plane1,
+            swa_slots,
+            plan=mla_writer_plans[(128, "swa")],
+        )
+        compressed_sparse_mla.write_cache(
+            swa_kv,
+            swa_ref,
+            swa_slots,
+            plan=mla_writer_plans[(128, "swa")],
+        )
+        torch.cuda.synchronize(device)
+
+        for name, ref in refs.items():
+            assert torch.equal(planes[name], ref), f"mismatch on plane {name}"
+        assert torch.equal(swa_plane1, swa_ref)
+        assert bool((swa_plane0 == canary).all())
+
+
+@torch.no_grad()
+def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph() -> None:
+    """All 5 MXFP4 DSA routes match contiguous pools 0-ULP on [32, 113_920] inside CUDAGraph."""
+    device = _require_device()
+    torch.manual_seed(29)
+    num_pages = 32
+    slab = torch.zeros((num_pages, _DSV41_SLAB_BYTES), dtype=torch.uint8, device=device)
+    planes = _slice_dsv41_slab(slab)
+
+    # Routes covering every MXFP4 execution family:
+    #   1) DSAFusedIndexerKernel dense (L8, ps=64, rows=4)
+    #   2) DSAFusedIndexerKernel candidates (L8, ps=64, rows=4, max_candidates=2048)
+    #   3) MultiQueryFusedMXFP4 dense (L8, ps=64, rows=16)
+    #   4) HierarchicalFusedMXFP4 (L20, ps=128, rows=1, candidate_topk_blocks=2048)
+    #   5) MultiQueryHierarchicalMXFP4 (L20, ps=128, rows=16, candidate_topk_blocks=2048)
+    route_specs = (
+        ("fused_dense", "l8_index", 64, 4, 24, 0, 0),
+        ("fused_candidates", "l8_index", 64, 4, 24, 2048, 0),
+        ("multiquery_dense", "l8_index", 64, 16, 24, 0, 0),
+        ("hierarchical_single", "l20_index", 128, 1, 20, 0, 2048),
+        ("multiquery_hierarchical", "l20_index", 128, 16, 20, 0, 2048),
+    )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        plans = []
+        for name, _plane, ps, rows, pt_w, max_cand, cand_blocks in route_specs:
+            caps = dsa_indexer.Caps(
+                device=device,
+                num_q_heads=32,
+                max_q_rows=rows,
+                max_page_table_width=pt_w,
+                topk=512,
+                page_size=ps,
+                cache_format="mxfp4",
+                max_candidates=max_cand,
+                candidate_topk_blocks=cand_blocks,
+            )
+            plans.append((name, dsa_indexer.plan(caps)))
+        session.prepare(
+            tuple(
+                p.request(name=f"slab_{n}", prepare_call=_noop_prepare_call)
+                for n, p in plans
+            )
+        )
+
+        # Populate L8 (ps=64) and L20 (ps=128) index planes and contiguous copies.
+        contig_pools: dict[str, torch.Tensor] = {}
+        for plane_name, ps, plan_idx in (("l8_index", 64, 0), ("l20_index", 128, 3)):
+            n_tok = num_pages * ps
+            keys = torch.randn((n_tok, 128), dtype=torch.bfloat16, device=device)
+            slots = torch.arange(n_tok, dtype=torch.int64, device=device)
+            contig = torch.zeros((num_pages, ps * 68), dtype=torch.uint8, device=device)
+            dsa_indexer.quantize_write_index_k_mxfp4(
+                plans[plan_idx][1],
+                keys,
+                index_k_cache=planes[plane_name],
+                slot_mapping=slots,
+            )
+            dsa_indexer.quantize_write_index_k_mxfp4(
+                plans[plan_idx][1], keys, index_k_cache=contig, slot_mapping=slots
+            )
+            contig_pools[plane_name] = contig
+
+        for (name, plane_name, ps, rows, pt_w, max_cand, cand_blocks), (_, plan) in zip(
+            route_specs, plans, strict=True
+        ):
+            q_bf16 = torch.randn((rows, 32, 128), dtype=torch.bfloat16, device=device)
+            q_mxfp4 = torch.empty((rows, 32, 64), dtype=torch.uint8, device=device)
+            q_scales = torch.empty((rows, 32, 4), dtype=torch.uint8, device=device)
+            dsa_indexer.quantize_q_mxfp4(
+                plan, q_bf16, q_mxfp4=q_mxfp4, q_scales=q_scales
+            )
+            weights = torch.randn((rows, 32), dtype=torch.bfloat16, device=device)
+            # Non-monotonic page table spanning high & low pages of the 32-page slab.
+            perm = torch.randperm(num_pages, dtype=torch.int32, device=device)[:pt_w]
+            page_table = perm.unsqueeze(0).expand(rows, -1).contiguous()
+            width = pt_w * ps
+            cache_lengths = torch.full(
+                (rows,), width - 17, dtype=torch.int32, device=device
+            )
+            active_width = torch.tensor([width], dtype=torch.int32, device=device)
+
+            extra: dict[str, torch.Tensor | None] = {}
+            if max_cand:
+                extra["candidate_indices"] = (
+                    torch.arange(max_cand, dtype=torch.int32, device=device)
+                    .unsqueeze(0)
+                    .expand(rows, -1)
+                    .contiguous()
+                )
+                extra["candidate_lengths"] = torch.full(
+                    (rows,), min(max_cand, width - 17), dtype=torch.int32, device=device
+                )
+            if cand_blocks:
+                extra["candidate_output"] = torch.empty(
+                    (rows, cand_blocks * 8), dtype=torch.int32, device=device
+                )
+                extra["candidate_output_lengths"] = torch.empty(
+                    (rows,), dtype=torch.int32, device=device
+                )
+
+            (spec,) = dsa_indexer.scratch_specs(plan, device=device)
+            scratch_slab = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            scratch_ref = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            out_idx_slab = torch.empty((rows, 512), dtype=torch.int32, device=device)
+            out_scr_slab = torch.empty((rows, 512), dtype=torch.float32, device=device)
+            out_idx_ref = torch.empty_like(out_idx_slab)
+            out_scr_ref = torch.empty_like(out_scr_slab)
+
+            extra_ref = {
+                k: v.clone() if isinstance(v, torch.Tensor) else v
+                for k, v in extra.items()
+            }
+
+            binding_slab = dsa_indexer.bind(
+                plan,
+                scratch=scratch_slab,
+                q_mxfp4=q_mxfp4,
+                q_scales=q_scales,
+                query_weights=weights,
+                index_k_cache=planes[plane_name],
+                page_table=page_table,
+                cache_lengths=cache_lengths,
+                active_width=active_width,
+                output_indices=out_idx_slab,
+                output_scores=out_scr_slab,
+                **extra,
+            )
+            binding_ref = dsa_indexer.bind(
+                plan,
+                scratch=scratch_ref,
+                q_mxfp4=q_mxfp4,
+                q_scales=q_scales,
+                query_weights=weights,
+                index_k_cache=contig_pools[plane_name],
+                page_table=page_table,
+                cache_lengths=cache_lengths,
+                active_width=active_width,
+                output_indices=out_idx_ref,
+                output_scores=out_scr_ref,
+                **extra_ref,
+            )
+
+            # Capture and replay interleaved slab execution inside CUDAGraph.
+            dsa_indexer.run(binding_slab)
+            torch.cuda.synchronize(device)
+            out_idx_slab.fill_(-1)
+            out_scr_slab.zero_()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                dsa_indexer.run(binding_slab)
+            graph.replay()
+            dsa_indexer.run(binding_ref)
+            torch.cuda.synchronize(device)
+
+            if cand_blocks:
+                assert torch.equal(
+                    extra["candidate_output_lengths"],
+                    extra_ref["candidate_output_lengths"],
+                ), f"{name}: candidate_output_lengths mismatch"
+            _assert_mxfp4_topk_parity(
+                out_idx_slab, out_scr_slab, out_idx_ref, out_scr_ref
+            )
+
+
+@torch.no_grad()
+def test_dsv41_interleaved_slab_compressed_mla_decode_extend_and_fused_wo() -> None:
+    """DSV4.1 compressed MLA decode, extend, and fused MXFP8 WO match contiguous 0-ULP on slabs."""
+    device = _require_device()
+    torch.manual_seed(41)
+
+    small_pages = 4
+    large_pages = 32
+    swa_slab = torch.zeros(
+        (large_pages, _DSV41_SWA_SLAB_BYTES), dtype=torch.uint8, device=device
+    )
+    idx_slab = torch.zeros(
+        (large_pages, _DSV41_SLAB_BYTES), dtype=torch.uint8, device=device
+    )
+    swa_interleaved = swa_slab[:, _DSV41_SWA_PAGE_BYTES:]
+    l20_interleaved = idx_slab[:, 68_352 : 68_352 + 36_864]
+    swa_contig = torch.zeros(
+        (large_pages, _DSV41_SWA_PAGE_BYTES), dtype=torch.uint8, device=device
+    )
+    l20_contig = torch.zeros((large_pages, 36_864), dtype=torch.uint8, device=device)
+
+    n_tok = large_pages * 128
+    swa_kv = torch.randn((n_tok, 512), dtype=torch.bfloat16, device=device)
+    l20_kv = torch.randn((n_tok, 512), dtype=torch.bfloat16, device=device)
+    slots = torch.arange(n_tok, dtype=torch.int64, device=device)
+
+    # Prepare on a small 4-page slab, then bind and execute on the grown 32-page slab.
+    swa_small = swa_interleaved[:small_pages]
+    l20_small = l20_interleaved[:small_pages]
+    heads = 32
+    rows = 4
+    swa_w = 512
+    idx_w = 512
+
+    q = torch.randn((rows, heads, 512), dtype=torch.bfloat16, device=device)
+    # Spread indices across pages 0..31 to verify stride multiplication on grown pool.
+    swa_indices = (
+        torch.randint(0, large_pages, (rows, swa_w), dtype=torch.int32, device=device)
+        * 128
+        + torch.randint(0, 128, (rows, swa_w), dtype=torch.int32, device=device)
+    ).contiguous()
+    swa_lengths = torch.full((rows,), swa_w - 7, dtype=torch.int32, device=device)
+    idx_page_table = (
+        torch.randperm(large_pages, dtype=torch.int32, device=device)[:8]
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_logical = (
+        torch.randint(0, 8 * 128, (rows, idx_w), dtype=torch.int32, device=device)
+    ).contiguous()
+    idx_lengths = torch.full((rows,), idx_w - 13, dtype=torch.int32, device=device)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        swa_wp = compressed_sparse_mla.plan_cache_writer(
+            compressed_sparse_mla.CacheWriterQuery(
+                max_rows=n_tok,
+                page_size=128,
+                cache_kind="swa",
+                cache_format="deepseek_v41",
+            ),
+            device=device,
+        )
+        idx_wp = compressed_sparse_mla.plan_cache_writer(
+            compressed_sparse_mla.CacheWriterQuery(
+                max_rows=n_tok,
+                page_size=128,
+                cache_kind="indexed",
+                cache_format="deepseek_v41",
+            ),
+            device=device,
+        )
+        session.prepare(
+            (
+                swa_wp.request(name="mla_swa_wp", prepare_call=_noop_prepare_call),
+                idx_wp.request(name="mla_idx_wp", prepare_call=_noop_prepare_call),
+            )
+        )
+        compressed_sparse_mla.write_cache(swa_kv, swa_interleaved, slots, plan=swa_wp)
+        compressed_sparse_mla.write_cache(swa_kv, swa_contig, slots, plan=swa_wp)
+        compressed_sparse_mla.write_cache(l20_kv, l20_interleaved, slots, plan=idx_wp)
+        compressed_sparse_mla.write_cache(l20_kv, l20_contig, slots, plan=idx_wp)
+
+        for mode in ("decode", "extend"):
+            for compute_mode in ("fp8", "bf16"):
+                caps = compressed_sparse_mla.Caps(
+                    device=device,
+                    num_q_heads=heads,
+                    max_q_rows=rows,
+                    max_width=swa_w + idx_w,
+                    swa_width=swa_w,
+                    indexed_width=idx_w,
+                    swa_page_size=128,
+                    indexed_page_size=128,
+                    cache_format="deepseek_v41",
+                    mode=mode,
+                    max_chunks_per_row=4,
+                    use_cuda_graph=True,
+                    compute_mode="auto" if compute_mode == "fp8" else "bf16",
+                )
+                out_slab = torch.empty_like(q)
+                out_ref = torch.empty_like(q)
+                invocation = compressed_sparse_mla.invocation_from_tensors(
+                    q=q,
+                    swa_k_cache=swa_small,
+                    indexed_k_cache=l20_small,
+                    out=out_slab,
+                    return_lse=True,
+                    lse_scale="natural",
+                )
+                plan = compressed_sparse_mla.plan(caps, invocation=invocation)
+                if compute_mode == "fp8":
+                    execution = replace(
+                        MLA_TUNING.configure(
+                            plan.query, device=session.device.identity
+                        ).default,
+                        v41_compute_mode="fp8",
+                        v41_heads_per_block=16,
+                    )
+                    plan = compressed_sparse_mla.plan(
+                        caps, invocation=invocation, override=execution
+                    )
+                session.prepare(
+                    (
+                        plan.request(
+                            name=f"mla_{mode}_{compute_mode}",
+                            prepare_call=_noop_prepare_call,
+                        ),
+                    )
+                )
+
+                (spec,) = plan.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                binding = compressed_sparse_mla.bind(
+                    plan,
+                    scratch=scratch,
+                    q=q,
+                    swa_indices=swa_indices,
+                    swa_lengths=swa_lengths,
+                    indexed_indices=idx_logical,
+                    indexed_lengths=idx_lengths,
+                    indexed_page_table=idx_page_table,
+                )
+
+                # Replay interleaved slab path inside CUDAGraph.
+                _, lse_slab = compressed_sparse_mla.run(
+                    binding=binding,
+                    swa_k_cache=swa_interleaved,
+                    indexed_k_cache=l20_interleaved,
+                    sm_scale=_SM_SCALE,
+                    out=out_slab,
+                    return_lse=True,
+                    lse_scale="natural",
+                )
+                torch.cuda.synchronize(device)
+                out_slab.zero_()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _, lse_slab = compressed_sparse_mla.run(
+                        binding=binding,
+                        swa_k_cache=swa_interleaved,
+                        indexed_k_cache=l20_interleaved,
+                        sm_scale=_SM_SCALE,
+                        out=out_slab,
+                        return_lse=True,
+                        lse_scale="natural",
+                    )
+                graph.replay()
+                lse_slab_copy = lse_slab.clone()
+
+                _, lse_ref = compressed_sparse_mla.run(
+                    binding=binding,
+                    swa_k_cache=swa_contig,
+                    indexed_k_cache=l20_contig,
+                    sm_scale=_SM_SCALE,
+                    out=out_ref,
+                    return_lse=True,
+                    lse_scale="natural",
+                )
+                torch.cuda.synchronize(device)
+
+                assert torch.equal(out_slab, out_ref), (
+                    f"{mode}/{compute_mode} out mismatch"
+                )
+                assert torch.equal(lse_slab_copy, lse_ref), (
+                    f"{mode}/{compute_mode} lse mismatch"
+                )
+
+                # Overlapping indexed_k_cache stride must fail closed in both decode & extend.
+                bad_indexed = torch.as_strided(
+                    l20_contig.reshape(-1),
+                    size=(large_pages, 36_864),
+                    stride=(1024, 1),
+                )
+                with pytest.raises(
+                    ValueError, match="page stride|smaller than page payload"
+                ):
+                    compressed_sparse_mla.run(
+                        binding=binding,
+                        swa_k_cache=swa_interleaved,
+                        indexed_k_cache=bad_indexed,
+                        sm_scale=_SM_SCALE,
+                        out=out_slab,
+                        return_lse=True,
+                        lse_scale="natural",
+                    )
+
+    # Fused MLA -> MXFP8 WO epilogue on interleaved SWA + L20 slab inside CUDAGraph.
+    traits = replace(
+        make_unified_traits(
+            ModelType.DSV41,
+            ComputeMode.BF16,
+            ScaleFormat.NVFP4_E4M3,
+            fp8_rope=False,
+        ),
+        fp8_internal=False,
+    )
+    hpg = 16
+    groups = heads // hpg
+    gw = hpg * 512
+    positions = torch.arange(rows, dtype=torch.int64, device=device)
+    cos_sin = torch.randn((rows, 64), dtype=torch.float32, device=device)
+    idx_phys = (
+        idx_page_table.gather(1, (idx_logical // 128).to(torch.int64)) * 128
+        + (idx_logical % 128)
+    ).to(torch.int32)
+
+    xq_slab = empty_mxfp8_rows_for_dense_gemm(
+        rows, gw, num_groups=groups, device=device
+    )
+    xq_ref = empty_mxfp8_rows_for_dense_gemm(rows, gw, num_groups=groups, device=device)
+    lse_slab = torch.empty((rows, heads), dtype=torch.float32, device=device)
+    lse_ref = torch.empty((rows, heads), dtype=torch.float32, device=device)
+
+    prefill_dispatch.run_unified_prefill(
+        q=q,
+        kv_cache=swa_interleaved,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=128,
+        topk_length=swa_lengths,
+        lse_out=lse_slab,
+        extra_kv_cache=l20_interleaved,
+        extra_indices=idx_phys,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=128,
+        traits_override=traits,
+        mg_enabled=True,
+        mxfp8_wo_out=xq_slab,
+        positions=positions,
+        cos_sin_cache=cos_sin,
+        mxfp8_heads_per_group=hpg,
+    )
+    torch.cuda.synchronize(device)
+    xq_slab.values.zero_()
+    lse_slab.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        prefill_dispatch.run_unified_prefill(
+            q=q,
+            kv_cache=swa_interleaved,
+            topk_indices=swa_indices,
+            sm_scale=_SM_SCALE,
+            page_block_size=128,
+            topk_length=swa_lengths,
+            lse_out=lse_slab,
+            extra_kv_cache=l20_interleaved,
+            extra_indices=idx_phys,
+            extra_topk_length=idx_lengths,
+            extra_page_block_size=128,
+            traits_override=traits,
+            mg_enabled=True,
+            mxfp8_wo_out=xq_slab,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            mxfp8_heads_per_group=hpg,
+        )
+    graph.replay()
+
+    prefill_dispatch.run_unified_prefill(
+        q=q,
+        kv_cache=swa_contig,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=128,
+        topk_length=swa_lengths,
+        lse_out=lse_ref,
+        extra_kv_cache=l20_contig,
+        extra_indices=idx_phys,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=128,
+        traits_override=traits,
+        mg_enabled=True,
+        mxfp8_wo_out=xq_ref,
+        positions=positions,
+        cos_sin_cache=cos_sin,
+        mxfp8_heads_per_group=hpg,
+    )
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(
+        xq_slab.values.view(torch.uint8), xq_ref.values.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_slab.scale_rows.view(torch.uint8), xq_ref.scale_rows.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_slab.scale_mma.view(torch.uint8), xq_ref.scale_mma.view(torch.uint8)
+    )
+    assert torch.equal(lse_slab.view(torch.uint32), lse_ref.view(torch.uint32))
+
+    # Direct prefill_mg call with overlapping DSV4.1 extra_kv_cache must fail closed.
+    bad_extra = torch.as_strided(
+        l20_contig.reshape(-1), size=(large_pages, 36_864), stride=(1024, 1)
+    )
+    with pytest.raises(ValueError, match="smaller than page payload"):
+        prefill_dispatch.run_unified_prefill(
+            q=q,
+            kv_cache=swa_interleaved,
+            topk_indices=swa_indices,
+            sm_scale=_SM_SCALE,
+            page_block_size=128,
+            topk_length=swa_lengths,
+            lse_out=lse_slab,
+            extra_kv_cache=bad_extra,
+            extra_indices=idx_phys,
+            extra_topk_length=idx_lengths,
+            extra_page_block_size=128,
+            traits_override=traits,
+            mg_enabled=True,
+            mxfp8_wo_out=xq_slab,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            mxfp8_heads_per_group=hpg,
+        )
+
+
+@torch.no_grad()
+def test_fp8_dsa_interleaved_slab_parity_and_mismatched_stride_rejected() -> None:
+    """Prepared FP8 DSA matches contiguous 0-ULP on interleaved slabs and rejects wrong strides."""
+    device = _require_device()
+    torch.manual_seed(53)
+    rows, heads, pages, topk = 4, 32, 16, 512
+
+    q_fp8 = torch.randn((rows, heads, 128), device=device).to(torch.float8_e4m3fn)
+    weights = torch.randn((rows, heads), dtype=torch.float32, device=device)
+    cache_contig = pack_index_k_cache_reference(
+        torch.randn((pages * 64, 128), device=device)
+    )
+    slab = torch.zeros((pages, _DSV41_SLAB_BYTES), dtype=torch.uint8, device=device)
+    cache_slab = slab[:, 256 : 256 + _FP8_INDEX_PAGE_BYTES]
+    cache_slab.copy_(cache_contig)
+
+    page_table = (
+        torch.randperm(pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    lengths = torch.full((rows,), pages * 64 - 11, dtype=torch.int32, device=device)
+    active_width = torch.tensor([pages * 64], dtype=torch.int32, device=device)
+    out_idx_slab = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    out_scr_slab = torch.empty((rows, topk), dtype=torch.float32, device=device)
+    out_idx_ref = torch.empty_like(out_idx_slab)
+    out_scr_ref = torch.empty_like(out_scr_slab)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=pages,
+        topk=topk,
+        mode="decode",
+    )
+    # Prepare on a 4-page interleaved view, then bind on the 16-page interleaved view.
+    base_inputs = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        page_table=page_table,
+        cache_lengths=lengths,
+        active_width=active_width,
+        output_indices=out_idx_slab,
+        output_scores=out_scr_slab,
+    )
+    plan_slab = dsa_indexer.plan(
+        caps,
+        invocation=dsa_indexer.invocation_from_tensors(
+            caps, **base_inputs, index_k_cache=cache_slab[:4]
+        ),
+    )
+    plan_ref = dsa_indexer.plan(
+        caps,
+        invocation=dsa_indexer.invocation_from_tensors(
+            caps,
+            **{
+                **base_inputs,
+                "output_indices": out_idx_ref,
+                "output_scores": out_scr_ref,
+            },
+            index_k_cache=cache_contig[:4],
+        ),
+    )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+
+        def _prep_call(plan_obj, cache_tensor, out_i, out_s):
+            def _prepare(state):
+                (spec,) = state.layout.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                runtime = state.bind(
+                    scratch=scratch,
+                    real_page_table=page_table,
+                    cache_seqlens_int32=lengths,
+                    active_width=active_width,
+                    expected_num_q_heads=heads,
+                    shared_page_table=False,
+                    output_physical_slots=False,
+                )
+                return PreparedCall(
+                    run=lambda: state.run(
+                        runtime,
+                        q_fp8=q_fp8,
+                        query_weights=weights,
+                        index_k_cache=cache_tensor,
+                        output_indices=out_i,
+                        output_scores=out_s,
+                    ),
+                    owners=(scratch, runtime),
+                )
+
+            return _prepare
+
+        session.prepare(
+            (
+                plan_slab.request(
+                    name="fp8_slab",
+                    prepare_call=_prep_call(
+                        plan_slab, cache_slab, out_idx_slab, out_scr_slab
+                    ),
+                ),
+                plan_ref.request(
+                    name="fp8_ref",
+                    prepare_call=_prep_call(
+                        plan_ref, cache_contig, out_idx_ref, out_scr_ref
+                    ),
+                ),
+            )
+        )
+
+        (spec_s,) = dsa_indexer.scratch_specs(plan_slab, device=device)
+        scratch_s = torch.empty(spec_s.shape, dtype=spec_s.dtype, device=device)
+        (spec_r,) = dsa_indexer.scratch_specs(plan_ref, device=device)
+        scratch_r = torch.empty(spec_r.shape, dtype=spec_r.dtype, device=device)
+
+        # Binding a mismatched contiguous stride into the interleaved plan must fail closed.
+        with pytest.raises(
+            ValueError, match="do not match prepared FP8 DSA plan strides"
+        ):
+            dsa_indexer.bind(
+                plan_slab, scratch=scratch_s, **base_inputs, index_k_cache=cache_contig
+            )
+
+        bind_slab = dsa_indexer.bind(
+            plan_slab, scratch=scratch_s, **base_inputs, index_k_cache=cache_slab
+        )
+        bind_ref = dsa_indexer.bind(
+            plan_ref,
+            scratch=scratch_r,
+            **{
+                **base_inputs,
+                "output_indices": out_idx_ref,
+                "output_scores": out_scr_ref,
+            },
+            index_k_cache=cache_contig,
+        )
+
+        dsa_indexer.run(bind_slab)
+        dsa_indexer.run(bind_ref)
+        torch.cuda.synchronize(device)
+
+        slab_sorted, _ = torch.sort(out_scr_slab, dim=-1, descending=True)
+        ref_sorted, _ = torch.sort(out_scr_ref, dim=-1, descending=True)
+        assert torch.equal(slab_sorted, ref_sorted)

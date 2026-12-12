@@ -285,6 +285,8 @@ def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
         return cache.reshape(-1)
     if cache.ndim < 2:
         return cache
+    if not all(cache.shape):
+        return torch.as_strided(cache, size=(0,), stride=(1,))
 
     # Packed vLLM cache views retain page subdimensions and a storage_offset
     # into a larger per-block allocation. The MG kernels do raw pointer-offset
@@ -300,21 +302,24 @@ def _cache_block_stride_bytes(
     cache: torch.Tensor,
     *,
     page_size: int,
-    is_glm: bool,
+    is_glm: bool = False,
+    model_type: int | None = None,
     record_bytes: int | None = None,
 ) -> int:
     from b12x.attention._shared.mla.compressed_reference import (
         COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     )
 
-    if is_glm:
-        # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
-        # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
+    is_dsv41 = model_type == ModelType.DSV41
+    if is_glm or is_dsv41:
+        # GLM-family / DSV4.1 per-token contiguous record: 656B (ARBITRARY_FP32),
+        # 432B (NVFP4_E4M3), 528B (DSV4.1 SWA), or 288B (DSV4.1 indexed).
+        # ``record_bytes`` comes from traits.kv_gmem_stride (or 288 for DSV4.1 extra).
         rec = int(record_bytes) if record_bytes is not None else _GLM_IO_STRIDE
         expected = int(page_size) * rec
     else:
         expected = int(page_size) * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    if is_glm and cache.is_contiguous():
+    if is_glm and not is_dsv41 and cache.is_contiguous():
         return expected
     # Use the tensor's physical page stride for padded views.
     if cache.ndim >= 2:
@@ -9884,15 +9889,13 @@ def run_unified_prefill_mg(
         attn_sink_t = topk_length.view(torch.float32).as_strided((1,), (1,))
 
     if stride_kv_block is None:
-        if model_type == ModelType.DSV41:
-            stride_kv_block = int(kv_cache.stride(0)) * kv_cache.element_size()
-        else:
-            stride_kv_block = _cache_block_stride_bytes(
-                kv_cache,
-                page_size=int(page_block_size),
-                is_glm=bool(is_glm),
-                record_bytes=int(traits.kv_gmem_stride),
-            )
+        stride_kv_block = _cache_block_stride_bytes(
+            kv_cache,
+            page_size=int(page_block_size),
+            is_glm=bool(is_glm),
+            model_type=int(model_type),
+            record_bytes=int(traits.kv_gmem_stride),
+        )
 
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
@@ -9917,16 +9920,13 @@ def run_unified_prefill_mg(
         # its per-token length. row_xor = (pbs_extra == 2) (FI USE_WFP8_ROW_XOR).
         pbs_extra = int(extra_page_block_size)
         if stride_extra_kv_block is None:
-            if model_type == ModelType.DSV41:
-                stride_extra_kv_block = (
-                    int(extra_kv_cache.stride(0)) * extra_kv_cache.element_size()
-                )
-            else:
-                stride_extra_kv_block = _cache_block_stride_bytes(
-                    extra_kv_cache,
-                    page_size=pbs_extra,
-                    is_glm=False,
-                )
+            stride_extra_kv_block = _cache_block_stride_bytes(
+                extra_kv_cache,
+                page_size=pbs_extra,
+                is_glm=False,
+                model_type=int(model_type),
+                record_bytes=288 if model_type == ModelType.DSV41 else None,
+            )
         extra_topk = int(extra_indices.shape[1])
         num_extra_tiles = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         num_tiles = num_main_tiles + num_extra_tiles
