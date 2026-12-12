@@ -32,7 +32,7 @@ from b12x.comm.pcie.pcie_ep_a2a import ep_all_to_all_reference
 
 from ._ptxas_helpers import (
     compile_and_ptxas_check as _compile_and_ptxas_check,
-    is_triton_cuda129_ptxas as _is_triton_cuda129_ptxas,
+    is_cuda129_ptxas as _is_cuda129_ptxas,
     ptxas_version as _ptxas_version,
     require_ptxas as _require_ptxas,
     resolve_ptxas as _resolve_ptxas,
@@ -440,14 +440,14 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
     p_f32 = make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     # Verify all four ranks of 4-bank DispatchPush compile with strict 0 B stack /
-    # 0 B spill. Only Triton's bundled CUDA 12.9 ptxas on CPU-only runners exhibits
-    # a 1-register (8 B stack / 4 B spill) prologue allocation cliff at 48 regs on
-    # my_rank=0 while ranks 1..3 remain 0 B / 0 B; CUDA 13+ and all non-Triton
-    # toolkits stay strictly 0 B / 0 B across all four ranks.
+    # 0 B spill. CUDA 12.9 ptxas (both Triton's bundled binary and standalone
+    # CUDA 12.9 toolkits) exhibits a 1-register (8 B stack / 4 B spill) prologue
+    # allocation cliff at 48 regs on my_rank=0 while ranks 1..3 remain 0 B / 0 B;
+    # CUDA 13+ stays strictly 0 B / 0 B across all four ranks.
     ptxas_path = _require_ptxas()
-    is_triton_129 = _is_triton_cuda129_ptxas(ptxas_path)
+    is_cuda_129 = _is_cuda129_ptxas(ptxas_path)
     for my_rank in range(4):
-        allow_triton_129_rank0_cliff = my_rank == 0 and is_triton_129
+        allow_cuda_129_rank0_cliff = my_rank == 0 and is_cuda_129
         _compile_and_ptxas_check(
             _EpDispatchPushLaunch(layout=lay4, my_rank=my_rank),
             p_bf16,
@@ -463,8 +463,8 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
             Int32(512),
             Int32(16),
             stream,
-            max_stack_bytes=8 if allow_triton_129_rank0_cliff else 0,
-            max_spill_bytes=4 if allow_triton_129_rank0_cliff else 0,
+            max_stack_bytes=8 if allow_cuda_129_rank0_cliff else 0,
+            max_spill_bytes=4 if allow_cuda_129_rank0_cliff else 0,
         )
     _compile_and_ptxas_check(
         _EpDispatchWaitUnpackLaunch(layout=lay4, my_rank=0),
@@ -2053,17 +2053,38 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         )
 
     def _last_scalar_i32_param_reg(
-        ptx: str, *, label: str, exact_scalar_params: int
+        ptx: str, *, label: str, min_scalar_params: int
     ) -> str:
         entry_m = re.search(r"\.visible\s+\.entry\s+\S+\((.*?)\)", ptx, re.S)
         assert entry_m is not None, f"missing .visible .entry signature in {label}"
-        scalar_params = re.findall(
-            r"\.param\s+\.(?:u32|s32|b32)\s+([^\s,\[]+)", entry_m.group(1)
+        entry_body = entry_m.group(1)
+        all_params = re.findall(
+            r"\.param\b[^\n,]*?\s+([^\s,\[]+)(?:\[\d+\])?\s*(?:,|$)",
+            entry_body,
         )
-        assert len(scalar_params) == exact_scalar_params, (
-            f"expected exactly {exact_scalar_params} scalar 32-bit .entry params "
+        scalar_params = re.findall(
+            r"\.param\s+\.(?:u32|s32|b32)\s+([^\s,\[]+)", entry_body
+        )
+        assert len(scalar_params) >= min_scalar_params, (
+            f"expected >={min_scalar_params} scalar 32-bit .entry params "
             f"in {label}, got {len(scalar_params)}: {scalar_params}"
         )
+        # `max_ep_tokens` is always passed as the final scalar kernel argument
+        # before `stream`, so it must be the last .entry parameter in order
+        # regardless of whether cutlass-dsl prunes an earlier unused scalar.
+        assert all_params and scalar_params[-1] == all_params[-1], (
+            f"expected max_ep_tokens ({scalar_params[-1]}) to be the trailing "
+            f".entry param in {label}, got trailing param {all_params[-1:]}"
+        )
+        # Verify monotonically ordered _param_<n> indices across scalar params.
+        param_indices = [
+            int(m.group(1))
+            for name in scalar_params
+            if (m := re.search(r"_param_(\d+)$", name)) is not None
+        ]
+        assert len(param_indices) == len(scalar_params) and param_indices == sorted(
+            param_indices
+        ), f"unexpected scalar param ordering in {label}: {scalar_params}"
         max_ep_param = scalar_params[-1]
         load_m = re.search(
             rf"ld\.param\.(?:b32|u32|s32)\s+(%r\d+),\s+\[{re.escape(max_ep_param)}\];",
@@ -2083,8 +2104,8 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             dispatch_codec="mxfp8",
             combine_codec=c_codec,
         )
-        # _EpCombinePushLaunch must take max_ep_tokens as its sole 32-bit scalar
-        # kernel param and clamp both the push loop and published flags against
+        # _EpCombinePushLaunch passes max_ep_tokens as its trailing 32-bit scalar
+        # kernel param and clamps both the push loop and published flags against
         # (max_ep_tokens - r_off).
         ptx_cp = _compile_and_ptxas_check(
             _EpCombinePushLaunch(layout=lay, my_rank=0),
@@ -2100,7 +2121,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         )
         cp_reg = re.escape(
             _last_scalar_i32_param_reg(
-                ptx_cp, label="_EpCombinePushLaunch", exact_scalar_params=1
+                ptx_cp, label="_EpCombinePushLaunch", min_scalar_params=1
             )
         )
         # 3 remote peers x 1 SMEM-cached clamp of (max_ep_tokens - r_off) shared by push + flag publish.
@@ -2109,9 +2130,9 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             f"expected >=3 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
         )
 
-        # _EpCombineWaitReduceLaunch must take exactly 2 32-bit scalar kernel params
-        # (max_local_tokens, max_ep_tokens) and branch directly on the (t >= max_ep_tokens)
-        # predicate around the local ep_out ld.global.v4.u32.
+        # _EpCombineWaitReduceLaunch passes (max_local_tokens, max_ep_tokens) with
+        # max_ep_tokens as the trailing 32-bit scalar param and branches directly on
+        # the (t >= max_ep_tokens) predicate to skip past the local ep_out ld.global.v4.u32.
         for has_addend in (False, True):
             ptx_cw = _compile_and_ptxas_check(
                 _EpCombineWaitReduceLaunch(
@@ -2134,53 +2155,70 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
                 _last_scalar_i32_param_reg(
                     ptx_cw,
                     label="_EpCombineWaitReduceLaunch",
-                    exact_scalar_params=2,
+                    min_scalar_params=2,
                 )
             )
-            # Capture exact predicate registers for `t >= max_ep_tokens` (skip on true)
-            # and `t < max_ep_tokens` (skip on false), keeping max_ep_tokens strictly on
-            # the semantically required operand side.
-            ge_preds = set(
-                re.findall(
-                    rf"setp\.ge\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg};",
-                    ptx_cw,
-                )
-            ) | set(
-                re.findall(
-                    rf"setp\.le\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+;",
-                    ptx_cw,
-                )
-            )
-            lt_preds = set(
-                re.findall(
-                    rf"setp\.lt\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg};",
-                    ptx_cw,
-                )
-            ) | set(
-                re.findall(
-                    rf"setp\.gt\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+;",
-                    ptx_cw,
-                )
-            )
-            assert ge_preds or lt_preds, (
-                f"expected operand-oriented t vs max_ep_tokens ({cw_reg}) predicate "
-                "in combine_wait"
-            )
+            # Structurally match `setp` -> conditional `bra $L__target` -> `ld.global.v4.u32`
+            # -> `$L__target:` over the PTX basic blocks without a brittle fixed line window:
+            # 1. Record the last line defining each predicate for `t >= max_ep_tokens`
+            #    (skip on true) or `t < max_ep_tokens` (skip on false).
+            # 2. Scan backwards from the first `ld.global.v4.u32` within its basic block
+            #    (stopping at any label) for a branch on that predicate whose target label
+            #    lands strictly after the load (proving the branch skips `ep_out`).
             cw_lines = ptx_cw.splitlines()
             first_ld_idx = next(
                 i for i, line in enumerate(cw_lines) if "ld.global.v4.u32" in line
             )
-            pre_ld = "\n".join(cw_lines[max(0, first_ld_idx - 8) : first_ld_idx])
-            guarded = any(
-                re.search(rf"@{re.escape(pred)}\s+bra\s+\$L__", pre_ld) is not None
-                for pred in ge_preds
-            ) or any(
-                re.search(rf"@!{re.escape(pred)}\s+bra\s+\$L__", pre_ld) is not None
-                for pred in lt_preds
+            label_lines = {
+                m.group(1): idx
+                for idx, line in enumerate(cw_lines)
+                if (m := re.match(r"^\s*(\$L__\S+):\s*$", line)) is not None
+            }
+            ge_pat = re.compile(
+                rf"setp\.(?:ge\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg}|le\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+);"
             )
+            lt_pat = re.compile(
+                rf"setp\.(?:lt\.s32\s+(%p\d+),\s+%r\d+,\s+{cw_reg}|gt\.s32\s+(%p\d+),\s+{cw_reg},\s+%r\d+);"
+            )
+            any_pred_def = re.compile(r"\bsetp\.\S+\s+(%p\d+),")
+            pred_kind: dict[str, str] = {}
+            for line in cw_lines[:first_ld_idx]:
+                if (m := ge_pat.search(line)) is not None:
+                    pred_kind[m.group(1) or m.group(2)] = "ge"
+                elif (m := lt_pat.search(line)) is not None:
+                    pred_kind[m.group(1) or m.group(2)] = "lt"
+                elif (m := any_pred_def.search(line)) is not None:
+                    pred_kind.pop(m.group(1), None)
+            assert pred_kind, (
+                f"expected operand-oriented t vs max_ep_tokens ({cw_reg}) predicate "
+                "before ep_out load in combine_wait"
+            )
+            guarded = False
+            block_start = 0
+            for idx in range(first_ld_idx - 1, -1, -1):
+                line = cw_lines[idx]
+                if re.match(r"^\s*\$L__\S+:\s*$", line):
+                    block_start = idx
+                    break
+                bra_m = re.search(r"@(!?)(%p\d+)\s+bra\s+(\$L__\S+);", line)
+                if bra_m is None:
+                    continue
+                negated, pred, target = (
+                    bra_m.group(1) == "!",
+                    bra_m.group(2),
+                    bra_m.group(3),
+                )
+                expected_kind = "lt" if negated else "ge"
+                if (
+                    pred_kind.get(pred) == expected_kind
+                    and label_lines.get(target, -1) > first_ld_idx
+                ):
+                    guarded = True
+                    break
             assert guarded, (
-                f"expected max_ep_tokens guard branch ({ge_preds=}, {lt_preds=}) "
-                f"before ep_out ld.global.v4.u32:\n{pre_ld}"
+                f"expected structural max_ep_tokens guard branch ({pred_kind=}) "
+                f"skipping past ep_out ld.global.v4.u32 (line {first_ld_idx}):\n"
+                + "\n".join(cw_lines[block_start : first_ld_idx + 1])
             )
 
     # Verify KernelCompileSpec versions bumped for updated combine kernel signatures.
@@ -4147,21 +4185,22 @@ def test_pcie_ep_a2a_resolve_ptxas_falls_back_to_triton_and_skips_when_absent(
     monkeypatch.setitem(sys.modules, "triton", _FakeTriton)
     assert _resolve_ptxas() == str(fake_ptxas)
     assert _ptxas_version(str(fake_ptxas)) == (12, 9)
-    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is True
-    # Non-Triton CUDA 12.9 binary must NOT receive the Triton 12.9 tolerance.
-    assert _is_triton_cuda129_ptxas(str(other_ptxas)) is False
-    # Other Triton versions or unparseable version output must fail closed.
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is True
+    # Standalone / system CUDA 12.9 binary shares the same 12.9 compiler release
+    # cliff and must match identically without Triton path coupling.
+    assert _is_cuda129_ptxas(str(other_ptxas)) is True
+    # Other CUDA releases or unparseable version output must fail closed.
     fake_ptxas.write_text(
         "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.0'\n"
     )
-    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
     fake_ptxas.write_text(
         "#!/bin/sh\necho 'Cuda compilation tools, release 13.4, V13.4.59'\n"
     )
-    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
     fake_ptxas.write_text("#!/bin/sh\necho 'unparseable'\n")
     assert _ptxas_version(str(fake_ptxas)) is None
-    assert _is_triton_cuda129_ptxas(str(fake_ptxas)) is False
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
 
     fake_ptxas.unlink()
     assert _resolve_ptxas() is None
