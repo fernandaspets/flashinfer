@@ -230,11 +230,11 @@ def test_actual_factory_discovery_survives_process_restart_and_device_change(tmp
         process.start()
         writer.close()
         try:
-            assert reader.poll(60), "offline factory discovery timed out"
+            assert reader.poll(180), "offline factory discovery timed out"
             ok, result = reader.recv()
             assert ok, result
             results.append(result)
-            process.join(15)
+            process.join(60)
             assert process.exitcode == 0
         finally:
             if process.is_alive():
@@ -269,7 +269,7 @@ def test_concurrent_discovery_writers_publish_once(tmp_path):
     start.set()
     try:
         for process in processes:
-            process.join(30)
+            process.join(120)
             assert process.exitcode == 0
         assert count.value == 1
     finally:

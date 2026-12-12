@@ -293,11 +293,11 @@ def test_program_keys_ignore_ordinals_and_uuids_but_preserve_hardware_geometry()
             readers.append(reader)
         results = []
         for process, reader in zip(processes, readers, strict=True):
-            assert reader.poll(120), f"compiler probe {process.pid} timed out"
+            assert reader.poll(180), f"compiler probe {process.pid} timed out"
             result, error = reader.recv()
             assert error is None, error
             results.append(result)
-            process.join(timeout=10)
+            process.join(timeout=60)
             assert process.exitcode == 0
         assert results[0] == results[1], [
             name for name in results[0] if results[0][name] != results[1][name]

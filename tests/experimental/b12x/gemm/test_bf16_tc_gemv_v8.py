@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -32,10 +34,32 @@ RTX_5090 = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
 GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
 
+def _find_cuobjdump() -> str | None:
+    """Locate cuobjdump in PATH, the CUDA toolkit, or Triton's bundled NVIDIA bin dir."""
+    found = shutil.which("cuobjdump")
+    if found:
+        return found
+    for candidate in ("/usr/local/cuda/bin/cuobjdump",):
+        if os.path.exists(candidate):
+            return candidate
+    try:
+        import triton
+
+        cand = Path(triton.__file__).resolve().parent / "backends/nvidia/bin/cuobjdump"
+        if cand.exists():
+            return str(cand)
+    except Exception:
+        pass
+    return None
+
+
 def _offline_compile_sm120(
     kernel: TensorCoreGemvKernel, output_dtype: str, tmpdir: str
 ):
     """Compile TensorCoreGemvKernel offline for sm_120a without touching any GPU."""
+    cuobjdump = _find_cuobjdump()
+    if cuobjdump is None:
+        pytest.skip("cuobjdump unavailable")
     ct_y = Float32 if output_dtype == "float32" else BFloat16
     y_align = 4 if output_dtype == "float32" else 2
     fake = (
@@ -60,7 +84,7 @@ def _offline_compile_sm120(
     assert cubins, f"no cubin produced in {tmpdir}"
     assert ptxs, f"no ptx produced in {tmpdir}"
     out = subprocess.check_output(
-        ["cuobjdump", "--dump-resource-usage", cubins[0]], text=True
+        [cuobjdump, "--dump-resource-usage", cubins[0]], text=True
     )
     m_reg = re.search(r"REG:(\d+)", out)
     m_stack = re.search(r"STACK:(\d+)", out)
