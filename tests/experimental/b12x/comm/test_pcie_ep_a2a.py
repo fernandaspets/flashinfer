@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -24,6 +25,7 @@ from b12x.comm.pcie._ep_a2a_cute import (
     _EpDispatchPushLaunch,
     _EpDispatchWaitUnpackLaunch,
     _EpRoutePlanLaunch,
+    ep_arrived_words,
     route_header_words,
 )
 from b12x.comm.pcie.pcie_ep_a2a import ep_all_to_all_reference
@@ -587,7 +589,9 @@ def test_pcie_ep_a2a_live_4rank_loopback_and_cuda_graph(
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
-        obj._arrived = torch.zeros((8,), dtype=torch.uint32, device=dev)
+        obj._arrived = torch.zeros(
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
+        )
         max_ep = world * m_cap
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
         obj._send_peer_slot = torch.full(
@@ -948,7 +952,7 @@ def test_pcie_ep_a2a_spin_wait_records_min_compute_sms_and_rejects_undersized_pa
     ep._ep_overflow = torch.zeros((1,), dtype=torch.int32)
     ep._default_live_table = torch.arange(65, dtype=torch.int32)
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
-    ep._arrived = torch.zeros((8,), dtype=torch.uint32)
+    ep._arrived = torch.zeros((ep_arrived_words(ep.layout),), dtype=torch.uint32)
     ep._dummy_scale = torch.zeros((1,), dtype=torch.uint8)
     live = torch.tensor([32], dtype=torch.int32)
     ep_out = torch.empty((256, 256), dtype=torch.bfloat16)
@@ -1103,7 +1107,7 @@ def test_pcie_ep_a2a_reset_state_and_zero_ranges(monkeypatch):
         nbytes=8192,
     )
     ep._epoch_state = torch.tensor([9, 9, 9, 9], dtype=torch.uint32)
-    ep._arrived = torch.ones((8,), dtype=torch.uint32)
+    ep._arrived = torch.ones((12,), dtype=torch.uint32)
     ep._send_counts = torch.tensor([3, 4], dtype=torch.int32)
     ep._send_peer_slot = torch.zeros((8, 2), dtype=torch.int32)
     ep._send_route_meta = torch.ones((2, 8, 4), dtype=torch.uint32)
@@ -1363,7 +1367,7 @@ def test_pcie_ep_a2a_heterogeneous_per_rank_graphs_bit_exact(
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
         obj._arrived = torch.zeros(
-            (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
         )
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
         obj._send_peer_slot = torch.full(
@@ -1602,7 +1606,7 @@ def _make_mock_cpu_ep(
     ep._peer_ptrs = torch.zeros((world_size,), dtype=torch.int64)
     ep._local_slab_ptr_int = 256
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
-    ep._arrived = torch.zeros((4 * lay.num_banks,), dtype=torch.uint32)
+    ep._arrived = torch.zeros((ep_arrived_words(lay),), dtype=torch.uint32)
     ep._send_counts = torch.zeros((world_size,), dtype=torch.int32)
     ep._send_peer_slot = torch.full(
         (max_local_tokens, world_size), -1, dtype=torch.int32
@@ -2078,10 +2082,10 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         m_cp = re.search(r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_6\];", ptx_cp)
         assert m_cp is not None, "missing max_ep_tokens param_6 in _EpCombinePushLaunch"
         cp_reg = re.escape(m_cp.group(1))
-        # 3 remote peers x (push loop + flag publish) = 6 subtractions of (max_ep_tokens - r_off).
+        # 3 remote peers x 1 SMEM-cached clamp of (max_ep_tokens - r_off) shared by push + flag publish.
         sub_uses = re.findall(rf"sub\.s32\s+%r\d+,\s+{cp_reg},\s+%r\d+;", ptx_cp)
-        assert len(sub_uses) >= 6, (
-            f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
+        assert len(sub_uses) >= 3, (
+            f"expected >=3 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
         )
 
         # _EpCombineWaitReduceLaunch must take max_ep_tokens as kernel param_9 and
@@ -2156,9 +2160,9 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         mod._get_compiled_combine_wait(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
-        assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 7
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 7
-        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 8
+        assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 8
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 8
+        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 9
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
@@ -2286,7 +2290,7 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
         obj._arrived = torch.zeros(
-            (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
         )
         max_ep_cap = world * m_cap
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
@@ -3010,3 +3014,305 @@ def test_pcie_ep_a2a_multigpu_ipc_bar1_split_overlap_and_cuda_graph(
         nprocs=world_size,
         join=True,
     )
+
+
+def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatch):
+    """Verify B12X_PCIE_EP_A2A_PDL toggle, per_peer_release cache separation, and arrived-word guard."""
+    import b12x.comm.pcie.pcie_ep_a2a as mod
+
+    lay = EpSlabLayout.build(
+        world_size=4,
+        max_local_tokens=128,
+        hidden_size=5120,
+        topk=6,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+    )
+    assert ep_arrived_words(lay) == (4 + 4) * lay.num_banks
+
+    # Simulate an SM120 device capability so the consumer PDL default turns on unless overridden.
+    monkeypatch.setattr(mod, "sm120_decode_pdl_default", lambda _dev: True)
+    monkeypatch.setattr(
+        mod,
+        "sm120_consumer_pdl_enabled",
+        lambda dev, env_var, default: (
+            False
+            if os.environ.get(env_var) == "0"
+            else (True if os.environ.get(env_var) == "1" else bool(default))
+        ),
+    )
+    monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is False
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
+
+    # Verify all 5 compile specs bump versions and separate cache keys across use_pdl / per_peer_release.
+    recorded: list[tuple[str, object, object]] = []
+    with mod._EP_A2A_CACHE_LOCK:
+        saved_cache = dict(mod._EP_A2A_CACHE)
+        mod._EP_A2A_CACHE.clear()
+    monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
+    monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda launcher, *a, compile_spec=None, **kw: (
+            recorded.append((compile_spec.kernel_id, compile_spec, launcher))
+            or compile_spec
+        ),
+    )
+    try:
+        monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+        mod._get_compiled_route_plan(
+            world_size=4,
+            my_rank=0,
+            local_experts=32,
+            topk=6,
+            interleaved=True,
+            device=torch.device("cpu"),
+        )
+        mod._get_compiled_dispatch_push(
+            layout=lay, my_rank=0, device=torch.device("cpu")
+        )
+        mod._get_compiled_dispatch_wait(
+            layout=lay, my_rank=0, device=torch.device("cpu")
+        )
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
+        )
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=False
+        )
+        mod._get_compiled_combine_wait(
+            layout=lay, my_rank=0, has_addend=True, device=torch.device("cpu")
+        )
+        monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
+        )
+        by_id = {kid: spec for kid, spec, _ in recorded}
+        assert by_id["comm.pcie_ep_route_plan"].version == 5
+        assert by_id["comm.pcie_ep_dispatch_push"].version == 7
+        assert by_id["comm.pcie_ep_dispatch_wait"].version == 8
+        assert by_id["comm.pcie_ep_combine_push"].version == 8
+        assert by_id["comm.pcie_ep_combine_wait"].version == 9
+        # Expect 3 distinct combine_push compiles: (pdl=1,ppr=1), (pdl=1,ppr=0), (pdl=0,ppr=1).
+        cp_entries = [
+            (spec, launcher)
+            for kid, spec, launcher in recorded
+            if kid == "comm.pcie_ep_combine_push"
+        ]
+        assert len(cp_entries) == 3
+        assert [
+            (bool(l._use_pdl), bool(l._per_peer_release)) for _, l in cp_entries
+        ] == [(True, True), (True, False), (False, True)]
+    finally:
+        with mod._EP_A2A_CACHE_LOCK:
+            mod._EP_A2A_CACHE.clear()
+            mod._EP_A2A_CACHE.update(saved_cache)
+
+    # Verify both prime()/_compile_all() and combine_start() share the same
+    # runtime safety guard: per_peer_release=False for legacy 4*num_banks
+    # _arrived buffers and True when allocated with ep_arrived_words(layout).
+    seen_ppr: list[bool] = []
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: cuda.CUstream(0))
+    monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
+    monkeypatch.setattr(mod, "_get_compiled_route_plan", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_push", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_wait", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_combine_wait", lambda **_kw: None)
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_push",
+        lambda *, per_peer_release=False, **_kw: (
+            seen_ppr.append(bool(per_peer_release)) or (lambda *a: None)
+        ),
+    )
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=0, max_local_tokens=32, hidden_size=256, topk=4
+    )
+    ep_out = torch.empty((128, 256), dtype=torch.bfloat16)
+    ep.prime()
+    ep.combine_start(ep_out)
+    ep._arrived = torch.zeros((4 * ep.layout.num_banks,), dtype=torch.uint32)
+    ep.prime()
+    ep.combine_start(ep_out)
+    assert seen_ppr == [True, True, False, False]
+
+    # Verify all five CuTe launchers wire `use_pdl=self._use_pdl` in `.launch(...)`.
+    import ast
+    import inspect
+    import textwrap
+
+    for cls in (
+        _EpRoutePlanLaunch,
+        _EpDispatchPushLaunch,
+        _EpDispatchWaitUnpackLaunch,
+        _EpCombinePushLaunch,
+        _EpCombineWaitReduceLaunch,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(cls.__call__)))
+        launch_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "launch"
+        ]
+        assert len(launch_calls) == 1, f"{cls.__name__} expected 1 .launch() call"
+        pdl_kw = [kw for kw in launch_calls[0].keywords if kw.arg == "use_pdl"]
+        assert len(pdl_kw) == 1, (
+            f"{cls.__name__}.__call__ missing use_pdl=... in .launch()"
+        )
+        assert (
+            isinstance(pdl_kw[0].value, ast.Attribute)
+            and isinstance(pdl_kw[0].value.value, ast.Name)
+            and pdl_kw[0].value.value.id == "self"
+            and pdl_kw[0].value.attr == "_use_pdl"
+        )
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "topk", "combine_codec"),
+    [
+        (5120, 6, "mxfp8"),
+        (5120, 6, "bf16"),
+        (7168, 8, "mxfp8"),
+    ],
+)
+def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm120(
+    hidden_size: int, topk: int, combine_codec: str
+):
+    """Offline sm_120a PTX + ptxas check for PDL across all 5 EP A2A kernels and per-peer combine release."""
+    lay = EpSlabLayout.build(
+        world_size=4,
+        max_local_tokens=128,
+        hidden_size=hidden_size,
+        topk=topk,
+        dispatch_codec="mxfp8",
+        combine_codec=combine_codec,
+    )
+    cu = cuda.CUstream(0)
+    p_bf16 = make_ptr(BFloat16, 0x10000, cute.AddressSpace.gmem, assumed_align=16)
+    p_u8 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=16)
+    p_i32 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=16)
+    p_f32 = make_ptr(Float32, 0x40000, cute.AddressSpace.gmem, assumed_align=16)
+    p_u32 = make_ptr(Uint32, 0x50000, cute.AddressSpace.gmem, assumed_align=16)
+    p_i64 = make_ptr(Int64, 0x60000, cute.AddressSpace.gmem, assumed_align=16)
+
+    p_u8_256 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=256)
+    p_i32_4 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=4)
+
+    # 1. RoutePlan (PDL wait + launch_dependents)
+    ptx_rp = _compile_and_ptxas_check(
+        _EpRoutePlanLaunch(
+            world_size=4,
+            my_rank=0,
+            local_experts=32,
+            topk=topk,
+            interleaved=True,
+            use_pdl=True,
+        ),
+        p_i32_4,
+        p_f32,
+        p_i32_4,
+        p_i32,
+        p_i32,
+        p_i32,
+        p_f32,
+        p_u32,
+        Int32(128),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_rp
+    assert "griddepcontrol.launch_dependents" in ptx_rp
+
+    # 2. DispatchPush (PDL wait + launch_dependents)
+    ptx_dp = _compile_and_ptxas_check(
+        _EpDispatchPushLaunch(layout=lay, my_rank=0, threads=320, use_pdl=True),
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_i32,
+        p_u32,
+        p_u8,
+        p_u8,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(128),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_dp
+    assert "griddepcontrol.launch_dependents" in ptx_dp
+
+    # 3. DispatchWait (PDL wait + launch_dependents)
+    ptx_dw = _compile_and_ptxas_check(
+        _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=0, threads=352, use_pdl=True),
+        p_u8_256,
+        p_i32_4,
+        p_u8,
+        p_u8,
+        p_i32,
+        p_f32,
+        p_i32,
+        p_i32,
+        p_i32_4,
+        p_i32_4,
+        p_u32,
+        p_u32,
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_dw
+    assert "griddepcontrol.launch_dependents" in ptx_dw
+
+    # 4. CombinePush (asymmetric peer ordering + per_peer_release + PDL wait & launch_dependents)
+    ptx_cp = _compile_and_ptxas_check(
+        _EpCombinePushLaunch(
+            layout=lay,
+            my_rank=0,
+            threads=320,
+            use_pdl=True,
+            per_peer_release=True,
+        ),
+        p_bf16,
+        p_i32,
+        p_i32,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_cp
+    assert "griddepcontrol.launch_dependents" in ptx_cp
+    assert "st.release.sys.global.u64" in ptx_cp
+    assert "atom.release.gpu.global.inc.u32" in ptx_cp
+
+    # 5. CombineWait (PDL wait + launch_dependents)
+    ptx_cw = _compile_and_ptxas_check(
+        _EpCombineWaitReduceLaunch(
+            layout=lay, my_rank=0, has_addend=True, threads=320, use_pdl=True
+        ),
+        p_u8_256,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_u32,
+        p_u32,
+        Int32(128),
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_cw
+    assert "griddepcontrol.launch_dependents" in ptx_cw

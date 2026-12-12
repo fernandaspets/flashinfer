@@ -135,8 +135,8 @@ def test_wait_compile_disk_key_includes_threads(monkeypatch):
         cw_threads, cw_spec = recorded["comm.pcie_ep_combine_wait"]
         assert dw_threads == 352
         assert cw_threads == 320
-        assert dw_spec.version == 7
-        assert cw_spec.version == 8
+        assert dw_spec.version == 8
+        assert cw_spec.version == 9
         assert any(f.value == 352 for f in dw_spec.fields)
         assert any(f.value == 320 for f in cw_spec.fields)
     finally:
