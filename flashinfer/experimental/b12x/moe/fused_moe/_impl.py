@@ -3638,13 +3638,22 @@ def _heuristic_moe_decode_config(
                 query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
             )
             if ep4_compact and sm120_compact:
-                # Measured SM120 EP4 (I=2304, K=6) with N64-repack + CSF:
-                # micro wins M<=128 (or <=32 dense W=1); tm=64 (3-stage N128 P1
-                # + TMA K64 P2) wins M=256..1024; tm=128 wins M>=2048
-                # (routed_rows > 64 * E).
-                dynamic_tile_m = (
-                    128 if query.routed_rows > 64 * query.num_experts else 64
-                )
+                # Measured SM120 EP4 (I=2304, K=6) with N64-repack:
+                # - BF16 input: micro wins M<=128 (or <=32 dense W=1); tm=64
+                #   (3-stage N128 P1 + TMA K64 P2) wins M=256..1024; tm=128
+                #   wins M>=2048 (routed_rows > 64 * E).
+                # - Prequantized MXFP8 DP-EP input (post-A2A): tm=128 beats
+                #   tm=64 starting at M=512 (routed_rows >= 32 * E: -21..-290 us
+                #   uniform, -45..-459 us Zipf on SM120) and across every
+                #   HeteroSplit receive envelope.
+                if query.prequantized_input:
+                    dynamic_tile_m = (
+                        128 if query.routed_rows >= 32 * query.num_experts else 64
+                    )
+                else:
+                    dynamic_tile_m = (
+                        128 if query.routed_rows > 64 * query.num_experts else 64
+                    )
             elif (query.prequantized_input and query.num_tokens > 512) or (
                 sm120_compact and query.routed_rows >= 24 * query.num_experts
             ):
