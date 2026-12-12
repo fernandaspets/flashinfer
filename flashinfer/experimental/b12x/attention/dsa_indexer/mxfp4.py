@@ -2374,6 +2374,47 @@ def _bitonic_sort_512_u16_to_out(
         )
 
 
+def qstart_max_groups_host(rows: int, num_requests: int, q_tile: int) -> int:
+    """Pure-Python mirror of `_qstart_max_groups` for CPU contract verification."""
+    n_req = max(int(num_requests), 0)
+    return (int(rows) + (n_req + 2) * (int(q_tile) - 1)) // int(q_tile)
+
+
+def resolve_qstart_group_host(
+    group: int, rows: int, query_start_loc: tuple[int, ...] | list[int], q_tile: int
+) -> tuple[int, int, int]:
+    """Pure-Python reference for `_resolve_qstart_group_warp` partitioning math."""
+    rows = int(rows)
+    q_tile = int(q_tile)
+    n_req = max(len(query_start_loc) - 1, 0)
+    s0 = min(max(int(query_start_loc[0]), 0), rows) if n_req > 0 else 0
+    lead_tiles = (s0 + q_tile - 1) // q_tile
+    if group < lead_tiles:
+        rb = group * q_tile
+        return rb, min(rb + q_tile, s0), -1
+    acc = lead_tiles
+    cur = s0
+    for req in range(n_req):
+        if cur >= rows:
+            break
+        nxt = min(max(int(query_start_loc[req + 1]), cur), rows)
+        seg_len = nxt - cur
+        n_tiles = (seg_len + q_tile - 1) // q_tile
+        if group < acc + n_tiles:
+            local_tile = group - acc
+            rb = cur + local_tile * q_tile
+            return rb, min(rb + q_tile, nxt), req
+        acc += n_tiles
+        cur = nxt
+    tail_len = rows - cur
+    tail_tiles = (tail_len + q_tile - 1) // q_tile
+    if group < acc + tail_tiles:
+        local_tile = group - acc
+        rb = cur + local_tile * q_tile
+        return rb, min(rb + q_tile, rows), -1
+    return rows, rows, -1
+
+
 @cute.jit
 def _qstart_max_groups(
     rows: Int32, num_requests: Int32, q_tile: cutlass.Constexpr[int]
@@ -2384,62 +2425,93 @@ def _qstart_max_groups(
 
 
 @cute.jit
-def _resolve_qstart_group(
+def _resolve_qstart_group_warp(
     group: Int32,
     rows: Int32,
     query_start_loc,
     num_requests: Int32,
     q_tile: cutlass.Constexpr[int],
+    lane: Int32,
+    group_meta,
 ):
-    """Map CTA group index to a request-aligned `(row_base, row_limit, req_id)` span.
+    """Warp-0 coalesced scan mapping CTA group index to `(row_base, row_limit, req_id)`.
 
     Partitions `[0, rows)` into disjoint contiguous segments:
     1. leading uncovered `[0, s0)` with `req_id = -1`,
     2. each CSR request `r in [0, num_requests)` span `[cur, nxt)` with `req_id = r`,
     3. trailing uncovered/padding `[cur_end, rows)` with `req_id = -1`.
-    Excess groups return `(rows, rows, -1)` so callers skip all work cleanly.
+    Excess groups write `(rows, rows, -1)` so callers skip all work cleanly.
+    All 32 lanes of warp 0 must execute this function together.
     """
     n_req = cutlass.max(num_requests, Int32(0))
     s0 = Int32(0)
     if n_req > Int32(0):
         raw_s0 = Int32(query_start_loc[0])
         s0 = cutlass.min(cutlass.max(raw_s0, Int32(0)), rows)
-    found = Int32(0)
-    row_base = rows
-    row_limit = rows
-    group_prow = Int32(-1)
     lead_tiles = (s0 + Int32(q_tile - 1)) // Int32(q_tile)
     if group < lead_tiles:
-        row_base = group * Int32(q_tile)
-        row_limit = cutlass.min(row_base + Int32(q_tile), s0)
-        group_prow = Int32(-1)
-        found = Int32(1)
-    acc = lead_tiles
-    cur = s0
-    req = Int32(0)
-    while req < n_req:
-        raw_e = Int32(query_start_loc[req + Int32(1)])
-        nxt = cutlass.min(cutlass.max(raw_e, cur), rows)
-        seg_len = nxt - cur
-        n_tiles = (seg_len + Int32(q_tile - 1)) // Int32(q_tile)
-        if (found == Int32(0)) & (group < acc + n_tiles):
-            local_tile = group - acc
-            row_base = cur + local_tile * Int32(q_tile)
-            row_limit = cutlass.min(row_base + Int32(q_tile), nxt)
-            group_prow = req
-            found = Int32(1)
-        acc = acc + n_tiles
-        cur = nxt
-        req = req + Int32(1)
-    tail_len = rows - cur
-    tail_tiles = (tail_len + Int32(q_tile - 1)) // Int32(q_tile)
-    if (found == Int32(0)) & (group < acc + tail_tiles):
-        local_tile = group - acc
-        row_base = cur + local_tile * Int32(q_tile)
-        row_limit = cutlass.min(row_base + Int32(q_tile), rows)
-        group_prow = Int32(-1)
-        found = Int32(1)
-    return row_base, row_limit, group_prow
+        if lane == Int32(0):
+            rb = group * Int32(q_tile)
+            group_meta[0] = rb
+            group_meta[1] = cutlass.min(rb + Int32(q_tile), s0)
+            group_meta[2] = Int32(-1)
+    else:
+        acc_base = lead_tiles
+        cur_base = s0
+        found = Int32(0)
+        chunk_start = Int32(0)
+        while (found == Int32(0)) & (chunk_start < n_req) & (cur_base < rows):
+            r = chunk_start + lane
+            in_range = r < n_req
+            raw_e = Int32(query_start_loc[r + Int32(1)]) if in_range else cur_base
+            nxt = cutlass.min(cutlass.max(raw_e, cur_base), rows)
+            for delta in cutlass.range_constexpr(5):
+                off = 1 << delta
+                prev = cute.arch.shuffle_sync_up(nxt, offset=off)
+                if lane >= Int32(off):
+                    nxt = cutlass.max(nxt, prev)
+            prev_nxt = cute.arch.shuffle_sync_up(nxt, offset=1)
+            seg_start = cur_base if lane == Int32(0) else prev_nxt
+            seg_len = (nxt - seg_start) if in_range else Int32(0)
+            n_tiles = (seg_len + Int32(q_tile - 1)) // Int32(q_tile)
+            tile_end = n_tiles
+            for delta in cutlass.range_constexpr(5):
+                off = 1 << delta
+                prev_t = cute.arch.shuffle_sync_up(tile_end, offset=off)
+                if lane >= Int32(off):
+                    tile_end = tile_end + prev_t
+            tile_start = tile_end - n_tiles
+            chunk_total = cute.arch.shuffle_sync(tile_end, Int32(31))
+            if group < acc_base + chunk_total:
+                if (
+                    in_range
+                    & (n_tiles > Int32(0))
+                    & (group >= acc_base + tile_start)
+                    & (group < acc_base + tile_end)
+                ):
+                    local_tile = group - (acc_base + tile_start)
+                    rb = seg_start + local_tile * Int32(q_tile)
+                    group_meta[0] = rb
+                    group_meta[1] = cutlass.min(rb + Int32(q_tile), nxt)
+                    group_meta[2] = r
+                found = Int32(1)
+            else:
+                acc_base = acc_base + chunk_total
+                cur_base = cute.arch.shuffle_sync(nxt, Int32(31))
+                chunk_start = chunk_start + Int32(32)
+        if (found == Int32(0)) & (lane == Int32(0)):
+            tail_len = rows - cur_base
+            tail_tiles = (tail_len + Int32(q_tile - 1)) // Int32(q_tile)
+            if group < acc_base + tail_tiles:
+                local_tile = group - acc_base
+                rb = cur_base + local_tile * Int32(q_tile)
+                group_meta[0] = rb
+                group_meta[1] = cutlass.min(rb + Int32(q_tile), rows)
+                group_meta[2] = Int32(-1)
+            else:
+                group_meta[0] = rows
+                group_meta[1] = rows
+                group_meta[2] = Int32(-1)
 
 
 @cute.jit
@@ -2800,23 +2872,29 @@ class MultiQueryFusedMXFP4:
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
 
-        if tx == Int32(0):
-            r_base = group * Int32(self.q_tile)
-            r_lim = cutlass.min(r_base + Int32(self.q_tile), rows)
-            g_prow = Int32(-2)
+        if warp == Int32(0):
             if request_mode == Int32(2):
-                r_base, r_lim, g_prow = _resolve_qstart_group(
-                    group, rows, request_meta, num_requests, self.q_tile
+                _resolve_qstart_group_warp(
+                    group,
+                    rows,
+                    request_meta,
+                    num_requests,
+                    self.q_tile,
+                    lane,
+                    group_meta,
                 )
-            group_meta[0] = r_base
-            group_meta[1] = r_lim
-            group_meta[2] = g_prow
+            elif lane == Int32(0):
+                r_base = group * Int32(self.q_tile)
+                group_meta[0] = r_base
+                group_meta[1] = cutlass.min(r_base + Int32(self.q_tile), rows)
+                group_meta[2] = Int32(-2)
         cute.arch.sync_threads()
         row_base = Int32(group_meta[0])
         row_limit = Int32(group_meta[1])
         group_prow = Int32(group_meta[2])
 
         if row_base < row_limit:
+            group_rows = row_limit - row_base
             active_val = cutlass.max(Int32(active[0]), Int32(0))
             if tx < Int32(self.q_tile):
                 r = row_base + tx
@@ -2840,7 +2918,7 @@ class MultiQueryFusedMXFP4:
                 _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
 
             q_base_aligned = (get_ptr_as_int64(q, Int64(0)) & Int64(3)) == Int64(0)
-            total_q_words = Int32(self.q_tile * num_ht * 128)
+            total_q_words = group_rows * Int32(num_ht * 128)
             idx = tx
             while idx < total_q_words:
                 ql = idx // Int32(num_ht * 128)
@@ -2870,7 +2948,7 @@ class MultiQueryFusedMXFP4:
                 idx += Int32(1024)
 
             qs_base_aligned = (get_ptr_as_int64(qs, Int64(0)) & Int64(3)) == Int64(0)
-            total_qs_words = Int32(self.q_tile * num_ht * 8)
+            total_qs_words = group_rows * Int32(num_ht * 8)
             idx = tx
             while idx < total_qs_words:
                 ql = idx // Int32(num_ht * 8)
@@ -2891,7 +2969,7 @@ class MultiQueryFusedMXFP4:
                 qs_smem[idx] = word
                 idx += Int32(1024)
 
-            total_w_words = Int32(self.q_tile * weight_pairs_per_row)
+            total_w_words = group_rows * Int32(weight_pairs_per_row)
             idx = tx
             while idx < total_w_words:
                 ql = idx // Int32(weight_pairs_per_row)
@@ -2966,7 +3044,8 @@ class MultiQueryFusedMXFP4:
                 a3_1 = Uint32(0)
                 sfa = Uint32(0x7F7F7F7F)
 
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                ql = Int32(0)
+                while ql < group_rows:
                     ext_q = Int32(q_extents[ql])
                     if (base_col < ext_q) & (base_col < end):
                         prow_idx = Int32(q_page_rows[ql])
@@ -3292,9 +3371,11 @@ class MultiQueryFusedMXFP4:
                                 slot = wbase + n0 + Int32(cute.arch.popc(m1 & lt_mask))
                                 carry_val[cbase + slot] = Uint16(u1)
                                 carry_idx[cbase + slot] = col1
+                    ql = ql + Int32(1)
 
                 cute.arch.sync_threads()
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                ql = Int32(0)
+                while ql < group_rows:
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                     if cnt > Int32(carry_cap - 512):
                         new_cnt, new_cut = _trim_smem_u16_512(
@@ -3316,10 +3397,12 @@ class MultiQueryFusedMXFP4:
                                 Int32(new_cut),
                             )
                         cute.arch.sync_threads()
+                    ql = ql + Int32(1)
                 cute.arch.sync_threads()
                 tile += Int32(512)
 
-            for ql in cutlass.range(self.q_tile, unroll=1):
+            ql = Int32(0)
+            while ql < group_rows:
                 r = row_base + ql
                 if r < row_limit:
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
@@ -3362,6 +3445,7 @@ class MultiQueryFusedMXFP4:
                             tx,
                         )
                         cute.arch.sync_threads()
+                ql = ql + Int32(1)
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 

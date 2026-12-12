@@ -244,6 +244,26 @@ def test_ep4_prequantized_sm120_m128_crossover_and_m16_pruning():
         assert cfg.backend == "dynamic"
         assert cfg.dynamic_tile_m == 128
 
+    # Broader expert counts (E=32/64/128) require both per-expert density (32 * E)
+    # and total routed volume (>= 3072) so low-E small-M shapes (E=32, M=256, rr=1536)
+    # stay on M64 instead of underfilling SM120 with M128.
+    q_e32_256 = replace(
+        _ep4_query(num_tokens=256, intermediate_size=1024, prequantized_input=True),
+        num_experts=32,
+        routed_rows=256 * 6,
+    )
+    assert _heuristic_moe_decode_config(q_e32_256, rtx).dynamic_tile_m == 64
+    q_e32_512 = replace(q_e32_256, num_tokens=512, routed_rows=512 * 6)
+    assert _heuristic_moe_decode_config(q_e32_512, rtx).dynamic_tile_m == 128
+    q_e128_512 = replace(
+        _ep4_query(num_tokens=512, intermediate_size=2048, prequantized_input=True),
+        num_experts=128,
+        routed_rows=512 * 6,
+    )
+    assert _heuristic_moe_decode_config(q_e128_512, rtx).dynamic_tile_m == 64
+    q_e128_1024 = replace(q_e128_512, num_tokens=1024, routed_rows=1024 * 6)
+    assert _heuristic_moe_decode_config(q_e128_1024, rtx).dynamic_tile_m == 128
+
     # Non-prequantized BF16 keeps the > 64 * E threshold (M=1024 -> 64, M=2048 -> 128).
     assert (
         _heuristic_moe_decode_config(
