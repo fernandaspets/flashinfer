@@ -9,6 +9,7 @@ from global/L2.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import replace
 
@@ -305,7 +306,7 @@ def _cache_block_stride_bytes(
     is_glm: bool = False,
     model_type: int | None = None,
     record_bytes: int | None = None,
-    cache_kind: str = "swa",
+    cache_kind: str | None = None,
 ) -> int:
     from b12x.attention._shared.mla.compressed_reference import (
         COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
@@ -317,15 +318,29 @@ def _cache_block_stride_bytes(
         # Derive both DSV4.1 SWA (528 B/tok) and indexed (288 B/tok) page
         # payloads from kv_cache.page_nbytes unless an explicit override is
         # supplied by a caller/test.
-        expected = (
-            int(page_size) * int(record_bytes)
-            if record_bytes is not None
-            else cache_page_nbytes(
+        if record_bytes is not None:
+            expected = int(page_size) * int(record_bytes)
+        else:
+            if cache_kind is None:
+                raise ValueError(
+                    "DSV41 cache block stride requires explicit cache_kind "
+                    "('swa' or 'indexed') when record_bytes is omitted"
+                )
+            expected = cache_page_nbytes(
                 int(page_size),
                 cache_format="deepseek_v41",
                 cache_kind=cache_kind,
             )
-        )
+        if cache.ndim >= 2:
+            page_width_bytes = math.prod(int(dim) for dim in cache.shape[1:]) * int(
+                cache.element_size()
+            )
+            if page_width_bytes != expected:
+                raise ValueError(
+                    f"SM120 DSV41 {cache_kind or 'custom'} cache page width "
+                    f"{page_width_bytes} does not match expected page payload "
+                    f"{expected}"
+                )
     elif is_glm:
         # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
         # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.

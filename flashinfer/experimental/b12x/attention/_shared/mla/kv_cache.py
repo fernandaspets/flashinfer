@@ -1548,7 +1548,9 @@ def page_nbytes(
         return compressed_sparse_mla_page_nbytes(page_size)
     if cache_format != "deepseek_v41":
         raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
-    return page_size * (528 if cache_kind == "swa" else 288)
+    from .compressed_reference import deepseek_v41_record_nbytes
+
+    return page_size * deepseek_v41_record_nbytes(cache_kind)
 
 
 @lru_cache(maxsize=None)

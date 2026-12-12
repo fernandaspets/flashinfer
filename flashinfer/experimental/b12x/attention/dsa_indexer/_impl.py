@@ -599,6 +599,7 @@ def paged_decode_logits(
         cache_seqlens_int32=metadata.cache_seqlens_int32,
         paged_mqa_schedule_metadata=metadata.paged_mqa_schedule_metadata,
     )
+    _validate_index_k_cache_non_overlapping(index_k_cache)
 
     valid_q_rows = metadata.real_page_table.shape[0]
     full_q_rows = q_fp8.shape[0]
@@ -668,7 +669,6 @@ def paged_decode_logits(
                     f"real_page_table page id {bad} exceeds index_k_cache page capacity {max_page_capacity}"
                 )
 
-    _validate_index_k_cache_non_overlapping(index_k_cache)
     if not supports_paged_logits_kernel(
         q_fp8=q_fp8[:valid_q_rows],
         weights=weights_f[:valid_q_rows],

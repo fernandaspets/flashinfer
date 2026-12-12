@@ -50,6 +50,34 @@ COMPRESSED_SPARSE_MLA_C128_PAGE_SIZE = COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE // 1
 COMPRESSED_SPARSE_MLA_SWA_TOKENS = 128
 COMPRESSED_SPARSE_MLA_INDEX_TOPK = 512
 
+DEEPSEEK_V41_HEAD_DIM = 512
+DEEPSEEK_V41_SWA_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM
+DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE = 32
+DEEPSEEK_V41_SWA_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_SWA_RECORD_BYTES = (
+    DEEPSEEK_V41_SWA_PAYLOAD_BYTES + DEEPSEEK_V41_SWA_SCALE_BYTES
+)
+DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM // 2
+DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE = 16
+DEEPSEEK_V41_INDEXED_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_INDEXED_RECORD_BYTES = (
+    DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES + DEEPSEEK_V41_INDEXED_SCALE_BYTES
+)
+
+
+def deepseek_v41_record_nbytes(cache_kind: str) -> int:
+    """Return the per-token byte record width for DeepSeek-V4.1 caches."""
+
+    if cache_kind == "swa":
+        return DEEPSEEK_V41_SWA_RECORD_BYTES
+    if cache_kind == "indexed":
+        return DEEPSEEK_V41_INDEXED_RECORD_BYTES
+    raise ValueError("cache_kind must be 'swa' or 'indexed'")
+
 
 def compressed_sparse_mla_page_nbytes(page_size: int) -> int:
     """Return the padded byte count per compressed-MLA KV page."""
@@ -346,7 +374,7 @@ def pack_deepseek_v41_cache_reference(
         payload = codes[:, 0::2] | (codes[:, 1::2] << 4)
         scales = scales_fp8.view(torch.uint8)
     records = torch.cat((payload, scales), dim=-1)
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     cache = torch.zeros(
         ((tokens + page_size - 1) // page_size, page_size * record_bytes),
         dtype=torch.uint8,
@@ -380,7 +408,7 @@ def unpack_deepseek_v41_cache_reference(
     cache: torch.Tensor, *, page_size: int, cache_kind: str
 ) -> torch.Tensor:
     """Decode every V4.1 record to FP32 without using the production reader."""
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     if cache.ndim != 2 or cache.shape[1] != page_size * record_bytes:
         raise ValueError("invalid V4.1 page byte width")
     return _decode_deepseek_v41_records(
@@ -400,7 +428,7 @@ def _gather_cache_reference(
         return gather_compressed_sparse_mla_kv_cache_reference(
             cache, indices, page_size=page_size
         )
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     slots = indices.long()
     columns = (slots % page_size)[:, None] * record_bytes + torch.arange(
         record_bytes, device=cache.device

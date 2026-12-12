@@ -27,6 +27,11 @@ from b12x.attention._shared.mla import (
     prefill_mg,
 )
 from b12x.attention._shared.mla.compressed_api import _validate_compressed_cache_layout
+from b12x.attention._shared.mla.compressed_reference import (
+    DEEPSEEK_V41_INDEXED_RECORD_BYTES,
+    DEEPSEEK_V41_SWA_RECORD_BYTES,
+    deepseek_v41_record_nbytes,
+)
 from b12x.attention._shared.mla.kv_cache import page_nbytes
 from b12x.attention._shared.mla.traits import (
     ComputeMode,
@@ -239,6 +244,26 @@ def test_mla_cache_block_stride_rejects_overlapping_dsv41_planes() -> None:
                 with pytest.raises(ValueError, match="smaller than page payload"):
                     resolve(just_under, page_size, rec, cache_kind)
 
+    # Record-layout constants must stay exact single sources of truth matching traits.
+    dsv41_traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
+    )
+    assert DEEPSEEK_V41_SWA_RECORD_BYTES == dsv41_traits.kv_gmem_stride == 528
+    assert DEEPSEEK_V41_INDEXED_RECORD_BYTES == 288
+    assert deepseek_v41_record_nbytes("swa") == DEEPSEEK_V41_SWA_RECORD_BYTES
+    assert deepseek_v41_record_nbytes("indexed") == DEEPSEEK_V41_INDEXED_RECORD_BYTES
+
+    # Omitting cache_kind on DSV4.1 (when record_bytes is None) or supplying the wrong
+    # cache_kind on an interleaved view whose stride exceeds both payloads must fail closed.
+    indexed_interleaved = slab[:, 0:18_432]
+    for resolve in helpers:
+        with pytest.raises(ValueError, match="explicit cache_kind"):
+            resolve(indexed_interleaved, 64, None, None)
+        with pytest.raises(ValueError, match="cache page width"):
+            resolve(indexed_interleaved, 64, None, "swa")
+        with pytest.raises(ValueError, match="cache page width"):
+            resolve(swa_slab[:, _DSV41_SWA_PAGE_BYTES:], 128, None, "indexed")
+
 
 def test_validate_compressed_cache_layout_rejects_overlapping_stride() -> None:
     """_validate_compressed_cache_layout accepts interleaved slabs and rejects overlaps."""
@@ -352,6 +377,33 @@ def test_fp8_dsa_cache_layout_rejects_overlapping_and_mismatched_stride(
             weights=w_dummy,
             index_k_cache=overlapping,
             metadata=meta_dummy,
+            page_size=64,
+        )
+    # Empty query rows or zero width_tokens must still validate index_k_cache before early return.
+    meta_zero_rows = dsa_impl.IndexerPagedDecodeMetadata(
+        real_page_table=torch.zeros((0, 4), dtype=torch.int32),
+        cache_seqlens_int32=torch.zeros((0,), dtype=torch.int32),
+        paged_mqa_schedule_metadata=None,
+    )
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_impl.paged_decode_logits(
+            q_fp8=q_dummy,
+            weights=w_dummy,
+            index_k_cache=overlapping,
+            metadata=meta_zero_rows,
+            page_size=64,
+        )
+    meta_zero_width = dsa_impl.IndexerPagedDecodeMetadata(
+        real_page_table=torch.zeros((1, 0), dtype=torch.int32),
+        cache_seqlens_int32=torch.zeros((1,), dtype=torch.int32),
+        paged_mqa_schedule_metadata=None,
+    )
+    with pytest.raises(ValueError, match="page stride must be at least"):
+        dsa_impl.paged_decode_logits(
+            q_fp8=q_dummy,
+            weights=w_dummy,
+            index_k_cache=overlapping,
+            metadata=meta_zero_width,
             page_size=64,
         )
     with pytest.raises(ValueError, match="page stride must be at least"):
@@ -842,15 +894,17 @@ def test_dsv41_interleaved_slab_mxfp4_dsa_all_routes_cudagraph(
             with monkeypatch.context() as mp:
                 mp.setattr(dsa_mxfp4_prep, "run_compiled", _spy_run_compiled)
                 dsa_indexer.run(binding_slab)
-            assert expected_prog in dispatched, (
+            matched = [prog for prog in dispatched if prog == expected_prog]
+            assert matched, (
                 f"{name}: expected {expected_prog!r} to execute, observed {dispatched!r}"
             )
+            observed_prog = matched[0]
             has_cand = bool(state.programs.facts["constructor"]["candidates"])
             assert has_cand is expected_cand, (
                 f"{name}: expected candidates={expected_cand}, got {has_cand}"
             )
             sig = (
-                expected_prog,
+                observed_prog,
                 has_cand,
                 state.multiquery_dense is not None,
                 state.multiquery_hierarchical is not None,
