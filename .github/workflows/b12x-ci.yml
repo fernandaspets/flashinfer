@@ -71,6 +71,9 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           list_file="${RUNNER_TEMP:-/tmp}/b12x-changed-py.zlist"
@@ -86,9 +89,9 @@ jobs:
             fi
           }
 
-          base_sha="${{ github.event.pull_request.base.sha }}"
-          base_ref="${{ github.event.pull_request.base.ref }}"
-          pr_head_sha="${{ github.event.pull_request.head.sha }}"
+          base_sha="${BASE_SHA:-}"
+          base_ref="${BASE_REF:-}"
+          pr_head_sha="${PR_HEAD_SHA:-}"
           head_sha="$(git rev-parse HEAD)"
 
           is_platform_merge=0
@@ -106,6 +109,7 @@ jobs:
             fi
           fi
 
+          used_base_ref_fallback=0
           if (( is_platform_merge == 1 )); then
             diff_base="HEAD^1"
             echo "Resolved PR diff base via platform merge parent: ${diff_base}"
@@ -120,6 +124,7 @@ jobs:
             elif [[ -n "${base_target}" ]] && git_fetch --depth=1 origin "${base_target}"; then
               echo "Fetched PR base commit ${base_target} from origin (depth=1)."
             elif [[ -n "${base_ref}" ]]; then
+              used_base_ref_fallback=1
               echo "PR base commit ${base_sha:-<empty>} unavailable; falling back to base ref ${base_ref}."
               git_fetch --depth=1 origin "refs/heads/${base_ref}:refs/remotes/origin/${base_ref}"
               base_target="$(git rev-parse "refs/remotes/origin/${base_ref}")"
@@ -147,6 +152,12 @@ jobs:
             if [[ -z "${diff_base}" ]]; then
               echo "ERROR: could not determine merge-base between ${base_target} and HEAD." >&2
               exit 1
+            fi
+            if (( used_base_ref_fallback == 1 )); then
+              if [[ "${diff_base}" == "${head_sha}" ]] || git diff --quiet "${diff_base}" HEAD; then
+                echo "ERROR: base_ref fallback (${base_ref} -> ${base_target}) produced an empty PR diff against HEAD (${head_sha})." >&2
+                exit 1
+              fi
             fi
             echo "Resolved PR diff merge-base: ${diff_base} (base_target=${base_target})"
           fi
