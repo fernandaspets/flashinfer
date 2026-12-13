@@ -130,7 +130,11 @@ def partition_csf_slab_offsets(
     num_experts = int(num_experts)
     rows = int(rows)
     cols = int(cols)
-    if not isinstance(exceptions, torch.Tensor) or exceptions.ndim != 1 or exceptions.dtype != torch.uint32:
+    if (
+        not isinstance(exceptions, torch.Tensor)
+        or exceptions.ndim != 1
+        or exceptions.dtype != torch.uint32
+    ):
         raise ValueError("CSF exceptions must be a 1D uint32 tensor")
     if (
         not isinstance(starts, torch.Tensor)
@@ -155,7 +159,9 @@ def partition_csf_slab_offsets(
     device = exceptions.device
     num_exc = int(exceptions.numel())
     if num_exc >= (1 << 31):
-        raise ValueError(f"CSF exception count {num_exc} exceeds int32 slab offset limit")
+        raise ValueError(
+            f"CSF exception count {num_exc} exceeds int32 slab offset limit"
+        )
 
     starts_i64 = starts.contiguous().to(torch.int64)
     counts_per_expert = starts_i64[1:] - starts_i64[:-1]
@@ -165,9 +171,7 @@ def partition_csf_slab_offsets(
         | (counts_per_expert < 0).any()
     )
     if bool(bad_starts.item()):
-        raise ValueError(
-            f"CSF starts must be monotonic and span [0, {num_exc}]"
-        )
+        raise ValueError(f"CSF starts must be monotonic and span [0, {num_exc}]")
 
     if num_exc == 0:
         return (
@@ -189,7 +193,10 @@ def partition_csf_slab_offsets(
     slab_in_expert = flats // (16 * cols)
     global_slab = expert_ids * slabs + slab_in_expert
     order = torch.argsort(global_slab, stable=True)
-    sorted_exc = exc_u32.index_select(0, order).contiguous()
+    # PyTorch CPU lacks an index_select kernel for torch.uint32; reinterpret raw 32-bit patterns.
+    sorted_exc = (
+        exc_u32.view(torch.int32).index_select(0, order).view(torch.uint32).contiguous()
+    )
     sorted_slab = global_slab.index_select(0, order)
     slab_counts = torch.bincount(sorted_slab, minlength=total_slabs).to(torch.int32)
     slab_offsets = torch.zeros((total_slabs + 1,), dtype=torch.int32, device=device)
@@ -237,8 +244,13 @@ class PreparedCsfScales:
             raise TypeError(
                 "PreparedCsfScales.exceptions and slab_offsets must be torch.Tensor"
             )
-        if self.exceptions.device != self.fixed.device or self.slab_offsets.device != self.fixed.device:
-            raise ValueError("PreparedCsfScales tensors must all reside on the same device")
+        if (
+            self.exceptions.device != self.fixed.device
+            or self.slab_offsets.device != self.fixed.device
+        ):
+            raise ValueError(
+                "PreparedCsfScales tensors must all reside on the same device"
+            )
         _validate_csf_slab_ranges(
             self.exceptions,
             self.slab_offsets,
@@ -259,7 +271,9 @@ def prepare_csf_scales(source) -> PreparedCsfScales:
     from b12x.loader._csf_source import CsfSource
 
     if not isinstance(source, CsfSource):
-        raise TypeError(f"prepare_csf_scales expects a CsfSource, got {type(source).__name__}")
+        raise TypeError(
+            f"prepare_csf_scales expects a CsfSource, got {type(source).__name__}"
+        )
     source.validate()
     if source.encoding != "csf" or source.quantization != "nvfp4":
         raise ValueError(
@@ -315,6 +329,8 @@ def _validate_e8m0_grid(
     try:
         from b12x._lib.intrinsics.reference import validate_e8m0_scale_grid
     except ImportError:
+        validate_e8m0_scale_grid = None
+    if validate_e8m0_scale_grid is None:
         allowed_dtypes = (torch.uint8,)
         if hasattr(torch, "float8_e8m0fnu"):
             allowed_dtypes = (torch.uint8, torch.float8_e8m0fnu)
