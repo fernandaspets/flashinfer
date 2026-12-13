@@ -750,6 +750,7 @@ def _lower_prefill_launch(
             swa32_pipe=bool(config.swa32_pipe),
             h24_mid_out=binding.scratch.h24_mid_out,
             h24_mid_lse=binding.scratch.h24_mid_lse,
+            planned_q_rows=query.query_rows,
             **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(

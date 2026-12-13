@@ -1120,7 +1120,7 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
         ).min_blocks_per_mp
         == 2
     )
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert split_lagged_partials_shape(256, 5120) == (256, 80, 32)
 
 
