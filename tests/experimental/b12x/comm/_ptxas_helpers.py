@@ -12,7 +12,7 @@ from pathlib import Path
 import cutlass.cute as cute
 import pytest
 
-_TRITON_CUDA_129_VERSION = (12, 9)
+_CUDA_129_VERSION = (12, 9)
 
 
 def _is_ci_env() -> bool:
@@ -83,23 +83,16 @@ def ptxas_version(ptxas: str) -> tuple[int, int] | None:
     return (int(m.group(1)), int(m.group(2))) if m is not None else None
 
 
-def is_triton_cuda129_ptxas(ptxas: str) -> bool:
-    """Return True only when `ptxas` is Triton's bundled CUDA 12.9 binary.
+def is_cuda129_ptxas(ptxas: str) -> bool:
+    """Return True when `ptxas --version` reports CUDA release 12.9.
 
-    Fails closed (`False`) for non-Triton CUDA 12.x toolkits, CUDA 13+, or
-    unparseable version strings so any compiler-specific spill tolerance stays
-    pinned to the exact known Triton 12.9 CPU-runner toolchain.
+    The 1-register (8 B stack / 4 B spill) prologue allocation cliff on
+    4-bank `my_rank=0` `_EpDispatchPushLaunch` is a CUDA 12.9 `ptxas`
+    compiler property (seen on both Triton's bundled 12.9 binary and
+    standalone CUDA 12.9 toolkits). Fails closed (`False`) for CUDA 12.8,
+    CUDA 13+, or unparseable version output.
     """
-    bundled = triton_bundled_ptxas()
-    if bundled is None:
-        return False
-    try:
-        same_binary = Path(ptxas).resolve() == bundled.resolve()
-    except OSError:
-        return False
-    if not same_binary:
-        return False
-    return ptxas_version(ptxas) == _TRITON_CUDA_129_VERSION
+    return ptxas_version(ptxas) == _CUDA_129_VERSION
 
 
 def compile_and_ptxas_check(
