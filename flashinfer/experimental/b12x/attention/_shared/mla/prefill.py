@@ -23,6 +23,7 @@ DSV4 + GLM DECODE kernels are untouched and stay byte-identical.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import replace
 
@@ -52,30 +53,19 @@ def _cache_block_stride_bytes(
     page_size: int,
     model_type: ModelType,
     record_bytes: int | None = None,
+    cache_kind: str | None = None,
 ) -> int:
-    from b12x.attention._shared.mla.compressed_reference import (
-        COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
-    )
+    from b12x.attention._shared.mla.kv_cache import cache_block_stride_bytes
 
-    if is_glm_model_type(model_type) or model_type == ModelType.DSV41:
-        # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
-        # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
-        rec = int(record_bytes) if record_bytes is not None else _GLM_KV_GMEM_STRIDE
-        expected = int(page_size) * rec
-    else:
-        expected = int(page_size) * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    if is_glm_model_type(model_type) and cache.is_contiguous():
-        return expected
-    # The runtime page stride is part of the packed/padded cache contract.
-    if cache.ndim >= 2:
-        stride = int(cache.stride(0)) * int(cache.element_size())
-        if stride < expected:
-            raise ValueError(
-                f"SM120 sparse MLA cache block stride {stride} is smaller than "
-                f"page payload {expected}"
-            )
-        return stride
-    return expected
+    return cache_block_stride_bytes(
+        cache,
+        page_size=page_size,
+        model_type=model_type,
+        record_bytes=record_bytes,
+        cache_kind=cache_kind,
+        default_glm_record_bytes=_GLM_KV_GMEM_STRIDE,
+        stride_error_prefix="SM120 sparse MLA cache block stride",
+    )
 
 
 def _mg_head_partitions(heads: int, hpb: int = 16) -> tuple[tuple[int, int, int], ...]:
@@ -298,7 +288,10 @@ def run_unified_prefill(
             kv_cache,
             page_size=int(page_block_size),
             model_type=model_type,
-            record_bytes=int(traits.kv_gmem_stride),
+            record_bytes=(
+                None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+            ),
+            cache_kind="swa",
         )
 
     q = q.contiguous()

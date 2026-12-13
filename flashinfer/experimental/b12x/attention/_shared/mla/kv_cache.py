@@ -67,6 +67,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -1570,7 +1571,81 @@ def page_nbytes(
         return compressed_sparse_mla_page_nbytes(page_size)
     if cache_format != "deepseek_v41":
         raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
-    return page_size * (528 if cache_kind == "swa" else 288)
+    from .compressed_reference import deepseek_v41_record_nbytes
+
+    return page_size * deepseek_v41_record_nbytes(cache_kind)
+
+
+def cache_block_stride_bytes(
+    cache: torch.Tensor,
+    *,
+    page_size: int,
+    model_type: int | None = None,
+    is_glm: bool | None = None,
+    record_bytes: int | None = None,
+    cache_kind: str | None = None,
+    default_glm_record_bytes: int = 656,
+    stride_error_prefix: str = "SM120 sparse MLA cache block stride",
+) -> int:
+    """Resolve and validate the physical per-page byte stride for SM120 MLA caches.
+
+    Shared across decode (``kernel.py``), single-wave prefill (``prefill.py``),
+    and multi-group prefill (``prefill_mg.py``) so DSV4.1 ``cache_kind``
+    validation, logical page-width checking, and physical stride bounds stay in
+    sync across all three entry points.
+    """
+    from .compressed_reference import COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+    from .traits import ModelType, is_glm_model_type
+
+    if model_type is None and is_glm is None:
+        raise ValueError("cache_block_stride_bytes requires model_type or is_glm")
+
+    is_dsv41 = model_type == ModelType.DSV41
+    use_glm = bool(is_glm) if is_glm is not None else is_glm_model_type(model_type)
+    if is_dsv41:
+        if record_bytes is not None:
+            expected = int(page_size) * int(record_bytes)
+        else:
+            if cache_kind is None:
+                raise ValueError(
+                    "DSV41 cache block stride requires explicit cache_kind "
+                    "('swa' or 'indexed') when record_bytes is omitted"
+                )
+            expected = page_nbytes(
+                int(page_size),
+                cache_format="deepseek_v41",
+                cache_kind=cache_kind,
+            )
+        if cache.ndim >= 2:
+            page_width_bytes = math.prod(int(dim) for dim in cache.shape[1:]) * int(
+                cache.element_size()
+            )
+            if page_width_bytes != expected:
+                raise ValueError(
+                    f"SM120 DSV41 {cache_kind or 'custom'} cache page width "
+                    f"{page_width_bytes} does not match expected page payload "
+                    f"{expected}"
+                )
+    elif use_glm:
+        rec = (
+            int(record_bytes)
+            if record_bytes is not None
+            else int(default_glm_record_bytes)
+        )
+        expected = int(page_size) * rec
+    else:
+        expected = int(page_size) * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+    if use_glm and not is_dsv41 and cache.is_contiguous():
+        return expected
+    if cache.ndim >= 2:
+        stride = int(cache.stride(0)) * int(cache.element_size())
+        if stride < expected:
+            raise ValueError(
+                f"{stride_error_prefix} {stride} is smaller than "
+                f"page payload {expected}"
+            )
+        return stride
+    return expected
 
 
 @lru_cache(maxsize=None)

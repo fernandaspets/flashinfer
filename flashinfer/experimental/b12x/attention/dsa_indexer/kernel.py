@@ -2070,13 +2070,28 @@ def _build_dsa_schedule_multi_row_kernel(
     )
 
 
-def _split_index_k_cache_runtime_views(
-    index_k_cache: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _validate_index_k_cache_non_overlapping(index_k_cache: torch.Tensor) -> None:
+    if index_k_cache.ndim != 2:
+        raise ValueError(
+            f"index_k_cache must have rank 2, got shape={tuple(index_k_cache.shape)}"
+        )
     if index_k_cache.stride(-1) != 1:
         raise ValueError(
             f"index_k_cache must have a contiguous last dimension, got stride={index_k_cache.stride()}"
         )
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
+        index_k_cache.shape[1]
+    ):
+        raise ValueError(
+            "index_k_cache page stride must be at least page width "
+            f"{int(index_k_cache.shape[1])}, got stride={index_k_cache.stride()}"
+        )
+
+
+def _split_index_k_cache_runtime_views(
+    index_k_cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _validate_index_k_cache_non_overlapping(index_k_cache)
     num_pages = index_k_cache.shape[0]
     data_bytes = _PAGE_SIZE * _INDEX_HEAD_DIM
     k_quant_bytes = index_k_cache.narrow(1, 0, data_bytes).view(
@@ -2143,6 +2158,10 @@ def supports_paged_logits_kernel(
     if index_k_cache.dtype != torch.uint8:
         return False
     if index_k_cache.stride(-1) != 1:
+        return False
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
+        index_k_cache.shape[1]
+    ):
         return False
     if real_page_table.dtype != torch.int32 or seqlens_per_query.dtype != torch.int32:
         return False
@@ -2243,6 +2262,7 @@ def run_paged_logits_kernel(
         if int(q_fp8.shape[1]) > _PAGED_Q_HEAD_TILE:
             raise ValueError("PAGE_HEAD_MAX output supports at most 16 heads")
 
+    _validate_index_k_cache_non_overlapping(index_k_cache)
     if not supports_paged_logits_kernel(
         q_fp8=q_fp8,
         weights=weights,
@@ -2772,6 +2792,7 @@ def _run_paged_tiled_logits_kernel_common(
         raise ValueError(
             f"paged tiled logits kernel requires tile_block_k={_PAGED_TILED_BLOCK_K}, got {tile_block_k}"
         )
+    _validate_index_k_cache_non_overlapping(index_k_cache)
     if not supports_paged_logits_kernel(
         q_fp8=q_fp8,
         weights=weights,

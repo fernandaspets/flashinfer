@@ -851,6 +851,12 @@ def _validate_compressed_cache_layout(
             f"{payload_nbytes} or padded width {padded_page_nbytes} for "
             f"page_size {page_size}, got {page_nbytes}"
         )
+    page_stride_bytes = int(cache.stride(0)) * int(cache.element_size())
+    if int(cache.shape[0]) > 0 and page_stride_bytes < page_nbytes:
+        raise ValueError(
+            f"{name} page stride {page_stride_bytes} must be at least "
+            f"page byte width {page_nbytes}"
+        )
 
 
 def _compressed_sparse_mla_cache_byte_view(

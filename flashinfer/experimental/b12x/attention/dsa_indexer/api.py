@@ -159,6 +159,15 @@ def bind(
     A supplied device scalar bounds scoring and must cover every row's visible
     cache length. MXFP4 selection requires the device scalar.
 
+    For FP8 plans, ``index_k_cache`` may vary its page count (``shape[0]``)
+    across ``bind()`` / ``rebind_cache()`` calls (for example, when a pool
+    grows), but its page width (``shape[1]``), dtype, non-overlapping page
+    strides (``stride(0) >= shape[1]``, ``stride(1) == 1`` matching the
+    prepared declaration verbatim), and ``data_ptr`` alignment (at least the
+    declared alignment) are hard runtime requirements. Changing ``stride(0)``
+    or lowering ``data_ptr`` alignment requires preparing a new plan rather
+    than rebinding in place.
+
     Only MXFP4 accepts request grouping metadata. Supply at most one of
     ``request_ids`` (a request row per query) and ``query_start_loc`` (query
     offsets delimiting each request).
@@ -235,6 +244,39 @@ def bind(
         )
     if int(q_fp8.shape[0]) > caps.max_q_rows or q_fp8.device != caps.device:
         raise ValueError("q_fp8 exceeds prepared DSA capacity or device")
+    declared_cache = plan.query.operands["index_k_cache"]
+    expected_page_bytes = int(declared_cache["shape"][1])
+    expected_dtype = getattr(torch, declared_cache["dtype"])
+    expected_strides = tuple(int(v) for v in declared_cache["strides"])
+    expected_align = int(declared_cache["alignment"])
+    if (
+        index_k_cache.ndim != 2
+        or int(index_k_cache.shape[1]) != expected_page_bytes
+        or index_k_cache.dtype != expected_dtype
+        or index_k_cache.device != caps.device
+    ):
+        raise ValueError(
+            f"index_k_cache must be {declared_cache['dtype']} "
+            f"(pages, {expected_page_bytes}) on {caps.device}"
+        )
+    if (
+        int(index_k_cache.stride(1)) != 1
+        or int(index_k_cache.stride(0)) < expected_page_bytes
+    ):
+        raise ValueError(
+            "index_k_cache must have contiguous non-overlapping pages "
+            f"(stride(0) >= {expected_page_bytes}, stride(1) == 1), "
+            f"got stride {tuple(index_k_cache.stride())}"
+        )
+    if tuple(int(v) for v in index_k_cache.stride()) != expected_strides:
+        raise ValueError(
+            f"index_k_cache strides {tuple(index_k_cache.stride())} do not match "
+            f"prepared FP8 DSA plan strides {expected_strides}"
+        )
+    if expected_align > 1 and index_k_cache.data_ptr() % expected_align:
+        raise ValueError(
+            f"index_k_cache data_ptr must satisfy prepared alignment {expected_align}"
+        )
     runtime = state.bind(
         scratch=scratch,
         real_page_table=page_table,

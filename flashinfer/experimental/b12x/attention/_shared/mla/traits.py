@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
+from .compressed_reference import DEEPSEEK_V41_SWA_RECORD_BYTES
+
 
 KV_FP8_ROPE_ENV = "KV_FP8_ROPE"
 KV_FP8_ROPE_ENABLED = os.environ.get(KV_FP8_ROPE_ENV, "0") == "1"
@@ -182,7 +184,7 @@ def make_unified_traits(
             num_scales=8,
             n_v_chunks=8,
             nt_per_warp_xv=1,
-            kv_gmem_stride=528,
+            kv_gmem_stride=DEEPSEEK_V41_SWA_RECORD_BYTES,
             # Both source records are staged verbatim. The private u32 at
             # +528 distinguishes SWA from main for inline BF16 dequantization.
             kv_smem_stride=544,
@@ -191,7 +193,7 @@ def make_unified_traits(
             hpb=16,
             block_threads=288,
             math_threads=256,
-            bulk_tx_bytes=64 * 528,
+            bulk_tx_bytes=64 * DEEPSEEK_V41_SWA_RECORD_BYTES,
             v_has_rope=False,
             has_extra_cache=True,
             fp8_rope=False,

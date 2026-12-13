@@ -2597,6 +2597,8 @@ def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
         return cache.reshape(-1)
     if cache.ndim < 2:
         return cache
+    if not all(cache.shape):
+        return torch.as_strided(cache, size=(0,), stride=(1,))
 
     # Kernels compute raw byte offsets as block * stride_kv_block + in-page byte.
     # Give Cute a 1-D view over the physical byte span for this layer so
@@ -2615,30 +2617,19 @@ def _cache_block_stride_bytes(
     page_size: int,
     model_type: int,
     record_bytes: int | None = None,
+    cache_kind: str | None = None,
 ) -> int:
-    from b12x.attention._shared.mla.compressed_reference import (
-        COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
-    )
+    from b12x.attention._shared.mla.kv_cache import cache_block_stride_bytes
 
-    if is_glm_model_type(model_type) or model_type == ModelType.DSV41:
-        # GLM-family per-token contiguous record: 656B (ARBITRARY_FP32) or
-        # 432B (NVFP4_E4M3). ``record_bytes`` comes from traits.kv_gmem_stride.
-        rec = int(record_bytes) if record_bytes is not None else _GLM_KV_GMEM_STRIDE
-        expected = int(page_size) * rec
-    else:
-        expected = int(page_size) * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    if is_glm_model_type(model_type) and cache.is_contiguous():
-        return expected
-    # Use the tensor's physical page stride for padded views.
-    if cache.ndim >= 2:
-        stride = int(cache.stride(0)) * int(cache.element_size())
-        if stride < expected:
-            raise ValueError(
-                f"SM120 sparse MLA cache block stride {stride} is smaller than "
-                f"page payload {expected}"
-            )
-        return stride
-    return expected
+    return cache_block_stride_bytes(
+        cache,
+        page_size=page_size,
+        model_type=model_type,
+        record_bytes=record_bytes,
+        cache_kind=cache_kind,
+        default_glm_record_bytes=_GLM_KV_GMEM_STRIDE,
+        stride_error_prefix="SM120 sparse MLA cache block stride",
+    )
 
 
 def _topk_bucket(topk: int) -> int:
@@ -4073,7 +4064,10 @@ def run_unified_decode(
         swa_k_cache,
         page_size=int(swa_page_size),
         model_type=int(model_type),
-        record_bytes=int(traits.kv_gmem_stride),
+        record_bytes=(
+            None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+        ),
+        cache_kind="swa",
     )
 
     # ── EXTRA (indexed) cache views. When there is no extra cache they alias the
@@ -4085,7 +4079,7 @@ def run_unified_decode(
             indexed_k_cache,
             page_size=pbs_extra,
             model_type=int(model_type),
-            record_bytes=288 if model_type == ModelType.DSV41 else None,
+            cache_kind="indexed",
         )
         extra_kv_flat = _cache_base_tensor(indexed_k_cache)
         extra_indices_t = indexed_indices.contiguous()

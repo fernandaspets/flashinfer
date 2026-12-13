@@ -99,6 +99,10 @@ from b12x._lib.intrinsics.packed import (
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.attention._shared.cute.ops import LOG2_E
 
+from .compressed_reference import (
+    DEEPSEEK_V41_INDEXED_RECORD_BYTES,
+    DEEPSEEK_V41_SWA_RECORD_BYTES,
+)
 from .decode_math import (
     _exp2_approx_ftz_f32,
     _extract_u8,
@@ -116,10 +120,40 @@ _M_TILE = _Q_TILE * _H_TILE  # 64 rows/CTA
 _D_HEAD = 512
 _BI_SWA = 16
 _BI_IDX = 32
-_SWA_RECORD_BYTES = 528
-_SWA_SMEM_STRIDE = 528  # 528 % 16 == 0
-_IDX_RECORD_BYTES = 288
-_IDX_SMEM_STRIDE = 304  # 304 % 16 == 0, 304/4 % 32 == 12 (zero 4-way bank conflicts!)
+
+
+def _aligned_smem_stride(
+    record_bytes: int, *, avoid_4way_bank_conflict: bool = False
+) -> int:
+    """Derive a 16B-aligned SMEM row stride from a GMEM record size."""
+    stride = ((int(record_bytes) + 15) // 16) * 16
+    if avoid_4way_bank_conflict and (stride // 4) % 8 == 0:
+        stride += 16
+    return stride
+
+
+_SWA_RECORD_BYTES = DEEPSEEK_V41_SWA_RECORD_BYTES
+# 16B-aligned stride padded off multiples of 32B (8x4B banks) to avoid 4-way
+# SMEM bank conflicts (528 stays 528 today: 528 % 16 == 0, 528/4 % 8 == 4).
+_SWA_SMEM_STRIDE = _aligned_smem_stride(
+    _SWA_RECORD_BYTES, avoid_4way_bank_conflict=True
+)
+assert (
+    _SWA_SMEM_STRIDE >= _SWA_RECORD_BYTES
+    and _SWA_SMEM_STRIDE % 16 == 0
+    and (_SWA_SMEM_STRIDE // 4) % 8 != 0
+)
+_IDX_RECORD_BYTES = DEEPSEEK_V41_INDEXED_RECORD_BYTES
+# 16B-aligned stride padded off multiples of 32B (8x4B banks) to avoid 4-way
+# SMEM bank conflicts (288 -> 304: 304 % 16 == 0, 304/4 % 32 == 12).
+_IDX_SMEM_STRIDE = _aligned_smem_stride(
+    _IDX_RECORD_BYTES, avoid_4way_bank_conflict=True
+)
+assert (
+    _IDX_SMEM_STRIDE >= _IDX_RECORD_BYTES
+    and _IDX_SMEM_STRIDE % 16 == 0
+    and (_IDX_SMEM_STRIDE // 4) % 8 != 0
+)
 _SWA_STAGES = 3
 _IDX_STAGES = 3
 _MATH_WARPS = 8

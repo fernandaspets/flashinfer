@@ -629,6 +629,14 @@ def _prepare_shared_paged_supertile(
         raise ValueError(
             f"index_k_cache width must be {expected_width}, got {int(index_k_cache.shape[1])}"
         )
+    if (
+        int(index_k_cache.shape[0]) > 0
+        and int(index_k_cache.stride(0)) < expected_width
+    ):
+        raise ValueError(
+            "shared paged-index supertile gather requires non-overlapping pages "
+            f"(stride(0) >= {expected_width}), got stride={tuple(index_k_cache.stride())}"
+        )
 
     k_quant_bytes, k_scale_bytes = scratch.get_indexer_gather_outputs(
         row_count=supertile_tokens,

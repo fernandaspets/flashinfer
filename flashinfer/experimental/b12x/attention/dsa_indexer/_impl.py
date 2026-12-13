@@ -15,6 +15,7 @@ from .kernel import (
     IndexerOutputMode,
     PAGED_MQA_LOGITS_SCHEDULE_PAGES_PER_SPLIT,
     _should_use_schedule_multi_row_kernel,
+    _validate_index_k_cache_non_overlapping,
     clear_indexer_kernel_cache,
     _should_use_schedule_single_row_kernel,
     run_paged_logits_kernel,
@@ -598,6 +599,7 @@ def paged_decode_logits(
         cache_seqlens_int32=metadata.cache_seqlens_int32,
         paged_mqa_schedule_metadata=metadata.paged_mqa_schedule_metadata,
     )
+    _validate_index_k_cache_non_overlapping(index_k_cache)
 
     valid_q_rows = metadata.real_page_table.shape[0]
     full_q_rows = q_fp8.shape[0]
