@@ -893,9 +893,14 @@ class _EpDispatchPushLaunch:
         s_peer_slabs = smem.allocate_tensor(cutlass.Int64, cute.make_layout((8,)), 16)
         s_peer_rec = smem.allocate_tensor(cutlass.Int64, cute.make_layout((8,)), 16)
         s_peer_slot = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
-        s_scales_u32 = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_layout((max(4, sc_u32_cap),)), 16
-        )
+        if cutlass.const_expr(lay.dispatch_codec == "mxfp8"):
+            s_scales_u32 = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((max(4, sc_u32_cap),)), 16
+            )
+        else:
+            s_scales_u32 = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((1,)), 16
+            )
         s_n_live = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), 16)
 
         if tid < Int32(lay.world_size):
@@ -1473,9 +1478,14 @@ class _EpCombinePushLaunch:
         groups_k = lay.hidden_size // 32
         sc_u32_cap = (groups_k + 15) // 16 * 4
         smem = cutlass.memory.SmemAllocator()
-        s_scales_u32 = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_layout((max(4, sc_u32_cap),)), 16
-        )
+        if cutlass.const_expr(lay.combine_codec == "mxfp8"):
+            s_scales_u32 = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((max(4, sc_u32_cap),)), 16
+            )
+        else:
+            s_scales_u32 = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((1,)), 16
+            )
 
         for r in cutlass.range_constexpr(lay.world_size):
             if cutlass.const_expr(r != self._rank):
@@ -1746,9 +1756,14 @@ class _EpCombineWaitReduceLaunch:
 
         smem = cutlass.memory.SmemAllocator()
         s_peer_rec = smem.allocate_tensor(cutlass.Int64, cute.make_layout((8,)), 16)
-        s_peer_scales = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_layout((lay.world_size, sc_u32_cap)), 16
-        )
+        if cutlass.const_expr(lay.combine_codec == "mxfp8"):
+            s_peer_scales = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((lay.world_size, sc_u32_cap)), 16
+            )
+        else:
+            s_peer_scales = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout((1, 1)), 16
+            )
         s_n_live = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), 16)
         s_comb_counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
 

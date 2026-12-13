@@ -30,8 +30,8 @@ from b12x.comm.pcie._ep_a2a_cute import (
 from b12x.comm.pcie.pcie_ep_a2a import ep_all_to_all_reference
 
 
-def _compile_and_ptxas_check(launcher, *args, max_regs: int = 128):
-    """Compile a CuTe launcher offline to sm_120a PTX and inspect ptxas spills."""
+def _compile_sm120a_ptx(launcher, *args) -> str:
+    """Compile a CuTe launcher offline to sm_120a PTX without requiring ptxas."""
     with tempfile.TemporaryDirectory(prefix="ep_a2a_ptx_") as tmpdir:
         ptx_dir = Path(tmpdir)
         cute.compile(
@@ -41,10 +41,23 @@ def _compile_and_ptxas_check(launcher, *args, max_regs: int = 128):
         )
         ptx_files = sorted(ptx_dir.glob("*.ptx"))
         assert ptx_files, f"no PTX emitted for {launcher}"
-        ptx_text = "\n".join(p.read_text() for p in ptx_files)
-        ptxas = shutil.which("ptxas")
-        if ptxas is None:
-            pytest.skip("ptxas not available on PATH")
+        return "\n".join(p.read_text() for p in ptx_files)
+
+
+def _assert_ptxas_zero_spills(launcher, *args, max_regs: int = 128) -> str:
+    """Compile offline to sm_120a PTX and verify zero stack/spills via ptxas -v."""
+    ptxas = shutil.which("ptxas")
+    assert ptxas is not None, "ptxas must be available on PATH"
+    with tempfile.TemporaryDirectory(prefix="ep_a2a_ptxas_") as tmpdir:
+        ptx_dir = Path(tmpdir)
+        cute.compile(
+            launcher,
+            *args,
+            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
+        )
+        ptx_files = sorted(ptx_dir.glob("*.ptx"))
+        assert ptx_files, f"no PTX emitted for {launcher}"
+        all_stats = []
         for ptx_file in ptx_files:
             cubin = ptx_file.with_suffix(".cubin")
             proc = subprocess.run(
@@ -54,6 +67,7 @@ def _compile_and_ptxas_check(launcher, *args, max_regs: int = 128):
                 check=True,
             )
             stats = proc.stderr + proc.stdout
+            all_stats.append(stats)
             m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", stats)
             m_spill_st = re.search(r"(\d+)\s+bytes\s+spill\s+stores", stats)
             m_spill_ld = re.search(r"(\d+)\s+bytes\s+spill\s+loads", stats)
@@ -75,7 +89,7 @@ def _compile_and_ptxas_check(launcher, *args, max_regs: int = 128):
             assert regs <= max_regs, (
                 f"excessive register count ({regs} > {max_regs}) for {launcher}:\n{stats}"
             )
-        return ptx_text
+        return "\n".join(all_stats)
 
 
 def test_ep_slab_layout_geometry_and_alignment():
@@ -300,8 +314,8 @@ def test_ep4_wire_bytes_vs_tp4_dsv41_scale():
     )
 
 
-def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
-    """Compile all 5 SM120 CuTe EP All-to-All kernels offline and assert 0 B spills."""
+def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
+    """Compile all 5 SM120 CuTe EP All-to-All kernels offline and verify PTX instructions."""
     stream = cuda.CUstream(0)
     p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
@@ -314,7 +328,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
 
     # 1. Route plan kernel (interleaved & contiguous).
     for interleaved in (True, False):
-        ptx = _compile_and_ptxas_check(
+        ptx = _compile_sm120a_ptx(
             _EpRoutePlanLaunch(
                 world_size=4,
                 my_rank=0,
@@ -348,7 +362,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
             dispatch_codec=d_codec,
             combine_codec="bf16",
         )
-        ptx_push = _compile_and_ptxas_check(
+        ptx_push = _compile_sm120a_ptx(
             _EpDispatchPushLaunch(layout=lay, my_rank=1),
             p_bf16,
             p_i32_4,
@@ -369,7 +383,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
         assert "fence.acq_rel.sys" in ptx_push
         assert re.search(r"selp\.u32\s+%r\d+,\s+4,", ptx_push) is not None
 
-        ptx_wait = _compile_and_ptxas_check(
+        ptx_wait = _compile_sm120a_ptx(
             _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=1),
             p_u8_256,
             p_i32_4,
@@ -400,7 +414,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
             dispatch_codec="mxfp8",
             combine_codec=c_codec,
         )
-        ptx_cp = _compile_and_ptxas_check(
+        ptx_cp = _compile_sm120a_ptx(
             _EpCombinePushLaunch(layout=lay, my_rank=2),
             p_bf16,
             p_i32,
@@ -414,7 +428,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
         )
         assert "st.release.sys.global.u64" in ptx_cp
         for has_addend in (False, True):
-            ptx_cw = _compile_and_ptxas_check(
+            ptx_cw = _compile_sm120a_ptx(
                 _EpCombineWaitReduceLaunch(
                     layout=lay, my_rank=2, has_addend=has_addend
                 ),
@@ -432,6 +446,211 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
                 stream,
             )
             assert "ld.acquire.sys.global.u64" in ptx_cw
+
+
+@pytest.mark.skipif(shutil.which("ptxas") is None, reason="ptxas not available on PATH")
+def test_sm120a_ptxas_all_five_ep_a2a_kernels_zero_spills():
+    """Verify 0 B stack/spills and bounded registers via ptxas -v across all 5 EP A2A kernels."""
+    stream = cuda.CUstream(0)
+    p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+    p_f32 = make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u8 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
+    p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+
+    for interleaved in (True, False):
+        _assert_ptxas_zero_spills(
+            _EpRoutePlanLaunch(
+                world_size=4,
+                my_rank=0,
+                local_experts=96,
+                topk=6,
+                interleaved=interleaved,
+            ),
+            p_i32_4,
+            p_f32,
+            p_i32_4,
+            p_i32,
+            p_i32,
+            p_i32,
+            p_f32,
+            p_u32,
+            Int32(1024),
+            stream,
+        )
+
+    for d_codec in ("mxfp8", "bf16"):
+        lay = EpSlabLayout.build(
+            world_size=4,
+            max_local_tokens=1024,
+            hidden_size=5120,
+            topk=6,
+            dispatch_codec=d_codec,
+            combine_codec="bf16",
+        )
+        _assert_ptxas_zero_spills(
+            _EpDispatchPushLaunch(layout=lay, my_rank=1),
+            p_bf16,
+            p_i32_4,
+            p_i32,
+            p_i32,
+            p_u32,
+            p_u8,
+            p_u8,
+            p_i64,
+            p_u32,
+            p_u32,
+            Int32(1024),
+            Int32(16),
+            stream,
+        )
+        _assert_ptxas_zero_spills(
+            _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=1),
+            p_u8_256,
+            p_i32_4,
+            p_u8,
+            p_u8,
+            p_i32,
+            p_f32,
+            p_i32,
+            p_i32,
+            p_i32_4,
+            p_i32_4,
+            p_u32,
+            p_u32,
+            Int32(4096),
+            Int32(32),
+            stream,
+        )
+
+    cw_smem: dict[str, int] = {}
+    for c_codec in ("bf16", "mxfp8"):
+        lay = EpSlabLayout.build(
+            world_size=4,
+            max_local_tokens=1024,
+            hidden_size=5120,
+            topk=6,
+            dispatch_codec="mxfp8",
+            combine_codec=c_codec,
+        )
+        _assert_ptxas_zero_spills(
+            _EpCombinePushLaunch(layout=lay, my_rank=2),
+            p_bf16,
+            p_i32,
+            p_i32,
+            p_i64,
+            p_u32,
+            p_u32,
+            Int32(4096),
+            Int32(16),
+            stream,
+        )
+        for has_addend in (False, True):
+            stats = _assert_ptxas_zero_spills(
+                _EpCombineWaitReduceLaunch(
+                    layout=lay, my_rank=2, has_addend=has_addend
+                ),
+                p_u8_256,
+                p_bf16,
+                p_bf16,
+                p_bf16,
+                p_i32_4,
+                p_i32,
+                p_u32,
+                p_u32,
+                Int32(1024),
+                Int32(4096),
+                Int32(32),
+                stream,
+            )
+            if not has_addend:
+                m_smem = re.search(r"(\d+)\s+bytes\s+smem", stats)
+                if m_smem is not None:
+                    cw_smem[c_codec] = int(m_smem.group(1))
+    if "bf16" in cw_smem and "mxfp8" in cw_smem:
+        assert cw_smem["bf16"] < cw_smem["mxfp8"], (
+            f"expected bf16 combine_wait to omit peer scale SMEM, got {cw_smem}"
+        )
+
+    # Also check 4-bank and large non-512-multiple hidden_size=32896 kernels.
+    lay4 = EpSlabLayout.build(
+        world_size=4,
+        max_local_tokens=512,
+        hidden_size=5120,
+        topk=6,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=4,
+    )
+    _assert_ptxas_zero_spills(
+        _EpCombineWaitReduceLaunch(layout=lay4, my_rank=0, has_addend=True),
+        p_u8_256,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_u32,
+        p_u32,
+        Int32(512),
+        Int32(2048),
+        Int32(32),
+        stream,
+    )
+    lay_big = EpSlabLayout.build(
+        world_size=2,
+        max_local_tokens=32,
+        hidden_size=32896,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+    )
+    _assert_ptxas_zero_spills(
+        _EpDispatchPushLaunch(layout=lay_big, my_rank=0),
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_i32,
+        p_u32,
+        p_u8,
+        p_u8,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(32),
+        Int32(16),
+        stream,
+    )
+    _assert_ptxas_zero_spills(
+        _EpCombinePushLaunch(layout=lay_big, my_rank=0),
+        p_bf16,
+        p_i32,
+        p_i32,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(64),
+        Int32(16),
+        stream,
+    )
+    _assert_ptxas_zero_spills(
+        _EpCombineWaitReduceLaunch(layout=lay_big, my_rank=0, has_addend=False),
+        p_u8_256,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_u32,
+        p_u32,
+        Int32(32),
+        Int32(64),
+        Int32(16),
+        stream,
+    )
 
 
 def test_ep_slab_layout_four_banks_and_split_combine_api():
@@ -478,7 +697,7 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
     p_u8_256 = make_ptr(Uint8, 0, assumed_align=256)
     p_f32 = make_ptr(Float32, 0, assumed_align=16)
     p_i64 = make_ptr(Int64, 0, assumed_align=16)
-    _compile_and_ptxas_check(
+    _compile_sm120a_ptx(
         _EpDispatchPushLaunch(layout=lay4, my_rank=0),
         p_bf16,
         p_i32_4,
@@ -494,7 +713,7 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
         Int32(16),
         stream,
     )
-    _compile_and_ptxas_check(
+    _compile_sm120a_ptx(
         _EpDispatchWaitUnpackLaunch(layout=lay4, my_rank=0),
         p_u8_256,
         p_i32_4,
@@ -512,7 +731,7 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
         Int32(32),
         stream,
     )
-    ptx_cw4 = _compile_and_ptxas_check(
+    ptx_cw4 = _compile_sm120a_ptx(
         _EpCombineWaitReduceLaunch(layout=lay4, my_rank=0, has_addend=True),
         p_u8_256,
         p_bf16,
@@ -587,7 +806,6 @@ def test_pcie_ep_a2a_live_4rank_loopback_and_cuda_graph(
         obj._closed = False
         obj._shared_slab = None
         obj._last_dispatch_m_loc = None
-        obj._last_dispatch_max_ep = None
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
@@ -938,7 +1156,6 @@ def test_pcie_ep_a2a_spin_wait_records_min_compute_sms_and_rejects_undersized_pa
     ep.layout = lay
     ep._closed = False
     ep._last_dispatch_m_loc = None
-    ep._last_dispatch_max_ep = None
     ep._local_slab_ptr_int = 256
     ep._ep_values = torch.zeros((256, 256), dtype=torch.uint8)
     ep._ep_scales = torch.zeros((256, 8), dtype=torch.uint8)
@@ -1122,7 +1339,8 @@ def test_pcie_ep_a2a_reset_state_and_zero_ranges(monkeypatch):
     ep._ep_topk_weights = torch.ones((16, 2), dtype=torch.float32)
     ep._dummy_scale = torch.ones((1,), dtype=torch.uint8)
     ep._last_dispatch_m_loc = 4
-    ep._last_dispatch_max_ep = 12
+    ep._dispatch_start_stream_int = 123
+    ep._combine_start_stream_int = 456
 
     ep.reset_state()
     assert torch.equal(ep._epoch_state, torch.ones((4,), dtype=torch.uint32))
@@ -1137,7 +1355,9 @@ def test_pcie_ep_a2a_reset_state_and_zero_ranges(monkeypatch):
     assert (ep._ep_topk_ids == -1).all()
     assert (ep._ep_topk_weights == 0).all()
     assert ep._last_dispatch_m_loc is None
-    assert ep._last_dispatch_max_ep is None
+    assert ep._dispatch_start_stream_int is None
+    assert ep._combine_start_stream_int is None
+    assert not hasattr(ep, "_last_dispatch_max_ep")
     assert events == [
         ("barrier", (True, None)),
         ("memset", (0x5000, 0, 8192)),
@@ -1362,7 +1582,6 @@ def test_pcie_ep_a2a_heterogeneous_per_rank_graphs_bit_exact(
         obj._closed = False
         obj._shared_slab = None
         obj._last_dispatch_m_loc = None
-        obj._last_dispatch_max_ep = None
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
@@ -1602,7 +1821,6 @@ def _make_mock_cpu_ep(
     ep._closed = False
     ep._shared_slab = None
     ep._last_dispatch_m_loc = None
-    ep._last_dispatch_max_ep = None
     ep._peer_ptrs = torch.zeros((world_size,), dtype=torch.int64)
     ep._local_slab_ptr_int = 256
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
@@ -1981,7 +2199,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         dispatch_codec="mxfp8",
         combine_codec="mxfp8",
     )
-    _compile_and_ptxas_check(
+    _compile_sm120a_ptx(
         _EpDispatchPushLaunch(layout=lay, my_rank=0),
         p_bf16,
         p_i32_4,
@@ -1997,7 +2215,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         Int32(16),
         stream,
     )
-    _compile_and_ptxas_check(
+    _compile_sm120a_ptx(
         _EpCombinePushLaunch(layout=lay, my_rank=0),
         p_bf16,
         p_i32,
@@ -2009,7 +2227,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         Int32(16),
         stream,
     )
-    ptx_cw = _compile_and_ptxas_check(
+    ptx_cw = _compile_sm120a_ptx(
         _EpCombineWaitReduceLaunch(layout=lay, my_rank=0, has_addend=False),
         p_u8_256,
         p_bf16,
@@ -2028,13 +2246,8 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
     assert re.search(r"selp\.u32\s+%r\d+,\s+4,", ptx_cw) is not None
 
 
-def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
-    monkeypatch,
-):
-    """Verify combine push/wait PTX enforces max_ep_tokens bounds, layout flags alignment, and dispatch_wait local_count selection."""
-    from b12x.comm.pcie import pcie_ep_a2a as mod
-    from b12x.comm.pcie._ep_a2a_cute import _FLAG_ALIGN_BYTES, _align_up
-
+def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
+    """Verify combine push/wait PTX enforces max_ep_tokens bounds (runs without ptxas)."""
     stream = cuda.CUstream(0)
     p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
@@ -2042,19 +2255,6 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
     p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
     p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-
-    for world_size in (2, 4, 8):
-        lay_w = EpSlabLayout.build(
-            world_size=world_size,
-            max_local_tokens=32,
-            hidden_size=256,
-            topk=4,
-            dispatch_codec="mxfp8",
-            combine_codec="bf16",
-        )
-        assert lay_w.bank_stride_bytes == lay_w.dispatch_flags_offset + _align_up(
-            2 * world_size * 8, _FLAG_ALIGN_BYTES
-        )
 
     for c_codec in ("bf16", "mxfp8"):
         lay = EpSlabLayout.build(
@@ -2067,7 +2267,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         )
         # _EpCombinePushLaunch must take max_ep_tokens as kernel param_6 and clamp
         # both the push loop and published flags against (max_ep_tokens - r_off).
-        ptx_cp = _compile_and_ptxas_check(
+        ptx_cp = _compile_sm120a_ptx(
             _EpCombinePushLaunch(layout=lay, my_rank=0),
             p_bf16,
             p_i32,
@@ -2091,7 +2291,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         # _EpCombineWaitReduceLaunch must take max_ep_tokens as its trailing scalar param and
         # branch around the local ep_out ld.global.v4.u32 when t >= max_ep_tokens.
         for has_addend in (False, True):
-            ptx_cw = _compile_and_ptxas_check(
+            ptx_cw = _compile_sm120a_ptx(
                 _EpCombineWaitReduceLaunch(
                     layout=lay, my_rank=0, has_addend=has_addend
                 ),
@@ -2120,7 +2320,8 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             )
             assert u32_params in expected_u32_pairs, (
                 f"unexpected scalar .u32 params {u32_params} in "
-                f"_EpCombineWaitReduceLaunch (has_addend={has_addend})"
+                f"_EpCombineWaitReduceLaunch (has_addend={has_addend}, "
+                f"cutlass={getattr(cutlass, '__version__', 'unknown')})"
             )
             max_ep_param = u32_params[1]
             m_cw = re.search(
@@ -2146,7 +2347,27 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
                 f"expected guarded branch before ep_out ld.global.v4.u32:\n{pre_ld}"
             )
 
-    # Verify KernelCompileSpec versions bumped for updated combine kernel signatures.
+
+def test_ep_a2a_combine_compile_specs_and_dispatch_wait_selection(monkeypatch):
+    """Pure-CPU check of layout flag alignment, KernelCompileSpec versions, dispatch_wait local_count, and combine launch slots."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie._ep_a2a_cute import _FLAG_ALIGN_BYTES
+
+    for world_size in (2, 4, 8):
+        lay_w = EpSlabLayout.build(
+            world_size=world_size,
+            max_local_tokens=32,
+            hidden_size=256,
+            topk=4,
+            dispatch_codec="mxfp8",
+            combine_codec="bf16",
+        )
+        # 2 * world_size * 8 bytes is at most 128 B <= _FLAG_ALIGN_BYTES (256 B).
+        assert (
+            lay_w.bank_stride_bytes == lay_w.dispatch_flags_offset + _FLAG_ALIGN_BYTES
+        )
+
+    # Verify KernelCompileSpec versions bumped for updated kernel SMEM/bounds signatures.
     recorded_specs: dict[str, object] = {}
     with mod._EP_A2A_CACHE_LOCK:
         saved_cache = dict(mod._EP_A2A_CACHE)
@@ -2169,14 +2390,18 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             dispatch_codec="mxfp8",
             combine_codec="bf16",
         )
+        mod._get_compiled_dispatch_push(
+            layout=lay_s, my_rank=0, device=torch.device("cpu")
+        )
         mod._get_compiled_combine_push(
             layout=lay_s, my_rank=0, device=torch.device("cpu")
         )
         mod._get_compiled_combine_wait(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 5
-        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 6
+        assert recorded_specs["comm.pcie_ep_dispatch_push"].version == 5
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 6
+        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 7
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
@@ -2217,6 +2442,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
     ep = _make_mock_cpu_ep(
         world_size=4, rank=0, max_local_tokens=64, hidden_size=256, topk=4
     )
+    assert not hasattr(ep, "_last_dispatch_max_ep")
     live_ext = torch.tensor([11], dtype=torch.int32)
     # When _last_dispatch_m_loc is None and live_local_tokens is passed, use live_ext.
     ep.dispatch_wait(live_local_tokens=live_ext, max_local_tokens=16, max_ep_tokens=8)
@@ -2240,6 +2466,316 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         assert int(by_name["cpush"][6]) == trunc_ep
         assert int(by_name["cwait"][8]) == 16
         assert int(by_name["cwait"][9]) == trunc_ep
+
+
+def test_ep_a2a_cross_stream_event_sync_and_same_stream_skip(monkeypatch):
+    """Cross-stream *_start -> *_wait syncs via preallocated events; same-stream skips waits."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+
+    trace: list[tuple[str, object]] = []
+    monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
+    monkeypatch.setattr(
+        mod,
+        "_record_cuda_event",
+        lambda ev, st: trace.append(("record", ev, int(st))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_wait_cuda_event",
+        lambda st, ev: trace.append(("wait", int(st), ev)),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_destroy_cuda_event",
+        lambda ev: trace.append(("destroy", ev)),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_route_plan",
+        lambda **_kw: (lambda *a: trace.append(("route", int(a[-1])))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_dispatch_push",
+        lambda **_kw: (lambda *a: trace.append(("dpush", int(a[-1])))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_dispatch_wait",
+        lambda **_kw: (lambda *a: trace.append(("dwait", int(a[-1])))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_push",
+        lambda **_kw: (lambda *a: trace.append(("cpush", int(a[-1])))),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_wait",
+        lambda **_kw: (lambda *a: trace.append(("cwait", int(a[-1])))),
+    )
+
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=0, max_local_tokens=32, hidden_size=256, topk=4
+    )
+    ep._dispatch_start_event = "EV_DISP"
+    ep._combine_start_event = "EV_COMB"
+    ep._dispatch_start_stream_int = None
+    ep._combine_start_stream_int = None
+
+    x = torch.zeros((16, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((16, 4), dtype=torch.int32)
+    ws = torch.ones((16, 4), dtype=torch.float32)
+    ep_out = torch.zeros((64, 256), dtype=torch.bfloat16)
+
+    s_aux = cuda.CUstream(0x1110)
+    s_main = cuda.CUstream(0x2220)
+
+    # 1. Cross-stream dispatch_start(aux) -> dispatch_wait(main): wait BEFORE dwait.
+    trace.clear()
+    ep.dispatch_start(x, ids, ws, stream=s_aux)
+    ep.dispatch_wait(max_local_tokens=16, max_ep_tokens=64, stream=s_main)
+    assert trace == [
+        ("route", 0x1110),
+        ("dpush", 0x1110),
+        ("record", "EV_DISP", 0x1110),
+        ("wait", 0x2220, "EV_DISP"),
+        ("dwait", 0x2220),
+    ]
+
+    # 2. Cross-stream combine_start(aux) -> combine_wait(main): wait BEFORE cwait so the
+    #    spin-wait combine kernel cannot starve local combine_start across streams or race on ep_out.
+    trace.clear()
+    ep.combine_start(ep_out, stream=s_aux)
+    ep.combine_wait(ep_out, max_local_tokens=16, stream=s_main)
+    assert trace == [
+        ("cpush", 0x1110),
+        ("record", "EV_COMB", 0x1110),
+        ("wait", 0x2220, "EV_COMB"),
+        ("cwait", 0x2220),
+    ]
+
+    # 3. Same-stream dispatch + combine: zero cuStreamWaitEvent waits.
+    trace.clear()
+    ep.dispatch(x, ids, ws, max_local_tokens=16, max_ep_tokens=64, stream=s_main)
+    ep.combine(ep_out, max_local_tokens=16, stream=s_main)
+    assert [t for t in trace if t[0] == "wait"] == []
+    assert ("record", "EV_DISP", 0x2220) in trace
+    assert ("record", "EV_COMB", 0x2220) in trace
+
+    # 4. Event cleanup on destroy is idempotent.
+    trace.clear()
+    ep._destroy_sync_events()
+    ep._destroy_sync_events()
+    assert trace == [("destroy", "EV_DISP"), ("destroy", "EV_COMB")]
+    assert ep._dispatch_start_event is None
+    assert ep._combine_start_event is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pcie_ep_a2a_cross_stream_cuda_events_and_graph_capture_sm120():
+    """Verify real CUDA driver event sync on cross-stream *_start -> *_wait eagerly and in CUDA graphs."""
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM120 required")
+    from b12x.comm.pcie.pcie_ep_a2a import (
+        _DEFAULT_PUSH_CTAS,
+        _DEFAULT_WAIT_CTAS,
+        PCIeEpAllToAll,
+        _create_cuda_event,
+        _resolve_default_ctas,
+    )
+
+    dev = torch.device("cuda:0")
+    world, m_cap, m_loc, hidden, topk, local_e = 4, 32, 16, 256, 2, 4
+    layout = EpSlabLayout.build(
+        world_size=world,
+        max_local_tokens=m_cap,
+        hidden_size=hidden,
+        topk=topk,
+        dispatch_codec="bf16",
+        combine_codec="bf16",
+    )
+    slabs = [
+        torch.zeros(layout.total_slab_bytes, dtype=torch.uint8, device=dev)
+        for _ in range(world)
+    ]
+    peer_ptrs = [s.data_ptr() for s in slabs]
+    push_ctas = _resolve_default_ctas(dev, None, _DEFAULT_PUSH_CTAS)
+    wait_ctas = _resolve_default_ctas(dev, None, _DEFAULT_WAIT_CTAS)
+    ranks: list[PCIeEpAllToAll] = []
+    try:
+        for r in range(world):
+            obj = object.__new__(PCIeEpAllToAll)
+            obj.group = None
+            obj.world_size = world
+            obj.rank = r
+            obj.device = dev
+            obj.local_experts = local_e
+            obj.total_experts = local_e * world
+            obj.expert_layout = "interleaved"
+            obj.interleaved = True
+            obj.push_ctas = push_ctas
+            obj.wait_ctas = wait_ctas
+            obj.layout = layout
+            obj._ipc = None
+            obj._closed = False
+            obj._shared_slab = None
+            obj._last_dispatch_m_loc = None
+            obj._dispatch_start_event = _create_cuda_event()
+            obj._combine_start_event = _create_cuda_event()
+            obj._dispatch_start_stream_int = None
+            obj._combine_start_stream_int = None
+            obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
+            obj._local_slab_ptr_int = peer_ptrs[r]
+            obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
+            obj._arrived = torch.zeros(
+                (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+            )
+            max_ep_cap = world * m_cap
+            obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
+            obj._send_peer_slot = torch.full(
+                (m_cap, world), -1, dtype=torch.int32, device=dev
+            )
+            obj._send_route_meta = torch.zeros(
+                (world, m_cap, layout.route_words), dtype=torch.uint32, device=dev
+            )
+            obj._recv_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
+            obj._recv_offsets = torch.zeros((world,), dtype=torch.int32, device=dev)
+            obj._ep_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
+            obj._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=dev)
+            obj._default_live_table = torch.arange(
+                m_cap + 1, dtype=torch.int32, device=dev
+            )
+            obj._ep_values = torch.zeros(
+                (max_ep_cap, hidden), dtype=torch.bfloat16, device=dev
+            )
+            obj._ep_scales = None
+            obj._ep_topk_ids = torch.full(
+                (max_ep_cap, topk), -1, dtype=torch.int32, device=dev
+            )
+            obj._ep_topk_weights = torch.zeros(
+                (max_ep_cap, topk), dtype=torch.float32, device=dev
+            )
+            obj._dummy_scale = torch.zeros((1,), dtype=torch.uint8, device=dev)
+            obj._compile_all(has_addend=True)
+            ranks.append(obj)
+
+        g = torch.Generator().manual_seed(777)
+        xs = [
+            torch.randn((m_loc, hidden), generator=g, dtype=torch.bfloat16).to(dev)
+            for _ in range(world)
+        ]
+        adds = [
+            torch.randn((m_loc, hidden), generator=g, dtype=torch.bfloat16).to(dev)
+            for _ in range(world)
+        ]
+        ids = [
+            torch.randint(
+                0, local_e * world, (m_loc, topk), generator=g, dtype=torch.int32
+            ).to(dev)
+            for _ in range(world)
+        ]
+        ws = [
+            torch.softmax(torch.randn((m_loc, topk), generator=g), dim=-1).to(dev)
+            for _ in range(world)
+        ]
+
+        def _identity_moe(res):
+            out = torch.zeros_like(res.values)
+            valid = (res.topk_ids >= 0).float()
+            scale = (res.topk_weights * valid).sum(dim=-1, keepdim=True)
+            out.copy_((res.values.float() * scale).to(torch.bfloat16))
+            return out
+
+        def _ref_expert(_r, x_in, t_ids, t_w):
+            valid = (t_ids >= 0).float()
+            scale = (t_w * valid).sum(dim=-1, keepdim=True)
+            return (x_in.float() * scale).to(torch.bfloat16)
+
+        refs, _ = ep_all_to_all_reference(
+            [x.cpu() for x in xs],
+            [i.cpu() for i in ids],
+            [w.cpu() for w in ws],
+            _ref_expert,
+            local_experts=local_e,
+            expert_layout="interleaved",
+            dispatch_codec="bf16",
+            combine_codec="bf16",
+            rank_addends=[a.cpu() for a in adds],
+        )
+
+        aux_stream = torch.cuda.Stream(device=dev)
+        main_stream = torch.cuda.Stream(device=dev)
+        ev_handoff = torch.cuda.Event()
+
+        # 1. Eager cross-stream split overlap across 4 rounds (no manual aux->main event).
+        with torch.cuda.stream(main_stream):
+            for _ in range(4):
+                ev_handoff.record(main_stream)
+                aux_stream.wait_event(ev_handoff)
+                for r in range(world):
+                    ranks[r].dispatch_start(xs[r], ids[r], ws[r], stream=aux_stream)
+                res_list = [
+                    ranks[r].dispatch_wait(stream=main_stream) for r in range(world)
+                ]
+                ep_outs = [_identity_moe(res) for res in res_list]
+                ev_handoff.record(main_stream)
+                aux_stream.wait_event(ev_handoff)
+                for r in range(world):
+                    ranks[r].combine_start(ep_outs[r], stream=aux_stream)
+                outs = [
+                    ranks[r].combine_wait(
+                        ep_outs[r], addend=adds[r], stream=main_stream
+                    )
+                    for r in range(world)
+                ]
+        torch.cuda.synchronize(dev)
+        for r in range(world):
+            assert torch.allclose(outs[r].cpu(), refs[r], atol=1e-2, rtol=1e-2)
+
+        # 2. CUDA Graph capture & replay using built-in cross-stream event joins (no manual aux->cap event).
+        g_outs = [
+            torch.empty((m_loc, hidden), dtype=torch.bfloat16, device=dev)
+            for _ in range(world)
+        ]
+        ev_cap_d = torch.cuda.Event()
+        ev_cap_c = torch.cuda.Event()
+
+        def _capture_round():
+            ev_cap_d.record(main_stream)
+            aux_stream.wait_event(ev_cap_d)
+            for r in range(world):
+                ranks[r].dispatch_start(xs[r], ids[r], ws[r], stream=aux_stream)
+            res_list = [
+                ranks[r].dispatch_wait(stream=main_stream) for r in range(world)
+            ]
+            ep_outs = [_identity_moe(res) for res in res_list]
+            ev_cap_c.record(main_stream)
+            aux_stream.wait_event(ev_cap_c)
+            for r in range(world):
+                ranks[r].combine_start(ep_outs[r], stream=aux_stream)
+            for r in range(world):
+                ranks[r].combine_wait(
+                    ep_outs[r], out=g_outs[r], addend=adds[r], stream=main_stream
+                )
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, stream=main_stream):
+                _capture_round()
+            for _ in range(3):
+                for buf in g_outs:
+                    buf.zero_()
+                graph.replay()
+            torch.cuda.synchronize(dev)
+            for r in range(world):
+                assert torch.allclose(g_outs[r].cpu(), refs[r], atol=1e-2, rtol=1e-2)
+        finally:
+            graph.reset()
+    finally:
+        for obj in ranks:
+            obj._destroy_sync_events()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2299,7 +2835,6 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
         obj._closed = False
         obj._shared_slab = None
         obj._last_dispatch_m_loc = None
-        obj._last_dispatch_max_ep = None
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
@@ -2686,7 +3221,6 @@ def _multigpu_ep_a2a_worker(
         aux_stream = torch.cuda.Stream(device=device)
         main_stream = torch.cuda.current_stream(device)
         ev_handoff = torch.cuda.Event()
-        ev_done = torch.cuda.Event()
         for step in range(5):
             xs_cpu, adds_cpu, ids_cpu, ws_cpu = _multigpu_ep_a2a_make_inputs(
                 step=step,
@@ -2714,9 +3248,8 @@ def _multigpu_ep_a2a_worker(
 
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
+            # Rely on PCIeEpAllToAll's built-in cross-stream event sync (no manual aux->main event).
             ep.dispatch_start(x_r, ids_r, w_r, stream=aux_stream)
-            ev_done.record(aux_stream)
-            main_stream.wait_event(ev_done)
             res = ep.dispatch_wait()
             assert res.values.shape == (world_size * m_small, hidden)
             assert res.send_peer_slot.shape == (m_small, world_size)
@@ -2725,8 +3258,6 @@ def _multigpu_ep_a2a_worker(
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
             ep.combine_start(ep_out, stream=aux_stream)
-            ev_done.record(aux_stream)
-            main_stream.wait_event(ev_done)
             out = ep.combine_wait(ep_out, addend=add_r)
             torch.cuda.synchronize(device)
 
@@ -2771,12 +3302,12 @@ def _multigpu_ep_a2a_worker(
         g_out_1 = torch.empty((m_graph, hidden), dtype=torch.bfloat16, device=device)
 
         ev_g_handoffs = [torch.cuda.Event(), torch.cuda.Event()]
-        ev_g_dones = [torch.cuda.Event(), torch.cuda.Event()]
 
         def _capture_two_banks():
             for bank_i, dst in enumerate((g_out_0, g_out_1)):
                 ev_g_handoffs[bank_i].record(cap_stream)
                 aux_stream.wait_event(ev_g_handoffs[bank_i])
+                # Built-in cross-stream event sync joins aux_stream back into cap_stream for capture.
                 ep.dispatch_start(
                     x_buf,
                     ids_buf,
@@ -2785,8 +3316,6 @@ def _multigpu_ep_a2a_worker(
                     max_local_tokens=m_graph,
                     stream=aux_stream,
                 )
-                ev_g_dones[bank_i].record(aux_stream)
-                cap_stream.wait_event(ev_g_dones[bank_i])
                 res_g = ep.dispatch_wait(
                     live_local_tokens=live_buf,
                     max_local_tokens=m_graph,

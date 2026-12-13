@@ -10,7 +10,9 @@ Provides ``PCIeEpAllToAll`` (exported as ``b12x.comm.pcie.EpAllToAll``):
   accumulation) and ``"mxfp8"`` (opt-in; 5,280 B/tok).
 - Split ``dispatch_start`` / ``dispatch_wait`` and ``combine_start`` /
   ``combine_wait`` entry points so callers can overlap PCIe transfers on an
-  auxiliary stream with local compute on the main stream.
+  auxiliary stream with local compute on the main stream; cross-stream
+  ``*_start`` -> ``*_wait`` handoffs on internal buffers are synchronized
+  automatically via preallocated non-timing CUDA events.
 - Includes ``ep_all_to_all_reference`` for exact multi-rank CPU/single-GPU
   correctness and wire-byte validation.
 """
@@ -99,6 +101,31 @@ def _resolve_cu_stream(stream: object | None) -> cuda.CUstream:
     if isinstance(stream, cuda.CUstream):
         return stream
     return cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+
+
+def _create_cuda_event() -> cuda.CUevent:
+    err, event = cuda.cuEventCreate(cuda.CUevent_flags.CU_EVENT_DISABLE_TIMING.value)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuEventCreate failed: {err}")
+    return event
+
+
+def _record_cuda_event(event: cuda.CUevent, cu_stream: cuda.CUstream) -> None:
+    (err,) = cuda.cuEventRecord(event, cu_stream)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuEventRecord failed: {err}")
+
+
+def _wait_cuda_event(cu_stream: cuda.CUstream, event: cuda.CUevent) -> None:
+    (err,) = cuda.cuStreamWaitEvent(cu_stream, event, 0)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuStreamWaitEvent failed: {err}")
+
+
+def _destroy_cuda_event(event: cuda.CUevent) -> None:
+    (err,) = cuda.cuEventDestroy(event)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuEventDestroy failed: {err}")
 
 
 def _resolve_default_ctas(
@@ -205,7 +232,10 @@ class PCIeEpAllToAll:
         self._shared_slab: Optional[_OwnedSharedBuffer] = None
         self._local_slab_ptr_int = 0
         self._last_dispatch_m_loc: Optional[int] = None
-        self._last_dispatch_max_ep: Optional[int] = None
+        self._dispatch_start_event: Optional[cuda.CUevent] = None
+        self._combine_start_event: Optional[cuda.CUevent] = None
+        self._dispatch_start_stream_int: Optional[int] = None
+        self._combine_start_stream_int: Optional[int] = None
 
         _require_collective_contract(
             owner="PCIe EP all-to-all",
@@ -239,6 +269,7 @@ class PCIeEpAllToAll:
                 local_error = exc
 
             def _detach_shared_ownership() -> None:
+                self._destroy_sync_events()
                 self._owned_buffers.clear()
                 self._shared_slab = None
                 self._local_slab_ptr_int = 0
@@ -316,6 +347,20 @@ class PCIeEpAllToAll:
             (max_ep, topk), dtype=torch.float32, device=self.device
         )
         self._dummy_scale = torch.zeros((1,), dtype=torch.uint8, device=self.device)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            self._dispatch_start_event = _create_cuda_event()
+            self._combine_start_event = _create_cuda_event()
+
+    def _destroy_sync_events(self) -> None:
+        device = getattr(self, "device", torch.device("cpu"))
+        self._dispatch_start_stream_int = None
+        self._combine_start_stream_int = None
+        with _cuda_device_context(device):
+            for attr in ("_dispatch_start_event", "_combine_start_event"):
+                ev = getattr(self, attr, None)
+                if ev is not None:
+                    setattr(self, attr, None)
+                    _destroy_cuda_event(ev)
 
     @property
     def slab_bytes(self) -> int:
@@ -369,7 +414,8 @@ class PCIeEpAllToAll:
             self._ep_topk_ids.fill_(-1)
             self._ep_topk_weights.zero_()
             self._last_dispatch_m_loc = None
-            self._last_dispatch_max_ep = None
+            self._dispatch_start_stream_int = None
+            self._combine_start_stream_int = None
             if self._ipc is not None and self._shared_slab is not None:
                 self._ipc.cudaMemset(
                     self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
@@ -706,8 +752,11 @@ class PCIeEpAllToAll:
                 Int32(push_grid),
                 cu_stream,
             )
+            dispatch_event = getattr(self, "_dispatch_start_event", None)
+            if dispatch_event is not None:
+                _record_cuda_event(dispatch_event, cu_stream)
         self._last_dispatch_m_loc = m_loc
-        self._last_dispatch_max_ep = None
+        self._dispatch_start_stream_int = int(cu_stream)
 
     def dispatch_wait(
         self,
@@ -723,6 +772,13 @@ class PCIeEpAllToAll:
         ``max_local_tokens`` so heterogeneous per-rank CUDA graphs (e.g., one rank
         running ``prefill2048`` while peers run ``speculative16x4`` or idle ``0``)
         can synchronize lockstep through the shared slab without truncating peer tokens.
+
+        Once ``dispatch_start`` has run (``_last_dispatch_m_loc is not None``),
+        ``dispatch_wait`` intentionally reads the exact clamped local token count
+        published into ``_send_counts[rank:rank+1]`` rather than a caller-supplied
+        ``live_local_tokens`` tensor. When called on a different stream than
+        ``dispatch_start``, ``dispatch_wait`` automatically waits on the internal
+        non-timing ``_dispatch_start_event`` before unpacking.
         """
         if self._closed:
             raise RuntimeError("PCIeEpAllToAll has been closed")
@@ -747,6 +803,15 @@ class PCIeEpAllToAll:
                 layout=self.layout, my_rank=self.rank, device=self.device
             )
             cu_stream = _resolve_cu_stream(stream)
+            dispatch_event = getattr(self, "_dispatch_start_event", None)
+            dispatch_stream = getattr(self, "_dispatch_start_stream_int", None)
+            if (
+                dispatch_event is not None
+                and dispatch_stream is not None
+                and int(cu_stream) != dispatch_stream
+            ):
+                _wait_cuda_event(cu_stream, dispatch_event)
+            self._dispatch_start_stream_int = None
             scales_tensor = (
                 self._ep_scales if self._ep_scales is not None else self._dummy_scale
             )
@@ -835,7 +900,6 @@ class PCIeEpAllToAll:
                 cu_stream,
             )
         self._last_dispatch_m_loc = m_loc
-        self._last_dispatch_max_ep = max_ep
         return EpDispatchResult(
             values=self._ep_values[:max_ep],
             scales=None if self._ep_scales is None else self._ep_scales[:max_ep],
@@ -951,6 +1015,10 @@ class PCIeEpAllToAll:
                 Int32(push_grid),
                 cu_stream,
             )
+            combine_event = getattr(self, "_combine_start_event", None)
+            if combine_event is not None:
+                _record_cuda_event(combine_event, cu_stream)
+        self._combine_start_stream_int = int(cu_stream)
 
     def combine_wait(
         self,
@@ -1029,6 +1097,15 @@ class PCIeEpAllToAll:
                 device=self.device,
             )
             cu_stream = _resolve_cu_stream(stream)
+            combine_event = getattr(self, "_combine_start_event", None)
+            combine_stream = getattr(self, "_combine_start_stream_int", None)
+            if (
+                combine_event is not None
+                and combine_stream is not None
+                and int(cu_stream) != combine_stream
+            ):
+                _wait_cuda_event(cu_stream, combine_event)
+            self._combine_start_stream_int = None
             wait_grid = min(self.wait_ctas, max(16, m_loc))
             require_min_compute_sms(
                 wait_grid,
@@ -1205,6 +1282,7 @@ class PCIeEpAllToAll:
             self._shared_slab = None
             self._local_slab_ptr_int = 0
             self._ipc_exports_freed = True
+            self._destroy_sync_events()
         if failures:
             _raise_local_cleanup_errors(
                 "PCIe EP all-to-all", "IPC export free", failures
@@ -1335,7 +1413,7 @@ def _get_compiled_dispatch_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_push", 4, disk_key
+                "comm.pcie_ep_dispatch_push", 5, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1407,7 +1485,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 5, disk_key
+                "comm.pcie_ep_combine_push", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1445,7 +1523,7 @@ def _get_compiled_combine_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_wait", 6, disk_key
+                "comm.pcie_ep_combine_wait", 7, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1553,14 +1631,16 @@ def ep_all_to_all_reference(
         qx = _quant_disp(x)
         local_q_x.append(qx)
 
-        loc_ids = torch.full((n_live, topk), -1, dtype=torch.int32, device=x.device)
+        ids_rows = ids.cpu().tolist()
+        w_rows = weights.cpu().tolist()
+        loc_rows: list[list[int]] = []
         per_peer_idx: list[list[int]] = [[] for _ in range(world)]
         per_peer_ids: list[list[list[int]]] = [[] for _ in range(world)]
         per_peer_w: list[list[list[float]]] = [[] for _ in range(world)]
 
         for t in range(n_live):
-            row_ids = ids[t].tolist()
-            row_w = weights[t].tolist()
+            row_ids = ids_rows[t]
+            row_w = w_rows[t]
             peer_hit = [False] * world
             peer_slots = [[-1] * topk for _ in range(world)]
             for k_idx in range(topk):
@@ -1574,9 +1654,7 @@ def ep_all_to_all_reference(
                         loc_e = raw_e - owner * local_experts
                     peer_hit[owner] = True
                     peer_slots[owner][k_idx] = loc_e
-            loc_ids[t] = torch.tensor(
-                peer_slots[src], dtype=torch.int32, device=x.device
-            )
+            loc_rows.append(peer_slots[src])
             for dst in range(world):
                 if dst != src and peer_hit[dst]:
                     per_peer_idx[dst].append(t)
@@ -1588,6 +1666,11 @@ def ep_all_to_all_reference(
                         ]
                     )
 
+        loc_ids = (
+            torch.tensor(loc_rows, dtype=torch.int32, device=x.device)
+            if loc_rows
+            else torch.empty((0, topk), dtype=torch.int32, device=x.device)
+        )
         local_ids_list.append(loc_ids)
         local_w_list.append(weights)
         for dst in range(world):

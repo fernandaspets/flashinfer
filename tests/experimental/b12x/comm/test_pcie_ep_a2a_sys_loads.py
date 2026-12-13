@@ -30,7 +30,8 @@ from b12x.comm.pcie._ep_a2a_cute import (
 )
 
 
-def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
+def _compile_sm120a_ptx(launcher, *args) -> str:
+    """Compile offline to sm_120a PTX without requiring ptxas."""
     with tempfile.TemporaryDirectory(prefix="ep_a2a_sys_ptx_") as tmpdir:
         ptx_dir = Path(tmpdir)
         cute.compile(
@@ -40,10 +41,21 @@ def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
         )
         ptx_files = sorted(ptx_dir.glob("*.ptx"))
         assert ptx_files, f"no PTX emitted for {launcher}"
-        ptx_text = "\n".join(p.read_text() for p in ptx_files)
-        ptxas = shutil.which("ptxas")
-        if ptxas is None:
-            pytest.skip("ptxas not available on PATH")
+        return "\n".join(p.read_text() for p in ptx_files)
+
+
+def _assert_ptxas_zero_spills(launcher, *args, max_regs: int = 128) -> None:
+    ptxas = shutil.which("ptxas")
+    assert ptxas is not None, "ptxas must be available on PATH"
+    with tempfile.TemporaryDirectory(prefix="ep_a2a_sys_ptxas_") as tmpdir:
+        ptx_dir = Path(tmpdir)
+        cute.compile(
+            launcher,
+            *args,
+            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
+        )
+        ptx_files = sorted(ptx_dir.glob("*.ptx"))
+        assert ptx_files, f"no PTX emitted for {launcher}"
         for ptx_file in ptx_files:
             cubin = ptx_file.with_suffix(".cubin")
             proc = subprocess.run(
@@ -62,10 +74,9 @@ def _compile_sm120a_ptx(launcher, *args, max_regs: int = 128) -> str:
             assert (int(m_spill_st.group(1)) if m_spill_st else 0) == 0, stats
             assert (int(m_spill_ld.group(1)) if m_spill_ld else 0) == 0, stats
             assert int(m_regs.group(1)) <= max_regs, stats
-        return ptx_text
 
 
-def test_ep_a2a_remote_slab_loads_use_sys_scope_zero_spills():
+def test_ep_a2a_remote_slab_loads_use_sys_scope_ptx():
     """Dispatch wait and combine wait emit ld.relaxed.sys.global for all remote BAR1 reads."""
     p_u8 = make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
     p_u8_256 = make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256)
@@ -137,3 +148,64 @@ def test_ep_a2a_remote_slab_loads_use_sys_scope_zero_spills():
                 assert "ld.relaxed.sys.global.u32" in ptx_cw
             # Local ep_out / addend reads stay on fast L1-cached ld.global.v4.u32.
             assert "ld.global.v4.u32" in ptx_cw
+
+
+@pytest.mark.skipif(shutil.which("ptxas") is None, reason="ptxas not available on PATH")
+def test_ep_a2a_remote_slab_loads_ptxas_zero_spills():
+    """Verify dispatch_wait and combine_wait with sys-scope loads have 0 B spills via ptxas -v."""
+    p_u8 = make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
+    p_u8_256 = make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=256)
+    p_bf16 = make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16)
+    p_i32 = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16)
+    p_i32_4 = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4)
+    p_f32 = make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16)
+    p_u32 = make_ptr(Uint32, 0, cute.AddressSpace.gmem, assumed_align=16)
+    stream = cuda.CUstream(0)
+
+    for hidden_size in (5120, 256):
+        for d_codec, c_codec in (
+            ("mxfp8", "bf16"),
+            ("mxfp8", "mxfp8"),
+            ("bf16", "bf16"),
+        ):
+            lay = EpSlabLayout.build(
+                world_size=4,
+                max_local_tokens=112,
+                hidden_size=hidden_size,
+                topk=3,
+                dispatch_codec=d_codec,
+                combine_codec=c_codec,
+            )
+            _assert_ptxas_zero_spills(
+                _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=0),
+                p_u8_256,
+                p_i32_4,
+                p_u8,
+                p_u8,
+                p_i32,
+                p_f32,
+                p_i32,
+                p_i32,
+                p_i32_4,
+                p_i32_4,
+                p_u32,
+                p_u32,
+                Int32(448),
+                Int32(32),
+                stream,
+            )
+            _assert_ptxas_zero_spills(
+                _EpCombineWaitReduceLaunch(layout=lay, my_rank=0, has_addend=True),
+                p_u8_256,
+                p_bf16,
+                p_bf16,
+                p_bf16,
+                p_i32_4,
+                p_i32,
+                p_u32,
+                p_u32,
+                Int32(112),
+                Int32(448),
+                Int32(32),
+                stream,
+            )
