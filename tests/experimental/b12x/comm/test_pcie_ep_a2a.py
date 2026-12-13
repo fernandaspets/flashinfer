@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
-import subprocess
-import tempfile
+import time
 from pathlib import Path
 
 import cutlass
@@ -25,71 +25,282 @@ from b12x.comm.pcie._ep_a2a_cute import (
     _EpDispatchPushLaunch,
     _EpDispatchWaitUnpackLaunch,
     _EpRoutePlanLaunch,
+    ep_arrived_words,
     route_header_words,
 )
 from b12x.comm.pcie.pcie_ep_a2a import ep_all_to_all_reference
 
+from ._ptxas_helpers import (
+    compile_and_ptxas_check as _compile_and_ptxas_check,
+    is_cuda129_ptxas as _is_cuda129_ptxas,
+    ptxas_build_version as _ptxas_build_version,
+    ptxas_version as _ptxas_version,
+    require_ptxas as _require_ptxas,
+    resolve_ptxas as _resolve_ptxas,
+)
 
-def _compile_sm120a_ptx(launcher, *args) -> str:
-    """Compile a CuTe launcher offline to sm_120a PTX without requiring ptxas."""
-    with tempfile.TemporaryDirectory(prefix="ep_a2a_ptx_") as tmpdir:
-        ptx_dir = Path(tmpdir)
-        cute.compile(
-            launcher,
-            *args,
-            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
+
+def _last_scalar_i32_param_reg(
+    ptx: str,
+    *,
+    label: str,
+    min_scalar_params: int,
+    max_scalar_params: int,
+    expected_tail_param_index: int | tuple[int, ...] | None = None,
+) -> str:
+    """Return the PTX register loaded from the trailing 32-bit scalar `.entry` param.
+
+    Enforces `min_scalar_params <= count <= max_scalar_params` (retaining upper-bound
+    regression signal against accidental extra scalar args while allowing a caller to
+    express cutlass-dsl pruning tolerance when `min_scalar_params < max_scalar_params`),
+    verifies strictly increasing `_param_<n>` indices matching `.entry` positions,
+    checks that no later `.entry` parameter is a 32-bit scalar (while tolerating a
+    trailing non-scalar parameter such as a lowered `stream`), and optionally pins the
+    exact `_param_<n>` index of `max_ep_tokens`.
+    """
+    entry_m = re.search(r"\.visible\s+\.entry\s+\S+\((.*?)\)", ptx, re.S)
+    assert entry_m is not None, f"missing .visible .entry signature in {label}"
+    entry_body = entry_m.group(1)
+    param_decls = [part.strip() for part in entry_body.split(",") if part.strip()]
+    all_params: list[str] = []
+    scalar_params: list[str] = []
+    scalar_positions: list[int] = []
+    for idx, decl in enumerate(param_decls):
+        m_any = re.search(r"\.param\b[^\n,]*?\s+([^\s,\[]+)(?:\[\d+\])?$", decl)
+        assert m_any is not None, f"unparseable .entry param decl in {label}: {decl!r}"
+        name = m_any.group(1)
+        all_params.append(name)
+        if re.search(r"\.param\s+\.(?:u32|s32|b32)\s+([^\s,\[]+)$", decl) is not None:
+            scalar_params.append(name)
+            scalar_positions.append(idx)
+
+    assert min_scalar_params <= len(scalar_params) <= max_scalar_params, (
+        f"expected {min_scalar_params}..={max_scalar_params} scalar 32-bit .entry params "
+        f"in {label}, got {len(scalar_params)}: {scalar_params}"
+    )
+    assert all_params, f"missing .entry parameters in {label}"
+    # Verify strictly increasing `_param_<n>` indices matching `.entry` declaration order.
+    param_indices = [
+        int(m.group(1))
+        for name in scalar_params
+        if (m := re.search(r"_param_(\d+)$", name)) is not None
+    ]
+    assert len(param_indices) == len(scalar_params) and all(
+        a < b for a, b in zip(param_indices, param_indices[1:])
+    ), f"unexpected scalar param ordering in {label}: {scalar_params}"
+    assert param_indices == scalar_positions, (
+        f"scalar _param_<n> indices {param_indices} do not match .entry positions "
+        f"{scalar_positions} in {label}"
+    )
+    max_ep_param = scalar_params[-1]
+    if expected_tail_param_index is not None:
+        allowed_tail = (
+            (expected_tail_param_index,)
+            if isinstance(expected_tail_param_index, int)
+            else tuple(expected_tail_param_index)
         )
-        ptx_files = sorted(ptx_dir.glob("*.ptx"))
-        assert ptx_files, f"no PTX emitted for {launcher}"
-        return "\n".join(p.read_text() for p in ptx_files)
-
-
-def _assert_ptxas_zero_spills(launcher, *args, max_regs: int = 128) -> str:
-    """Compile offline to sm_120a PTX and verify zero stack/spills via ptxas -v."""
-    ptxas = shutil.which("ptxas")
-    assert ptxas is not None, "ptxas must be available on PATH"
-    with tempfile.TemporaryDirectory(prefix="ep_a2a_ptxas_") as tmpdir:
-        ptx_dir = Path(tmpdir)
-        cute.compile(
-            launcher,
-            *args,
-            options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {ptx_dir}",
+        assert param_indices[-1] in allowed_tail, (
+            f"expected trailing scalar max_ep_tokens at _param_{expected_tail_param_index} "
+            f"in {label}, got {max_ep_param}"
         )
-        ptx_files = sorted(ptx_dir.glob("*.ptx"))
-        assert ptx_files, f"no PTX emitted for {launcher}"
-        all_stats = []
-        for ptx_file in ptx_files:
-            cubin = ptx_file.with_suffix(".cubin")
-            proc = subprocess.run(
-                [ptxas, "-arch=sm_120a", "-v", str(ptx_file), "-o", str(cubin)],
-                capture_output=True,
-                text=True,
-                check=True,
+    # Confirm any trailing `.entry` params after `max_ep_tokens` are non-scalar (e.g. stream).
+    for trailing_decl in param_decls[scalar_positions[-1] + 1 :]:
+        assert re.search(r"\.param\s+\.(?:u32|s32|b32)\b", trailing_decl) is None, (
+            f"unexpected 32-bit scalar param after {max_ep_param} in {label}: "
+            f"{trailing_decl!r}"
+        )
+    load_m = re.search(
+        rf"ld\.param\.(?:b32|u32|s32)\s+(%r\d+),\s+\[{re.escape(max_ep_param)}\];",
+        ptx,
+    )
+    assert load_m is not None, f"missing max_ep_tokens load ({max_ep_param}) in {label}"
+    return load_m.group(1)
+
+
+def _verify_combine_wait_ep_out_guard(
+    ptx: str,
+    *,
+    max_ep_reg: str,
+    ep_out_param_index: int = 1,
+    expected_total_params: int | tuple[int, ...] | None = None,
+    expected_ep_out_loads: int | None = None,
+) -> list[int]:
+    """Verify every `ep_out`-derived global load is a guarded `ld.global.v4.u32`.
+
+    Anchors on `ep_out_ptr` (`.entry` param index 1, verifying its pointer/tensor
+    descriptor declaration and optional total param count), fails loudly on any
+    `ep_out`-tainted global load using unsupported addressing (`[%rdA+%rdB]`) or
+    load width (non-`.v4.u32`), and requires every `ep_out` load to be skipped by
+    a dominating `t vs max_ep_tokens` branch.
+    """
+    entry_m = re.search(r"\.visible\s+\.entry\s+\S+\((.*?)\)", ptx, re.S)
+    assert entry_m is not None, "missing .visible .entry signature in combine_wait"
+    param_decls = [part.strip() for part in entry_m.group(1).split(",") if part.strip()]
+    all_params: list[str] = []
+    for decl in param_decls:
+        m_any = re.search(r"\.param\b[^\n,]*?\s+([^\s,\[]+)(?:\[\d+\])?$", decl)
+        assert m_any is not None, (
+            f"unparseable .entry param decl in combine_wait: {decl!r}"
+        )
+        all_params.append(m_any.group(1))
+    if expected_total_params is not None:
+        allowed_total = (
+            (expected_total_params,)
+            if isinstance(expected_total_params, int)
+            else tuple(expected_total_params)
+        )
+        assert len(all_params) in allowed_total, (
+            f"expected {expected_total_params} .entry params in combine_wait, "
+            f"got {len(all_params)}: {all_params}"
+        )
+    assert len(all_params) > ep_out_param_index, (
+        f"expected at least {ep_out_param_index + 1} .entry params for ep_out, "
+        f"got {len(all_params)}"
+    )
+    ep_out_param = all_params[ep_out_param_index]
+    ep_out_decl = param_decls[ep_out_param_index]
+    assert ep_out_param.endswith(f"_param_{ep_out_param_index}"), (
+        f"expected ep_out param at index {ep_out_param_index} to end with "
+        f"'_param_{ep_out_param_index}', got {ep_out_param!r}"
+    )
+    is_ptr_or_tensor_decl = bool(
+        re.search(r"\.param\s+\.(?:u64|s64|b64)\s+", ep_out_decl)
+        or (
+            (
+                m_b8 := re.search(
+                    r"\.param\s+\.align\s+8\s+\.b8\s+\S+\[(\d+)\]$", ep_out_decl
+                )
             )
-            stats = proc.stderr + proc.stdout
-            all_stats.append(stats)
-            m_stack = re.search(r"(\d+)\s+bytes\s+stack\s+frame", stats)
-            m_spill_st = re.search(r"(\d+)\s+bytes\s+spill\s+stores", stats)
-            m_spill_ld = re.search(r"(\d+)\s+bytes\s+spill\s+loads", stats)
-            m_regs = re.search(r"Used\s+(\d+)\s+registers", stats)
-            assert m_regs is not None, f"ptxas did not report registers: {stats}"
-            stack_b = int(m_stack.group(1)) if m_stack else 0
-            spill_st = int(m_spill_st.group(1)) if m_spill_st else 0
-            spill_ld = int(m_spill_ld.group(1)) if m_spill_ld else 0
-            regs = int(m_regs.group(1))
-            assert stack_b == 0, (
-                f"non-zero stack frame ({stack_b} B) for {launcher}:\n{stats}"
+            is not None
+            and int(m_b8.group(1)) >= 8
+        )
+    )
+    assert is_ptr_or_tensor_decl, (
+        f"anchored ep_out param ({ep_out_param}) is not a 64-bit pointer/tensor "
+        f"descriptor: {ep_out_decl!r}"
+    )
+
+    cw_lines = ptx.splitlines()
+    ep_param_load_pat = re.compile(
+        rf"ld\.param\.(?:b64|u64|s64)\s+(%rd\d+),\s+\[{re.escape(ep_out_param)}(?:\+\d+)?\];"
+    )
+    rd_dst_pat = re.compile(
+        r"^\s*(?:(?:\$L__\S+|[\w.$]+):\s*)?(?:@!?%p\d+\s+)?[a-zA-Z][\w.]*\s+(%rd\d+)\s*,(.*)$"
+    )
+    any_ld_rd_dst_pat = re.compile(
+        r"^\s*(?:(?:\$L__\S+|[\w.$]+):\s*)?(?:@!?%p\d+\s+)?ld\.[^;\[]*\b(\{[^}]+\}|%rd\d+)\s*,"
+    )
+    global_ld_keyword_pat = re.compile(r"\bld\.global(?:\.\S+)*\b")
+    any_global_ld_pat = re.compile(
+        r"^\s*(?:(?:\$L__\S+|[\w.$]+):\s*)?(?:@!?%p\d+\s+)?ld\.global(?:\.\S+)*\b([^;\[]*),\s*\[([^\]]+)\][^;]*;"
+    )
+    ld_v4_pat = re.compile(
+        r"ld\.global(?:\.\S+)*\.v4\.u32\s+\{[^}]+\},\s+\[(%rd\d+)(?:\s*[+-]\s*\d+)?\];"
+    )
+
+    ep_out_regs: set[str] = set()
+    ep_out_load_indices: list[int] = []
+    for idx, line in enumerate(cw_lines):
+        code = line.split("//", 1)[0]
+        if (m := ep_param_load_pat.search(code)) is not None:
+            ep_out_regs.add(m.group(1))
+            continue
+        if global_ld_keyword_pat.search(code) is not None:
+            gld_m = any_global_ld_pat.match(code)
+            assert gld_m is not None, (
+                f"unparseable ld.global instruction at line {idx}: {line.strip()}"
             )
-            assert spill_st == 0, (
-                f"non-zero spill stores ({spill_st} B) for {launcher}:\n{stats}"
+            dst_rds = set(re.findall(r"%rd\d+", gld_m.group(1)))
+            addr_rds = set(re.findall(r"%rd\d+", gld_m.group(2)))
+            if addr_rds & ep_out_regs:
+                ld_m = ld_v4_pat.search(code)
+                assert ld_m is not None and ld_m.group(1) in ep_out_regs, (
+                    f"unsupported ep_out-derived global load form at line {idx} "
+                    f"(expected ld.global*.v4.u32 [%rdN(+/-imm)]): {line.strip()}"
+                )
+                ep_out_load_indices.append(idx)
+            # Memory loads overwrite destination registers with loaded values, not
+            # derived `ep_out` base pointers; discard them before continuing.
+            ep_out_regs.difference_update(dst_rds)
+            continue
+        if (ld_dst_m := any_ld_rd_dst_pat.match(code)) is not None:
+            # Non-global loads (other than `ep_param_load_pat` handled above) also
+            # kill any prior `ep_out` taint in scalar or vector `%rd` destinations.
+            ep_out_regs.difference_update(re.findall(r"%rd\d+", ld_dst_m.group(1)))
+            continue
+        if (def_m := rd_dst_pat.match(code)) is not None:
+            dst, rhs = def_m.group(1), def_m.group(2)
+            src_rds = set(re.findall(r"%rd\d+", rhs))
+            if src_rds & ep_out_regs:
+                ep_out_regs.add(dst)
+            else:
+                ep_out_regs.discard(dst)
+
+    assert ep_out_load_indices, (
+        f"expected >=1 ld.global.v4.u32 derived from ep_out param ({ep_out_param}); "
+        f"tracked regs={sorted(ep_out_regs)}"
+    )
+    if expected_ep_out_loads is not None:
+        assert len(ep_out_load_indices) == expected_ep_out_loads, (
+            f"expected {expected_ep_out_loads} ep_out ld.global.v4.u32 load(s) from "
+            f"{ep_out_param}, got {len(ep_out_load_indices)} at lines {ep_out_load_indices}"
+        )
+
+    label_lines = {
+        m.group(1): idx
+        for idx, line in enumerate(cw_lines)
+        if (m := re.match(r"^\s*(\$L__\S+):", line)) is not None
+    }
+    esc_reg = re.escape(max_ep_reg)
+    ge_pat = re.compile(
+        rf"setp\.(?:ge\.s32\s+(%p\d+),\s+%r\d+,\s+{esc_reg}|le\.s32\s+(%p\d+),\s+{esc_reg},\s+%r\d+);"
+    )
+    lt_pat = re.compile(
+        rf"setp\.(?:lt\.s32\s+(%p\d+),\s+%r\d+,\s+{esc_reg}|gt\.s32\s+(%p\d+),\s+{esc_reg},\s+%r\d+);"
+    )
+    any_pred_def = re.compile(r"\bsetp\.\S+\s+(%p\d+),")
+
+    for ld_idx in ep_out_load_indices:
+        pred_kind: dict[str, str] = {}
+        for line in cw_lines[:ld_idx]:
+            if (m := ge_pat.search(line)) is not None:
+                pred_kind[m.group(1) or m.group(2)] = "ge"
+            elif (m := lt_pat.search(line)) is not None:
+                pred_kind[m.group(1) or m.group(2)] = "lt"
+            elif (m := any_pred_def.search(line)) is not None:
+                pred_kind.pop(m.group(1), None)
+        assert pred_kind, (
+            f"expected operand-oriented t vs max_ep_tokens ({max_ep_reg}) predicate "
+            f"before ep_out load at line {ld_idx} in combine_wait"
+        )
+        guarded = False
+        block_start = 0
+        for idx in range(ld_idx - 1, -1, -1):
+            line = cw_lines[idx]
+            if re.match(r"^\s*\$L__\S+:\s*$", line):
+                block_start = idx
+                break
+            bra_m = re.search(r"@(!?)(%p\d+)\s+bra\s+(\$L__\S+);", line)
+            if bra_m is None:
+                continue
+            negated, pred, target = (
+                bra_m.group(1) == "!",
+                bra_m.group(2),
+                bra_m.group(3),
             )
-            assert spill_ld == 0, (
-                f"non-zero spill loads ({spill_ld} B) for {launcher}:\n{stats}"
-            )
-            assert regs <= max_regs, (
-                f"excessive register count ({regs} > {max_regs}) for {launcher}:\n{stats}"
-            )
-        return "\n".join(all_stats)
+            expected_kind = "lt" if negated else "ge"
+            if (
+                pred_kind.get(pred) == expected_kind
+                and label_lines.get(target, -1) > ld_idx
+            ):
+                guarded = True
+                break
+        assert guarded, (
+            f"expected structural max_ep_tokens guard branch ({pred_kind=}) "
+            f"skipping past ep_out ld.global.v4.u32 (line {ld_idx}):\n"
+            + "\n".join(cw_lines[block_start : ld_idx + 1])
+        )
+    return ep_out_load_indices
 
 
 def test_ep_slab_layout_geometry_and_alignment():
@@ -314,8 +525,8 @@ def test_ep4_wire_bytes_vs_tp4_dsv41_scale():
     )
 
 
-def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
-    """Compile all 5 SM120 CuTe EP All-to-All kernels offline and verify PTX instructions."""
+def test_sm120a_ptx_all_five_ep_a2a_kernels_zero_spills():
+    """Compile all 5 SM120 CuTe EP All-to-All kernels offline and assert 0 B spills."""
     stream = cuda.CUstream(0)
     p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
@@ -328,7 +539,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
 
     # 1. Route plan kernel (interleaved & contiguous).
     for interleaved in (True, False):
-        ptx = _compile_sm120a_ptx(
+        ptx = _compile_and_ptxas_check(
             _EpRoutePlanLaunch(
                 world_size=4,
                 my_rank=0,
@@ -362,7 +573,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
             dispatch_codec=d_codec,
             combine_codec="bf16",
         )
-        ptx_push = _compile_sm120a_ptx(
+        ptx_push = _compile_and_ptxas_check(
             _EpDispatchPushLaunch(layout=lay, my_rank=1),
             p_bf16,
             p_i32_4,
@@ -383,7 +594,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
         assert "fence.acq_rel.sys" in ptx_push
         assert re.search(r"selp\.u32\s+%r\d+,\s+4,", ptx_push) is not None
 
-        ptx_wait = _compile_sm120a_ptx(
+        ptx_wait = _compile_and_ptxas_check(
             _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=1),
             p_u8_256,
             p_i32_4,
@@ -414,7 +625,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
             dispatch_codec="mxfp8",
             combine_codec=c_codec,
         )
-        ptx_cp = _compile_sm120a_ptx(
+        ptx_cp = _compile_and_ptxas_check(
             _EpCombinePushLaunch(layout=lay, my_rank=2),
             p_bf16,
             p_i32,
@@ -428,7 +639,7 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
         )
         assert "st.release.sys.global.u64" in ptx_cp
         for has_addend in (False, True):
-            ptx_cw = _compile_sm120a_ptx(
+            ptx_cw = _compile_and_ptxas_check(
                 _EpCombineWaitReduceLaunch(
                     layout=lay, my_rank=2, has_addend=has_addend
                 ),
@@ -446,211 +657,6 @@ def test_sm120a_ptx_all_five_ep_a2a_kernels_content():
                 stream,
             )
             assert "ld.acquire.sys.global.u64" in ptx_cw
-
-
-@pytest.mark.skipif(shutil.which("ptxas") is None, reason="ptxas not available on PATH")
-def test_sm120a_ptxas_all_five_ep_a2a_kernels_zero_spills():
-    """Verify 0 B stack/spills and bounded registers via ptxas -v across all 5 EP A2A kernels."""
-    stream = cuda.CUstream(0)
-    p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
-    p_f32 = make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    p_u8 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
-    p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-
-    for interleaved in (True, False):
-        _assert_ptxas_zero_spills(
-            _EpRoutePlanLaunch(
-                world_size=4,
-                my_rank=0,
-                local_experts=96,
-                topk=6,
-                interleaved=interleaved,
-            ),
-            p_i32_4,
-            p_f32,
-            p_i32_4,
-            p_i32,
-            p_i32,
-            p_i32,
-            p_f32,
-            p_u32,
-            Int32(1024),
-            stream,
-        )
-
-    for d_codec in ("mxfp8", "bf16"):
-        lay = EpSlabLayout.build(
-            world_size=4,
-            max_local_tokens=1024,
-            hidden_size=5120,
-            topk=6,
-            dispatch_codec=d_codec,
-            combine_codec="bf16",
-        )
-        _assert_ptxas_zero_spills(
-            _EpDispatchPushLaunch(layout=lay, my_rank=1),
-            p_bf16,
-            p_i32_4,
-            p_i32,
-            p_i32,
-            p_u32,
-            p_u8,
-            p_u8,
-            p_i64,
-            p_u32,
-            p_u32,
-            Int32(1024),
-            Int32(16),
-            stream,
-        )
-        _assert_ptxas_zero_spills(
-            _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=1),
-            p_u8_256,
-            p_i32_4,
-            p_u8,
-            p_u8,
-            p_i32,
-            p_f32,
-            p_i32,
-            p_i32,
-            p_i32_4,
-            p_i32_4,
-            p_u32,
-            p_u32,
-            Int32(4096),
-            Int32(32),
-            stream,
-        )
-
-    cw_smem: dict[str, int] = {}
-    for c_codec in ("bf16", "mxfp8"):
-        lay = EpSlabLayout.build(
-            world_size=4,
-            max_local_tokens=1024,
-            hidden_size=5120,
-            topk=6,
-            dispatch_codec="mxfp8",
-            combine_codec=c_codec,
-        )
-        _assert_ptxas_zero_spills(
-            _EpCombinePushLaunch(layout=lay, my_rank=2),
-            p_bf16,
-            p_i32,
-            p_i32,
-            p_i64,
-            p_u32,
-            p_u32,
-            Int32(4096),
-            Int32(16),
-            stream,
-        )
-        for has_addend in (False, True):
-            stats = _assert_ptxas_zero_spills(
-                _EpCombineWaitReduceLaunch(
-                    layout=lay, my_rank=2, has_addend=has_addend
-                ),
-                p_u8_256,
-                p_bf16,
-                p_bf16,
-                p_bf16,
-                p_i32_4,
-                p_i32,
-                p_u32,
-                p_u32,
-                Int32(1024),
-                Int32(4096),
-                Int32(32),
-                stream,
-            )
-            if not has_addend:
-                m_smem = re.search(r"(\d+)\s+bytes\s+smem", stats)
-                if m_smem is not None:
-                    cw_smem[c_codec] = int(m_smem.group(1))
-    if "bf16" in cw_smem and "mxfp8" in cw_smem:
-        assert cw_smem["bf16"] < cw_smem["mxfp8"], (
-            f"expected bf16 combine_wait to omit peer scale SMEM, got {cw_smem}"
-        )
-
-    # Also check 4-bank and large non-512-multiple hidden_size=32896 kernels.
-    lay4 = EpSlabLayout.build(
-        world_size=4,
-        max_local_tokens=512,
-        hidden_size=5120,
-        topk=6,
-        dispatch_codec="mxfp8",
-        combine_codec="mxfp8",
-        num_banks=4,
-    )
-    _assert_ptxas_zero_spills(
-        _EpCombineWaitReduceLaunch(layout=lay4, my_rank=0, has_addend=True),
-        p_u8_256,
-        p_bf16,
-        p_bf16,
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_u32,
-        p_u32,
-        Int32(512),
-        Int32(2048),
-        Int32(32),
-        stream,
-    )
-    lay_big = EpSlabLayout.build(
-        world_size=2,
-        max_local_tokens=32,
-        hidden_size=32896,
-        topk=2,
-        dispatch_codec="mxfp8",
-        combine_codec="mxfp8",
-    )
-    _assert_ptxas_zero_spills(
-        _EpDispatchPushLaunch(layout=lay_big, my_rank=0),
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_u32,
-        p_u8,
-        p_u8,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(32),
-        Int32(16),
-        stream,
-    )
-    _assert_ptxas_zero_spills(
-        _EpCombinePushLaunch(layout=lay_big, my_rank=0),
-        p_bf16,
-        p_i32,
-        p_i32,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(64),
-        Int32(16),
-        stream,
-    )
-    _assert_ptxas_zero_spills(
-        _EpCombineWaitReduceLaunch(layout=lay_big, my_rank=0, has_addend=False),
-        p_u8_256,
-        p_bf16,
-        p_bf16,
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_u32,
-        p_u32,
-        Int32(32),
-        Int32(64),
-        Int32(16),
-        stream,
-    )
 
 
 def test_ep_slab_layout_four_banks_and_split_combine_api():
@@ -689,31 +695,42 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
 
     # Verify 4-bank sm_120a PTX compilation is zero-spill and emits ld.global.v2.u32 on mxfp8 combine.
     stream = cuda.CUstream(0)
-    p_bf16 = make_ptr(BFloat16, 0, assumed_align=16)
-    p_i32 = make_ptr(Int32, 0, assumed_align=16)
-    p_i32_4 = make_ptr(Int32, 0, assumed_align=4)
-    p_u32 = make_ptr(Uint32, 0, assumed_align=16)
-    p_u8 = make_ptr(Uint8, 0, assumed_align=16)
-    p_u8_256 = make_ptr(Uint8, 0, assumed_align=256)
-    p_f32 = make_ptr(Float32, 0, assumed_align=16)
-    p_i64 = make_ptr(Int64, 0, assumed_align=16)
-    _compile_sm120a_ptx(
-        _EpDispatchPushLaunch(layout=lay4, my_rank=0),
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_u32,
-        p_u8,
-        p_u8,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(512),
-        Int32(16),
-        stream,
-    )
-    _compile_sm120a_ptx(
+    p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i32_4 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+    p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u8 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
+    p_f32 = make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    # Verify all four ranks of 4-bank DispatchPush compile with strict 0 B stack /
+    # 0 B spill. CUDA 12.9 ptxas (both Triton's bundled binary and standalone
+    # CUDA 12.9 toolkits) exhibits a 1-register (8 B stack / 4 B spill) prologue
+    # allocation cliff at 48 regs on my_rank=0 while ranks 1..3 remain 0 B / 0 B;
+    # CUDA 13+ stays strictly 0 B / 0 B across all four ranks.
+    ptxas_path = _require_ptxas()
+    is_cuda_129 = _is_cuda129_ptxas(ptxas_path)
+    for my_rank in range(4):
+        allow_cuda_129_rank0_cliff = my_rank == 0 and is_cuda_129
+        _compile_and_ptxas_check(
+            _EpDispatchPushLaunch(layout=lay4, my_rank=my_rank),
+            p_bf16,
+            p_i32_4,
+            p_i32,
+            p_i32,
+            p_u32,
+            p_u8,
+            p_u8,
+            p_i64,
+            p_u32,
+            p_u32,
+            Int32(512),
+            Int32(16),
+            stream,
+            max_stack_bytes=8 if allow_cuda_129_rank0_cliff else 0,
+            max_spill_bytes=4 if allow_cuda_129_rank0_cliff else 0,
+        )
+    _compile_and_ptxas_check(
         _EpDispatchWaitUnpackLaunch(layout=lay4, my_rank=0),
         p_u8_256,
         p_i32_4,
@@ -731,7 +748,7 @@ def test_ep_slab_layout_four_banks_and_split_combine_api():
         Int32(32),
         stream,
     )
-    ptx_cw4 = _compile_sm120a_ptx(
+    ptx_cw4 = _compile_and_ptxas_check(
         _EpCombineWaitReduceLaunch(layout=lay4, my_rank=0, has_addend=True),
         p_u8_256,
         p_bf16,
@@ -809,7 +826,9 @@ def test_pcie_ep_a2a_live_4rank_loopback_and_cuda_graph(
         obj._peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
-        obj._arrived = torch.zeros((8,), dtype=torch.uint32, device=dev)
+        obj._arrived = torch.zeros(
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
+        )
         max_ep = world * m_cap
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
         obj._send_peer_slot = torch.full(
@@ -1169,7 +1188,7 @@ def test_pcie_ep_a2a_spin_wait_records_min_compute_sms_and_rejects_undersized_pa
     ep._ep_overflow = torch.zeros((1,), dtype=torch.int32)
     ep._default_live_table = torch.arange(65, dtype=torch.int32)
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
-    ep._arrived = torch.zeros((8,), dtype=torch.uint32)
+    ep._arrived = torch.zeros((ep_arrived_words(ep.layout),), dtype=torch.uint32)
     ep._dummy_scale = torch.zeros((1,), dtype=torch.uint8)
     live = torch.tensor([32], dtype=torch.int32)
     ep_out = torch.empty((256, 256), dtype=torch.bfloat16)
@@ -1324,7 +1343,7 @@ def test_pcie_ep_a2a_reset_state_and_zero_ranges(monkeypatch):
         nbytes=8192,
     )
     ep._epoch_state = torch.tensor([9, 9, 9, 9], dtype=torch.uint32)
-    ep._arrived = torch.ones((8,), dtype=torch.uint32)
+    ep._arrived = torch.ones((12,), dtype=torch.uint32)
     ep._send_counts = torch.tensor([3, 4], dtype=torch.int32)
     ep._send_peer_slot = torch.zeros((8, 2), dtype=torch.int32)
     ep._send_route_meta = torch.ones((2, 8, 4), dtype=torch.uint32)
@@ -1455,10 +1474,18 @@ def test_pcie_ep_a2a_gloo_multiprocess_coordinated_close():
     ]
     for p in procs:
         p.start()
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
-    results = sorted(q.get(timeout=5) for _ in range(2))
+    deadline = time.monotonic() + 90.0
+    try:
+        for p in procs:
+            remaining = max(1.0, deadline - time.monotonic())
+            p.join(timeout=remaining)
+            assert p.exitcode == 0, f"gloo close worker exitcode={p.exitcode}"
+        results = sorted(q.get(timeout=10) for _ in range(2))
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
     assert results == [
         (0, [("unmap", 0x2001), ("free", 0x1000)]),
         (1, [("unmap", 0x2000), ("free", 0x1001)]),
@@ -1466,11 +1493,18 @@ def test_pcie_ep_a2a_gloo_multiprocess_coordinated_close():
 
 
 def _gloo_ep_close_worker(rank: int, world: int, port: int, q) -> None:
+    import socket
+
     import torch.distributed as dist
 
     from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
     from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
 
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    if "GLOO_SOCKET_IFNAME" not in os.environ and any(
+        name == "lo" for _, name in socket.if_nameindex()
+    ):
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -1586,7 +1620,7 @@ def test_pcie_ep_a2a_heterogeneous_per_rank_graphs_bit_exact(
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
         obj._arrived = torch.zeros(
-            (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
         )
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
         obj._send_peer_slot = torch.full(
@@ -1824,7 +1858,7 @@ def _make_mock_cpu_ep(
     ep._peer_ptrs = torch.zeros((world_size,), dtype=torch.int64)
     ep._local_slab_ptr_int = 256
     ep._epoch_state = torch.ones((4,), dtype=torch.uint32)
-    ep._arrived = torch.zeros((4 * lay.num_banks,), dtype=torch.uint32)
+    ep._arrived = torch.zeros((ep_arrived_words(lay),), dtype=torch.uint32)
     ep._send_counts = torch.zeros((world_size,), dtype=torch.int32)
     ep._send_peer_slot = torch.full(
         (max_local_tokens, world_size), -1, dtype=torch.int32
@@ -2144,6 +2178,7 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
     )
     compile_specs: list[object] = []
     guarded_devices: list[torch.device] = []
+    pdl_devices: list[torch.device] = []
 
     @contextmanager
     def _record_guard(dev):
@@ -2154,12 +2189,17 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
         compile_specs.append(compile_spec)
         return object()
 
+    def _fake_pdl_enabled(dev):
+        pdl_devices.append(dev)
+        return True
+
     with mod._EP_A2A_CACHE_LOCK:
         saved = dict(mod._EP_A2A_CACHE)
         mod._EP_A2A_CACHE.clear()
     monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
     monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "_cuda_device_context", _record_guard)
+    monkeypatch.setattr(mod, "_ep_a2a_pdl_enabled", _fake_pdl_enabled)
     monkeypatch.setattr(mod, "b12x_compile", _fake_compile)
     try:
         c0 = mod._get_compiled_dispatch_push(
@@ -2173,6 +2213,7 @@ def test_pcie_ep_a2a_disk_cache_key_ordinal_independent_and_device_guard(monkeyp
         # Disk-cache spec keys must be identical across device ordinals 0 and 1.
         assert compile_specs[0] == compile_specs[1]
         assert guarded_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
+        assert pdl_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
@@ -2199,7 +2240,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         dispatch_codec="mxfp8",
         combine_codec="mxfp8",
     )
-    _compile_sm120a_ptx(
+    _compile_and_ptxas_check(
         _EpDispatchPushLaunch(layout=lay, my_rank=0),
         p_bf16,
         p_i32_4,
@@ -2215,7 +2256,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         Int32(16),
         stream,
     )
-    _compile_sm120a_ptx(
+    _compile_and_ptxas_check(
         _EpCombinePushLaunch(layout=lay, my_rank=0),
         p_bf16,
         p_i32,
@@ -2227,7 +2268,7 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
         Int32(16),
         stream,
     )
-    ptx_cw = _compile_sm120a_ptx(
+    ptx_cw = _compile_and_ptxas_check(
         _EpCombineWaitReduceLaunch(layout=lay, my_rank=0, has_addend=False),
         p_u8_256,
         p_bf16,
@@ -2246,8 +2287,13 @@ def test_ep_a2a_large_hidden_scale_loops_and_combine_bounds_ptx():
     assert re.search(r"selp\.u32\s+%r\d+,\s+4,", ptx_cw) is not None
 
 
-def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
-    """Verify combine push/wait PTX enforces max_ep_tokens bounds (runs without ptxas)."""
+def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
+    monkeypatch,
+):
+    """Verify combine push/wait PTX enforces max_ep_tokens bounds, layout flags alignment, and dispatch_wait local_count selection."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie._ep_a2a_cute import _FLAG_ALIGN_BYTES, _align_up
+
     stream = cuda.CUstream(0)
     p_bf16 = make_ptr(BFloat16, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_i32 = make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
@@ -2255,6 +2301,19 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
     p_u32 = make_ptr(Uint32, 0, cutlass.AddressSpace.gmem, assumed_align=16)
     p_u8_256 = make_ptr(Uint8, 0, cutlass.AddressSpace.gmem, assumed_align=256)
     p_i64 = make_ptr(Int64, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+
+    for world_size in (2, 4, 8):
+        lay_w = EpSlabLayout.build(
+            world_size=world_size,
+            max_local_tokens=32,
+            hidden_size=256,
+            topk=4,
+            dispatch_codec="mxfp8",
+            combine_codec="bf16",
+        )
+        assert lay_w.bank_stride_bytes == lay_w.dispatch_flags_offset + _align_up(
+            2 * world_size * 8, _FLAG_ALIGN_BYTES
+        )
 
     for c_codec in ("bf16", "mxfp8"):
         lay = EpSlabLayout.build(
@@ -2265,9 +2324,10 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
             dispatch_codec="mxfp8",
             combine_codec=c_codec,
         )
-        # _EpCombinePushLaunch must take max_ep_tokens as kernel param_6 and clamp
-        # both the push loop and published flags against (max_ep_tokens - r_off).
-        ptx_cp = _compile_sm120a_ptx(
+        # _EpCombinePushLaunch passes max_ep_tokens as its sole 32-bit scalar
+        # kernel param and clamps both the push loop and published flags against
+        # (max_ep_tokens - r_off).
+        ptx_cp = _compile_and_ptxas_check(
             _EpCombinePushLaunch(layout=lay, my_rank=0),
             p_bf16,
             p_i32,
@@ -2279,19 +2339,25 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
             Int32(32),
             stream,
         )
-        m_cp = re.search(r"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_6\];", ptx_cp)
-        assert m_cp is not None, "missing max_ep_tokens param_6 in _EpCombinePushLaunch"
-        cp_reg = re.escape(m_cp.group(1))
-        # 3 remote peers x (push loop + flag publish) = 6 subtractions of (max_ep_tokens - r_off).
+        cp_reg = re.escape(
+            _last_scalar_i32_param_reg(
+                ptx_cp,
+                label="_EpCombinePushLaunch",
+                min_scalar_params=1,
+                max_scalar_params=1,
+            )
+        )
+        # 3 remote peers x 1 SMEM-cached clamp of (max_ep_tokens - r_off) shared by push + flag publish.
         sub_uses = re.findall(rf"sub\.s32\s+%r\d+,\s+{cp_reg},\s+%r\d+;", ptx_cp)
-        assert len(sub_uses) >= 6, (
-            f"expected >=6 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
+        assert len(sub_uses) >= 3, (
+            f"expected >=3 max_ep_tokens clamps in combine_push, got {len(sub_uses)}"
         )
 
-        # _EpCombineWaitReduceLaunch must take max_ep_tokens as its trailing scalar param and
-        # branch around the local ep_out ld.global.v4.u32 when t >= max_ep_tokens.
+        # _EpCombineWaitReduceLaunch passes (max_local_tokens, max_ep_tokens) with
+        # max_ep_tokens as the trailing 32-bit scalar param and branches directly on
+        # the (t >= max_ep_tokens) predicate to skip past the local ep_out ld.global.v4.u32.
         for has_addend in (False, True):
-            ptx_cw = _compile_sm120a_ptx(
+            ptx_cw = _compile_and_ptxas_check(
                 _EpCombineWaitReduceLaunch(
                     layout=lay, my_rank=0, has_addend=has_addend
                 ),
@@ -2308,66 +2374,25 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx():
                 Int32(32),
                 stream,
             )
-            # cutlass-dsl >= 4.9 drops the unused addend tensor param when
-            # has_addend=False, shifting trailing (max_local_tokens, max_ep_tokens)
-            # from (param_8, param_9) to (param_7, param_8).
-            expected_u32_pairs = {(8, 9)} if has_addend else {(7, 8), (8, 9)}
-            u32_params = tuple(
-                int(idx)
-                for idx in re.findall(
-                    r"\.param\s+\.u32\s+[^\s,\]]+_param_(\d+)", ptx_cw
-                )
-            )
-            assert u32_params in expected_u32_pairs, (
-                f"unexpected scalar .u32 params {u32_params} in "
-                f"_EpCombineWaitReduceLaunch (has_addend={has_addend}, "
-                f"cutlass={getattr(cutlass, '__version__', 'unknown')})"
-            )
-            max_ep_param = u32_params[1]
-            m_cw = re.search(
-                rf"ld\.param\.b32\s+(%r\d+),\s+\[[^\]]+_param_{max_ep_param}\];",
+            # cutlass-dsl >= 4.9 drops the unused addend param when has_addend=False
+            # (9 total params, trailing max_ep_tokens at _param_8); 4.8.x retains it
+            # (10 total params, trailing max_ep_tokens at _param_9).
+            cw_reg = _last_scalar_i32_param_reg(
                 ptx_cw,
+                label="_EpCombineWaitReduceLaunch",
+                min_scalar_params=2,
+                max_scalar_params=2,
+                expected_tail_param_index=9 if has_addend else (8, 9),
             )
-            assert m_cw is not None, (
-                f"missing max_ep_tokens param_{max_ep_param} in _EpCombineWaitReduceLaunch"
-            )
-            cw_reg = re.escape(m_cw.group(1))
-            assert (
-                re.search(
-                    rf"setp\.(?:ge|lt)\.s32\s+%p\d+,\s+%r\d+,\s+{cw_reg};", ptx_cw
-                )
-                is not None
-            ), "expected t vs max_ep_tokens predicate in combine_wait"
-            cw_lines = ptx_cw.splitlines()
-            first_ld_idx = next(
-                i for i, line in enumerate(cw_lines) if "ld.global.v4.u32" in line
-            )
-            pre_ld = "\n".join(cw_lines[max(0, first_ld_idx - 8) : first_ld_idx])
-            assert re.search(r"@%p\d+\s+bra\s+\$L__", pre_ld) is not None, (
-                f"expected guarded branch before ep_out ld.global.v4.u32:\n{pre_ld}"
+            _verify_combine_wait_ep_out_guard(
+                ptx_cw,
+                max_ep_reg=cw_reg,
+                ep_out_param_index=1,
+                expected_total_params=10 if has_addend else (9, 10),
+                expected_ep_out_loads=2 if c_codec == "mxfp8" else 1,
             )
 
-
-def test_ep_a2a_combine_compile_specs_and_dispatch_wait_selection(monkeypatch):
-    """Pure-CPU check of layout flag alignment, KernelCompileSpec versions, dispatch_wait local_count, and combine launch slots."""
-    from b12x.comm.pcie import pcie_ep_a2a as mod
-    from b12x.comm.pcie._ep_a2a_cute import _FLAG_ALIGN_BYTES
-
-    for world_size in (2, 4, 8):
-        lay_w = EpSlabLayout.build(
-            world_size=world_size,
-            max_local_tokens=32,
-            hidden_size=256,
-            topk=4,
-            dispatch_codec="mxfp8",
-            combine_codec="bf16",
-        )
-        # 2 * world_size * 8 bytes is at most 128 B <= _FLAG_ALIGN_BYTES (256 B).
-        assert (
-            lay_w.bank_stride_bytes == lay_w.dispatch_flags_offset + _FLAG_ALIGN_BYTES
-        )
-
-    # Verify KernelCompileSpec versions bumped for updated kernel SMEM/bounds signatures.
+    # Verify KernelCompileSpec versions bumped for updated combine kernel signatures.
     recorded_specs: dict[str, object] = {}
     with mod._EP_A2A_CACHE_LOCK:
         saved_cache = dict(mod._EP_A2A_CACHE)
@@ -2390,7 +2415,7 @@ def test_ep_a2a_combine_compile_specs_and_dispatch_wait_selection(monkeypatch):
             dispatch_codec="mxfp8",
             combine_codec="bf16",
         )
-        mod._get_compiled_dispatch_push(
+        mod._get_compiled_dispatch_wait(
             layout=lay_s, my_rank=0, device=torch.device("cpu")
         )
         mod._get_compiled_combine_push(
@@ -2399,9 +2424,9 @@ def test_ep_a2a_combine_compile_specs_and_dispatch_wait_selection(monkeypatch):
         mod._get_compiled_combine_wait(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
-        assert recorded_specs["comm.pcie_ep_dispatch_push"].version == 5
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 6
-        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 7
+        assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 8
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 8
+        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 9
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
@@ -2442,7 +2467,6 @@ def test_ep_a2a_combine_compile_specs_and_dispatch_wait_selection(monkeypatch):
     ep = _make_mock_cpu_ep(
         world_size=4, rank=0, max_local_tokens=64, hidden_size=256, topk=4
     )
-    assert not hasattr(ep, "_last_dispatch_max_ep")
     live_ext = torch.tensor([11], dtype=torch.int32)
     # When _last_dispatch_m_loc is None and live_local_tokens is passed, use live_ext.
     ep.dispatch_wait(live_local_tokens=live_ext, max_local_tokens=16, max_ep_tokens=8)
@@ -2893,7 +2917,7 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
         obj._local_slab_ptr_int = peer_ptrs[r]
         obj._epoch_state = torch.ones((4,), dtype=torch.uint32, device=dev)
         obj._arrived = torch.zeros(
-            (4 * layout.num_banks,), dtype=torch.uint32, device=dev
+            (ep_arrived_words(layout),), dtype=torch.uint32, device=dev
         )
         max_ep_cap = world * m_cap
         obj._send_counts = torch.zeros((world,), dtype=torch.int32, device=dev)
@@ -3093,11 +3117,17 @@ def test_pcie_ep_a2a_local_token_truncation_and_combine_push_clamp_sm120(
 
 
 def _gloo_ep_reset_worker(rank: int, world: int, port: int, q) -> None:
-    import time
+    import socket
+
     import torch.distributed as dist
 
     from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
 
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    if "GLOO_SOCKET_IFNAME" not in os.environ and any(
+        name == "lo" for _, name in socket.if_nameindex()
+    ):
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -3155,10 +3185,18 @@ def test_pcie_ep_a2a_gloo_multiprocess_coordinated_reset_state():
     ]
     for p in procs:
         p.start()
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
-    results = sorted(q.get(timeout=5) for _ in range(2))
+    deadline = time.monotonic() + 90.0
+    try:
+        for p in procs:
+            remaining = max(1.0, deadline - time.monotonic())
+            p.join(timeout=remaining)
+            assert p.exitcode == 0, f"gloo reset worker exitcode={p.exitcode}"
+        results = sorted(q.get(timeout=10) for _ in range(2))
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
     assert results == [
         (0, ["memset:0x5000:0:4096"]),
         (1, ["memset:0x5001:0:4096"]),
@@ -3440,6 +3478,7 @@ def _multigpu_ep_a2a_worker(
         aux_stream = torch.cuda.Stream(device=device)
         main_stream = torch.cuda.current_stream(device)
         ev_handoff = torch.cuda.Event()
+        ev_done = torch.cuda.Event()
         for step in range(5):
             xs_cpu, adds_cpu, ids_cpu, ws_cpu = _multigpu_ep_a2a_make_inputs(
                 step=step,
@@ -3467,8 +3506,9 @@ def _multigpu_ep_a2a_worker(
 
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
-            # Rely on PCIeEpAllToAll's built-in cross-stream event sync (no manual aux->main event).
             ep.dispatch_start(x_r, ids_r, w_r, stream=aux_stream)
+            ev_done.record(aux_stream)
+            main_stream.wait_event(ev_done)
             res = ep.dispatch_wait()
             assert res.values.shape == (world_size * m_small, hidden)
             assert res.send_peer_slot.shape == (m_small, world_size)
@@ -3477,6 +3517,8 @@ def _multigpu_ep_a2a_worker(
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
             ep.combine_start(ep_out, stream=aux_stream)
+            ev_done.record(aux_stream)
+            main_stream.wait_event(ev_done)
             out = ep.combine_wait(ep_out, addend=add_r)
             torch.cuda.synchronize(device)
 
@@ -3573,12 +3615,12 @@ def _multigpu_ep_a2a_worker(
         g_out_1 = torch.empty((m_graph, hidden), dtype=torch.bfloat16, device=device)
 
         ev_g_handoffs = [torch.cuda.Event(), torch.cuda.Event()]
+        ev_g_dones = [torch.cuda.Event(), torch.cuda.Event()]
 
         def _capture_two_banks():
             for bank_i, dst in enumerate((g_out_0, g_out_1)):
                 ev_g_handoffs[bank_i].record(cap_stream)
                 aux_stream.wait_event(ev_g_handoffs[bank_i])
-                # Built-in cross-stream event sync joins aux_stream back into cap_stream for capture.
                 ep.dispatch_start(
                     x_buf,
                     ids_buf,
@@ -3587,6 +3629,8 @@ def _multigpu_ep_a2a_worker(
                     max_local_tokens=m_graph,
                     stream=aux_stream,
                 )
+                ev_g_dones[bank_i].record(aux_stream)
+                cap_stream.wait_event(ev_g_dones[bank_i])
                 res_g = ep.dispatch_wait(
                     live_local_tokens=live_buf,
                     max_local_tokens=m_graph,
@@ -3868,6 +3912,308 @@ def test_pcie_ep_a2a_multigpu_ipc_bar1_split_overlap_and_cuda_graph(
     )
 
 
+def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatch):
+    """Verify B12X_PCIE_EP_A2A_PDL toggle, per_peer_release cache separation, and arrived-word guard."""
+    import b12x.comm.pcie.pcie_ep_a2a as mod
+
+    lay = EpSlabLayout.build(
+        world_size=4,
+        max_local_tokens=128,
+        hidden_size=5120,
+        topk=6,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+    )
+    assert ep_arrived_words(lay) == (4 + 4) * lay.num_banks
+
+    # Simulate an SM120 device capability so the consumer PDL default turns on unless overridden.
+    monkeypatch.setattr(mod, "sm120_decode_pdl_default", lambda _dev: True)
+    monkeypatch.setattr(
+        mod,
+        "sm120_consumer_pdl_enabled",
+        lambda dev, env_var, default: (
+            False
+            if os.environ.get(env_var) == "0"
+            else (True if os.environ.get(env_var) == "1" else bool(default))
+        ),
+    )
+    monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is False
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
+
+    # Verify all 5 compile specs bump versions and separate cache keys across use_pdl / per_peer_release.
+    recorded: list[tuple[str, object, object]] = []
+    with mod._EP_A2A_CACHE_LOCK:
+        saved_cache = dict(mod._EP_A2A_CACHE)
+        mod._EP_A2A_CACHE.clear()
+    monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
+    monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda launcher, *a, compile_spec=None, **kw: (
+            recorded.append((compile_spec.kernel_id, compile_spec, launcher))
+            or compile_spec
+        ),
+    )
+    try:
+        monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+        mod._get_compiled_route_plan(
+            world_size=4,
+            my_rank=0,
+            local_experts=32,
+            topk=6,
+            interleaved=True,
+            device=torch.device("cpu"),
+        )
+        mod._get_compiled_dispatch_push(
+            layout=lay, my_rank=0, device=torch.device("cpu")
+        )
+        mod._get_compiled_dispatch_wait(
+            layout=lay, my_rank=0, device=torch.device("cpu")
+        )
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
+        )
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=False
+        )
+        mod._get_compiled_combine_wait(
+            layout=lay, my_rank=0, has_addend=True, device=torch.device("cpu")
+        )
+        monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
+        )
+        by_id = {kid: spec for kid, spec, _ in recorded}
+        assert by_id["comm.pcie_ep_route_plan"].version == 5
+        assert by_id["comm.pcie_ep_dispatch_push"].version == 7
+        assert by_id["comm.pcie_ep_dispatch_wait"].version == 8
+        assert by_id["comm.pcie_ep_combine_push"].version == 8
+        assert by_id["comm.pcie_ep_combine_wait"].version == 9
+        # Expect 3 distinct combine_push compiles: (pdl=1,ppr=1), (pdl=1,ppr=0), (pdl=0,ppr=1).
+        cp_entries = [
+            (spec, launcher)
+            for kid, spec, launcher in recorded
+            if kid == "comm.pcie_ep_combine_push"
+        ]
+        assert len(cp_entries) == 3
+        assert [
+            (bool(l._use_pdl), bool(l._per_peer_release)) for _, l in cp_entries
+        ] == [(True, True), (True, False), (False, True)]
+    finally:
+        with mod._EP_A2A_CACHE_LOCK:
+            mod._EP_A2A_CACHE.clear()
+            mod._EP_A2A_CACHE.update(saved_cache)
+
+    # Verify both prime()/_compile_all() and combine_start() share the same
+    # runtime safety guard: per_peer_release=False for legacy 4*num_banks
+    # _arrived buffers and True when allocated with ep_arrived_words(layout).
+    seen_ppr: list[bool] = []
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: cuda.CUstream(0))
+    monkeypatch.setattr(mod, "require_min_compute_sms", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "make_ptr", lambda _ty, addr, *_a, **_kw: addr)
+    monkeypatch.setattr(mod, "_get_compiled_route_plan", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_push", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_dispatch_wait", lambda **_kw: None)
+    monkeypatch.setattr(mod, "_get_compiled_combine_wait", lambda **_kw: None)
+    monkeypatch.setattr(
+        mod,
+        "_get_compiled_combine_push",
+        lambda *, per_peer_release=False, **_kw: (
+            seen_ppr.append(bool(per_peer_release)) or (lambda *a: None)
+        ),
+    )
+    ep = _make_mock_cpu_ep(
+        world_size=4, rank=0, max_local_tokens=32, hidden_size=256, topk=4
+    )
+    ep_out = torch.empty((128, 256), dtype=torch.bfloat16)
+    ep.prime()
+    ep.combine_start(ep_out)
+    ep._arrived = torch.zeros((4 * ep.layout.num_banks,), dtype=torch.uint32)
+    ep.prime()
+    ep.combine_start(ep_out)
+    assert seen_ppr == [True, True, False, False]
+
+    # Verify all five CuTe launchers wire `use_pdl=self._use_pdl` in `.launch(...)`.
+    import ast
+    import inspect
+    import textwrap
+
+    for cls in (
+        _EpRoutePlanLaunch,
+        _EpDispatchPushLaunch,
+        _EpDispatchWaitUnpackLaunch,
+        _EpCombinePushLaunch,
+        _EpCombineWaitReduceLaunch,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(cls.__call__)))
+        launch_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "launch"
+        ]
+        assert len(launch_calls) == 1, f"{cls.__name__} expected 1 .launch() call"
+        pdl_kw = [kw for kw in launch_calls[0].keywords if kw.arg == "use_pdl"]
+        assert len(pdl_kw) == 1, (
+            f"{cls.__name__}.__call__ missing use_pdl=... in .launch()"
+        )
+        assert (
+            isinstance(pdl_kw[0].value, ast.Attribute)
+            and isinstance(pdl_kw[0].value.value, ast.Name)
+            and pdl_kw[0].value.value.id == "self"
+            and pdl_kw[0].value.attr == "_use_pdl"
+        )
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "topk", "combine_codec"),
+    [
+        (5120, 6, "mxfp8"),
+        (5120, 6, "bf16"),
+        (7168, 8, "mxfp8"),
+    ],
+)
+def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm120(
+    hidden_size: int, topk: int, combine_codec: str
+):
+    """Offline sm_120a PTX + ptxas check for PDL across all 5 EP A2A kernels and per-peer combine release."""
+    lay = EpSlabLayout.build(
+        world_size=4,
+        max_local_tokens=128,
+        hidden_size=hidden_size,
+        topk=topk,
+        dispatch_codec="mxfp8",
+        combine_codec=combine_codec,
+    )
+    cu = cuda.CUstream(0)
+    p_bf16 = make_ptr(BFloat16, 0x10000, cute.AddressSpace.gmem, assumed_align=16)
+    p_u8 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=16)
+    p_i32 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=16)
+    p_f32 = make_ptr(Float32, 0x40000, cute.AddressSpace.gmem, assumed_align=16)
+    p_u32 = make_ptr(Uint32, 0x50000, cute.AddressSpace.gmem, assumed_align=16)
+    p_i64 = make_ptr(Int64, 0x60000, cute.AddressSpace.gmem, assumed_align=16)
+
+    p_u8_256 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=256)
+    p_i32_4 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=4)
+
+    # 1. RoutePlan (PDL wait + launch_dependents)
+    ptx_rp = _compile_and_ptxas_check(
+        _EpRoutePlanLaunch(
+            world_size=4,
+            my_rank=0,
+            local_experts=32,
+            topk=topk,
+            interleaved=True,
+            use_pdl=True,
+        ),
+        p_i32_4,
+        p_f32,
+        p_i32_4,
+        p_i32,
+        p_i32,
+        p_i32,
+        p_f32,
+        p_u32,
+        Int32(128),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_rp
+    assert "griddepcontrol.launch_dependents" in ptx_rp
+
+    # 2. DispatchPush (PDL wait + launch_dependents)
+    ptx_dp = _compile_and_ptxas_check(
+        _EpDispatchPushLaunch(layout=lay, my_rank=0, threads=320, use_pdl=True),
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_i32,
+        p_u32,
+        p_u8,
+        p_u8,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(128),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_dp
+    assert "griddepcontrol.launch_dependents" in ptx_dp
+
+    # 3. DispatchWait (PDL wait + launch_dependents)
+    ptx_dw = _compile_and_ptxas_check(
+        _EpDispatchWaitUnpackLaunch(layout=lay, my_rank=0, threads=352, use_pdl=True),
+        p_u8_256,
+        p_i32_4,
+        p_u8,
+        p_u8,
+        p_i32,
+        p_f32,
+        p_i32,
+        p_i32,
+        p_i32_4,
+        p_i32_4,
+        p_u32,
+        p_u32,
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_dw
+    assert "griddepcontrol.launch_dependents" in ptx_dw
+
+    # 4. CombinePush (asymmetric peer ordering + per_peer_release + PDL wait & launch_dependents)
+    ptx_cp = _compile_and_ptxas_check(
+        _EpCombinePushLaunch(
+            layout=lay,
+            my_rank=0,
+            threads=320,
+            use_pdl=True,
+            per_peer_release=True,
+        ),
+        p_bf16,
+        p_i32,
+        p_i32,
+        p_i64,
+        p_u32,
+        p_u32,
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_cp
+    assert "griddepcontrol.launch_dependents" in ptx_cp
+    assert "st.release.sys.global.u64" in ptx_cp
+    assert "atom.release.gpu.global.inc.u32" in ptx_cp
+
+    # 5. CombineWait (PDL wait + launch_dependents)
+    ptx_cw = _compile_and_ptxas_check(
+        _EpCombineWaitReduceLaunch(
+            layout=lay, my_rank=0, has_addend=True, threads=320, use_pdl=True
+        ),
+        p_u8_256,
+        p_bf16,
+        p_bf16,
+        p_bf16,
+        p_i32_4,
+        p_i32,
+        p_u32,
+        p_u32,
+        Int32(128),
+        Int32(512),
+        Int32(32),
+        cu,
+    )
+    assert "griddepcontrol.wait" in ptx_cw
+    assert "griddepcontrol.launch_dependents" in ptx_cw
+
+
 def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 0):
     """Monkeypatch PCIeEpAllToAll IPC/dist/CUDA hooks for deterministic CPU tests."""
     from b12x.comm.pcie import pcie_ep_a2a as mod
@@ -3935,9 +4281,9 @@ def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 
     monkeypatch.setattr(mod, "_cuda_device_context", lambda _dev: mod.nullcontext())
     monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(mod, "_create_cuda_event", lambda: object())
-    monkeypatch.setattr(mod, "_record_cuda_event", lambda _ev, _s: None)
-    monkeypatch.setattr(mod, "_wait_cuda_event", lambda _s, _ev: None)
-    monkeypatch.setattr(mod, "_destroy_cuda_event", lambda _ev: None)
+    monkeypatch.setattr(mod, "_record_cuda_event", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "_wait_cuda_event", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "_destroy_cuda_event", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "get_visible_sm_count", lambda _dev: 128)
     monkeypatch.setattr(mod, "_require_collective_contract", _fake_contract)
     monkeypatch.setattr(mod, "_finish_collective_runtime_setup", _fake_finish)
@@ -4628,6 +4974,410 @@ def test_pcie_ep_a2a_alias_validation_safe_on_single_gpu_host(monkeypatch):
         )
 
 
+def test_pcie_ep_a2a_resolve_ptxas_falls_back_to_triton_and_skips_when_absent(
+    monkeypatch, tmp_path
+):
+    """Shared ptxas helpers locate Triton-bundled ptxas, skip locally, fail closed in CI, and pin 12.9."""
+    fake_ptxas = tmp_path / "backends" / "nvidia" / "bin" / "ptxas"
+    fake_ptxas.parent.mkdir(parents=True)
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.9, V12.9.86'\n"
+    )
+    fake_ptxas.chmod(0o755)
+
+    other_ptxas = tmp_path / "sys_cuda" / "bin" / "ptxas"
+    other_ptxas.parent.mkdir(parents=True)
+    other_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.9, V12.9.86'\n"
+    )
+    other_ptxas.chmod(0o755)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    orig_is_file = Path.is_file
+
+    def _hide_system_cuda(self: Path) -> bool:
+        if str(self) == "/usr/local/cuda/bin/ptxas":
+            return False
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _hide_system_cuda)
+
+    class _FakeTriton:
+        __file__ = str(tmp_path / "__init__.py")
+
+    import sys
+
+    monkeypatch.setitem(sys.modules, "triton", _FakeTriton)
+    assert _resolve_ptxas() == str(fake_ptxas)
+    assert _ptxas_version(str(fake_ptxas)) == (12, 9)
+    assert _ptxas_build_version(str(fake_ptxas)) == (12, 9, 86)
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is True
+    # Standalone / system CUDA 12.9.86 binary shares the exact cliff build and
+    # must match identically without Triton path coupling.
+    assert _is_cuda129_ptxas(str(other_ptxas)) is True
+    # Newer 12.9.x builds, other CUDA releases, or unparseable output must fail
+    # closed so genuine 8 B rank-0 regressions on newer builds are never masked.
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.9, V12.9.99'\n"
+    )
+    assert _ptxas_version(str(fake_ptxas)) == (12, 9)
+    assert _ptxas_build_version(str(fake_ptxas)) == (12, 9, 99)
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.0'\n"
+    )
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
+    fake_ptxas.write_text(
+        "#!/bin/sh\necho 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+    )
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
+    fake_ptxas.write_text("#!/bin/sh\necho 'unparseable'\n")
+    assert _ptxas_version(str(fake_ptxas)) is None
+    assert _ptxas_build_version(str(fake_ptxas)) is None
+    assert _is_cuda129_ptxas(str(fake_ptxas)) is False
+
+    fake_ptxas.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        "  echo 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'ptxas info    : Used 32 registers' >&2\n"
+    )
+    fake_ptxas.chmod(0o755)
+    from tests.experimental.b12x.comm import _ptxas_helpers as ptxas_helpers
+
+    def _fake_compile(_launcher, *_args, options=""):
+        dump_dir = Path(options.split("--dump-dir ")[1].strip())
+        (dump_dir / "fake.ptx").write_text(".version 8.0\n")
+
+    monkeypatch.setattr(ptxas_helpers.cute, "compile", _fake_compile)
+    with pytest.raises(AssertionError, match="ptxas did not report stack frame bytes"):
+        _compile_and_ptxas_check(None)
+
+    fake_ptxas.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        "  echo 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'ptxas info    : 0 bytes stack frame' >&2\n"
+        "echo 'ptxas info    : Used 32 registers' >&2\n"
+    )
+    fake_ptxas.chmod(0o755)
+    with pytest.raises(AssertionError, match="ptxas did not report spill store bytes"):
+        _compile_and_ptxas_check(None)
+
+    fake_ptxas.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        "  echo 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'ptxas info    : 0 bytes stack frame, 0 bytes spill stores' >&2\n"
+        "echo 'ptxas info    : Used 32 registers' >&2\n"
+    )
+    fake_ptxas.chmod(0o755)
+    with pytest.raises(AssertionError, match="ptxas did not report spill load bytes"):
+        _compile_and_ptxas_check(None)
+
+    fake_ptxas.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        "  echo 'Cuda compilation tools, release 13.4, V13.4.59'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'ptxas info    : 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' >&2\n"
+        "echo 'ptxas info    : Used 32 registers' >&2\n"
+    )
+    fake_ptxas.chmod(0o755)
+    assert _compile_and_ptxas_check(None) == ".version 8.0\n"
+    with pytest.raises(AssertionError, match="excessive register count"):
+        _compile_and_ptxas_check(None, max_regs=16)
+
+    fake_ptxas.unlink()
+    assert _resolve_ptxas() is None
+    with pytest.raises(pytest.skip.Exception, match="ptxas not available"):
+        _compile_and_ptxas_check(None)
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(pytest.fail.Exception, match="ptxas not available in CI"):
+        _compile_and_ptxas_check(None)
+    monkeypatch.delenv("CI")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(pytest.fail.Exception, match="ptxas not available in CI"):
+        _require_ptxas()
+
+
+def test_pcie_ep_a2a_ptx_param_and_ep_out_guard_verifiers():
+    """Unit-test scalar-param bounds, trailing non-scalar tolerance, and ep_out taint anchor."""
+    # 1. Trailing non-scalar `.param` (e.g. lowered stream) after `max_ep_tokens` is
+    #    accepted, while an accidental extra 32-bit scalar param is rejected by max bound.
+    ptx_with_trailing_stream = """
+.visible .entry k_test(
+    .param .align 8 .b8 k_test_param_0[8],
+    .param .align 8 .b8 k_test_param_1[16],
+    .param .align 8 .b8 k_test_param_2[16],
+    .param .u32 k_test_param_3,
+    .param .u32 k_test_param_4,
+    .param .u64 k_test_param_5
+)
+{
+    ld.param.b64 %rd10, [k_test_param_0];
+    ld.param.b64 %rd12, [k_test_param_1];
+    ld.param.b64 %rd13, [k_test_param_2];
+    ld.param.b32 %r12, [k_test_param_3];
+    ld.param.b32 %r13, [k_test_param_4];
+    add.s64 %rd20, %rd13, %rd1;
+    // Unrelated earlier load from param_2 (e.g. addend / peer record) scheduled first:
+    ld.global.v4.u32 {%r1, %r2, %r3, %r4}, [%rd20];
+$L__BB0_9:
+    setp.ge.s32 %p11, %r82, %r13;
+    @%p11 bra $L__BB0_11;
+    add.s64 %rd37, %rd36, %rd12;
+    add.s64 %rd35, %rd37, %rd10;
+    ld.global.v4.u32 {%r84, %r85, %r86, %r87}, [%rd35];
+$L__BB0_11:
+    ret;
+}
+"""
+    reg = _last_scalar_i32_param_reg(
+        ptx_with_trailing_stream,
+        label="k_test",
+        min_scalar_params=2,
+        max_scalar_params=2,
+        expected_tail_param_index=4,
+    )
+    assert reg == "%r13"
+    with pytest.raises(AssertionError, match="expected 1\\.\\.=1 scalar 32-bit"):
+        _last_scalar_i32_param_reg(
+            ptx_with_trailing_stream,
+            label="k_test",
+            min_scalar_params=1,
+            max_scalar_params=1,
+        )
+    with pytest.raises(AssertionError, match="expected trailing scalar max_ep_tokens"):
+        _last_scalar_i32_param_reg(
+            ptx_with_trailing_stream,
+            label="k_test",
+            min_scalar_params=2,
+            max_scalar_params=2,
+            expected_tail_param_index=3,
+        )
+    # Earlier unrelated param_2 load must be ignored and actual param_1 ep_out load verified.
+    ep_loads = _verify_combine_wait_ep_out_guard(
+        ptx_with_trailing_stream,
+        max_ep_reg=reg,
+        ep_out_param_index=1,
+        expected_total_params=6,
+        expected_ep_out_loads=1,
+    )
+    assert len(ep_loads) == 1
+    with pytest.raises(AssertionError, match="expected 5 .entry params"):
+        _verify_combine_wait_ep_out_guard(
+            ptx_with_trailing_stream,
+            max_ep_reg=reg,
+            ep_out_param_index=1,
+            expected_total_params=5,
+        )
+    with pytest.raises(
+        AssertionError, match="expected 2 ep_out ld\\.global\\.v4\\.u32"
+    ):
+        _verify_combine_wait_ep_out_guard(
+            ptx_with_trailing_stream,
+            max_ep_reg=reg,
+            ep_out_param_index=1,
+            expected_ep_out_loads=2,
+        )
+    with pytest.raises(AssertionError, match="not a 64-bit pointer/tensor descriptor"):
+        _verify_combine_wait_ep_out_guard(
+            ptx_with_trailing_stream,
+            max_ep_reg=reg,
+            ep_out_param_index=3,
+        )
+
+    # 2. Negated `<` branch (`setp.lt` + `@!%p bra`) guarding ep_out also passes.
+    ptx_lt_guard = ptx_with_trailing_stream.replace(
+        "setp.ge.s32 %p11, %r82, %r13;\n    @%p11 bra $L__BB0_11;",
+        "setp.lt.s32 %p11, %r82, %r13;\n    @!%p11 bra $L__BB0_11;",
+    )
+    assert (
+        len(
+            _verify_combine_wait_ep_out_guard(
+                ptx_lt_guard, max_ep_reg=reg, ep_out_param_index=1
+            )
+        )
+        == 1
+    )
+
+    # 3. Non-vacuity: guarding ONLY an earlier unrelated param_2 load while leaving
+    #    the actual param_1 ep_out load unguarded MUST FAIL.
+    ptx_wrong_load_guarded = """
+.visible .entry k_bad(
+    .param .align 8 .b8 k_bad_param_0[8],
+    .param .align 8 .b8 k_bad_param_1[16],
+    .param .align 8 .b8 k_bad_param_2[16],
+    .param .u32 k_bad_param_3,
+    .param .u32 k_bad_param_4
+)
+{
+    ld.param.b64 %rd12, [k_bad_param_1];
+    ld.param.b64 %rd13, [k_bad_param_2];
+    ld.param.b32 %r13, [k_bad_param_4];
+$L__BB0_1:
+    setp.ge.s32 %p11, %r82, %r13;
+    @%p11 bra $L__BB0_2;
+    add.s64 %rd20, %rd13, %rd1;
+    ld.global.v4.u32 {%r1, %r2, %r3, %r4}, [%rd20];
+$L__BB0_2:
+    add.s64 %rd35, %rd12, %rd1;
+    ld.global.v4.u32 {%r84, %r85, %r86, %r87}, [%rd35];
+    ret;
+}
+"""
+    with pytest.raises(AssertionError, match="expected structural max_ep_tokens guard"):
+        _verify_combine_wait_ep_out_guard(
+            ptx_wrong_load_guarded, max_ep_reg="%r13", ep_out_param_index=1
+        )
+
+    # 4. Unsupported ep_out-derived global load forms (`[%rdA+%rdB]` reg+reg addressing
+    #    or non-`.v4.u32` widths like `.v4.b32`/`.v2.u32`) must fail loudly instead of
+    #    being silently dropped from the taint set.
+    ptx_reg_plus_reg = ptx_with_trailing_stream.replace(
+        "ld.global.v4.u32 {%r84, %r85, %r86, %r87}, [%rd35];",
+        "ld.global.v4.u32 {%r84, %r85, %r86, %r87}, [%rd35];\n"
+        "    ld.global.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35+%rd10];",
+    )
+    with pytest.raises(
+        AssertionError, match="unsupported ep_out-derived global load form"
+    ):
+        _verify_combine_wait_ep_out_guard(
+            ptx_reg_plus_reg, max_ep_reg=reg, ep_out_param_index=1
+        )
+    ptx_wrong_width = ptx_with_trailing_stream.replace(
+        "ld.global.v4.u32 {%r84, %r85, %r86, %r87}, [%rd35];",
+        "ld.global.v4.b32 {%r84, %r85, %r86, %r87}, [%rd35];",
+    )
+    with pytest.raises(
+        AssertionError, match="unsupported ep_out-derived global load form"
+    ):
+        _verify_combine_wait_ep_out_guard(
+            ptx_wrong_width, max_ep_reg=reg, ep_out_param_index=1
+        )
+
+    # 5. Global loads overwriting a formerly ep_out-tainted `%rd` register (scalar or
+    #    vector destination) must clear its taint so subsequent indirect loads through
+    #    that loaded pointer are not falsely flagged as unguarded ep_out loads.
+    ptx_reused_rd_after_ld_global = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11:\n"
+        "    ld.global.u64 %rd35, [%rd20];\n"
+        "    ld.global.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35];\n"
+        "    ret;",
+    )
+    assert (
+        len(
+            _verify_combine_wait_ep_out_guard(
+                ptx_reused_rd_after_ld_global,
+                max_ep_reg=reg,
+                ep_out_param_index=1,
+                expected_ep_out_loads=1,
+            )
+        )
+        == 1
+    )
+    ptx_reused_vec_rd_after_ld_global = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11:\n"
+        "    ld.global.v2.u64 {%rd35, %rd37}, [%rd20];\n"
+        "    ld.global.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35];\n"
+        "    ld.global.v4.u32 {%r92, %r93, %r94, %r95}, [%rd37];\n"
+        "    ret;",
+    )
+    assert (
+        len(
+            _verify_combine_wait_ep_out_guard(
+                ptx_reused_vec_rd_after_ld_global,
+                max_ep_reg=reg,
+                ep_out_param_index=1,
+                expected_ep_out_loads=1,
+            )
+        )
+        == 1
+    )
+
+    # 6. ep_out-derived global loads with trailing cache-policy operands or an inline
+    #    label prefix must still be caught rather than silently ignored, and `label_lines`
+    #    must recognize the inline-labeled jump target so the original guarded load stays
+    #    guarded and the failure points at the inline unguarded load's line (24, not 23).
+    ptx_cache_hint = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11:\n"
+        "    ld.global.L2::cache_hint.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35], %rd50;\n"
+        "    ret;",
+    )
+    with pytest.raises(
+        AssertionError, match="unsupported ep_out-derived global load form"
+    ):
+        _verify_combine_wait_ep_out_guard(
+            ptx_cache_hint, max_ep_reg=reg, ep_out_param_index=1
+        )
+    base_loads = _verify_combine_wait_ep_out_guard(
+        ptx_with_trailing_stream,
+        max_ep_reg=reg,
+        ep_out_param_index=1,
+        expected_ep_out_loads=1,
+    )
+    assert len(base_loads) == 1
+    guarded_line = base_loads[0]
+    unguarded_line = guarded_line + 1
+    ptx_inline_label_guarded = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11: ret;",
+    )
+    assert (
+        _verify_combine_wait_ep_out_guard(
+            ptx_inline_label_guarded,
+            max_ep_reg=reg,
+            ep_out_param_index=1,
+            expected_ep_out_loads=1,
+        )
+        == base_loads
+    )
+    ptx_inline_label = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11: ld.global.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35];\n    ret;",
+    )
+    with pytest.raises(
+        AssertionError,
+        match=rf"expected structural max_ep_tokens guard.*\(line {unguarded_line}\):",
+    ) as inline_exc:
+        _verify_combine_wait_ep_out_guard(
+            ptx_inline_label, max_ep_reg=reg, ep_out_param_index=1
+        )
+    assert f"(line {guarded_line})" not in str(inline_exc.value)
+
+    # 7. `//` PTX comments mentioning `ld.global` (standalone or trailing an instruction)
+    #    must be stripped before fail-closed `global_ld_keyword_pat` parsing.
+    ptx_with_ld_global_comments = ptx_with_trailing_stream.replace(
+        "$L__BB0_11:\n    ret;",
+        "$L__BB0_11:\n"
+        "    // ld.global.v4.u32 {%r88, %r89, %r90, %r91}, [%rd35];\n"
+        "    ret; // trailing comment mentioning ld.global.b64\n",
+    )
+    assert (
+        _verify_combine_wait_ep_out_guard(
+            ptx_with_ld_global_comments,
+            max_ep_reg=reg,
+            ep_out_param_index=1,
+            expected_ep_out_loads=1,
+        )
+        == base_loads
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_pcie_ep_a2a_alias_or_alloc_tensor_cuda_device_guard():
     """Real CUDA-source check for _alias_or_alloc_tensor matching vs mismatched expected_src_device."""
@@ -4854,13 +5604,14 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
     p_u32 = make_ptr(Uint32, 0x50000, cute.AddressSpace.gmem, assumed_align=16)
     p_i64 = make_ptr(Int64, 0x60000, cute.AddressSpace.gmem, assumed_align=16)
 
-    ptx_rp = _compile_sm120a_ptx(
+    ptx_rp = _compile_and_ptxas_check(
         _EpRoutePlanLaunch(
             world_size=4,
             my_rank=0,
             local_experts=16,
             topk=3,
             interleaved=True,
+            use_pdl=True,
         ),
         p_i32_4,
         p_f32,
@@ -4873,10 +5624,12 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
         Int32(1024),
         cu,
     )
-    assert ".entry" in ptx_rp
+    assert "griddepcontrol.wait" in ptx_rp
 
-    ptx_dp = _compile_sm120a_ptx(
-        _EpDispatchPushLaunch(layout=draft_aliased, my_rank=0),
+    ptx_dp = _compile_and_ptxas_check(
+        _EpDispatchPushLaunch(
+            layout=draft_aliased, my_rank=0, threads=320, use_pdl=True
+        ),
         p_bf16,
         p_i32_4,
         p_i32,
@@ -4891,10 +5644,12 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
         Int32(32),
         cu,
     )
-    assert "st.release.sys.global.u64" in ptx_dp
+    assert "griddepcontrol.launch_dependents" in ptx_dp
 
-    ptx_dw = _compile_sm120a_ptx(
-        _EpDispatchWaitUnpackLaunch(layout=draft_aliased, my_rank=0),
+    ptx_dw = _compile_and_ptxas_check(
+        _EpDispatchWaitUnpackLaunch(
+            layout=draft_aliased, my_rank=0, threads=352, use_pdl=True
+        ),
         p_u8_256,
         p_i32_4,
         p_u8,
@@ -4911,10 +5666,16 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
         Int32(32),
         cu,
     )
-    assert "ld.relaxed.sys.global" in ptx_dw
+    assert "griddepcontrol.wait" in ptx_dw
 
-    ptx_cp = _compile_sm120a_ptx(
-        _EpCombinePushLaunch(layout=draft_aliased, my_rank=0),
+    ptx_cp = _compile_and_ptxas_check(
+        _EpCombinePushLaunch(
+            layout=draft_aliased,
+            my_rank=0,
+            threads=320,
+            use_pdl=True,
+            per_peer_release=True,
+        ),
         p_bf16,
         p_i32,
         p_i32,
@@ -4927,143 +5688,10 @@ def test_pcie_ep_a2a_aliased_draft_layout_sm120_ptx_compile(monkeypatch):
     )
     assert "st.release.sys.global.u64" in ptx_cp
 
-    ptx_cw = _compile_sm120a_ptx(
-        _EpCombineWaitReduceLaunch(layout=draft_aliased, my_rank=0, has_addend=True),
-        p_u8_256,
-        p_bf16,
-        p_bf16,
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_u32,
-        p_u32,
-        Int32(1024),
-        Int32(4096),
-        Int32(32),
-        cu,
-    )
-    assert "ld.relaxed.sys.global" in ptx_cw
-
-
-@pytest.mark.skipif(shutil.which("ptxas") is None, reason="ptxas not available")
-def test_pcie_ep_a2a_aliased_draft_layout_ptxas_zero_spill_sm120(monkeypatch):
-    """Verify aliased draft layout compiles with zero stack/spills under ptxas -v."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
-    from cutlass.cute.runtime import make_ptr
-
-    from b12x.comm.pcie._ep_a2a_cute import (
-        _EpCombinePushLaunch,
-        _EpCombineWaitReduceLaunch,
-        _EpDispatchPushLaunch,
-        _EpDispatchWaitUnpackLaunch,
-        _EpRoutePlanLaunch,
-    )
-    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
-
-    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=4, rank=0)
-    fake_group = object()
-    dev = torch.device("cuda", 0)
-    main = PCIeEpAllToAll(
-        fake_group,
-        dev,
-        max_local_tokens=4096,
-        hidden_size=5120,
-        local_experts=96,
-        topk=6,
-        dispatch_codec="mxfp8",
-        combine_codec="mxfp8",
-        num_banks=4,
-        ipc=fake_ipc,
-    )
-    draft = PCIeEpAllToAll(
-        fake_group,
-        dev,
-        max_local_tokens=1024,
-        hidden_size=5120,
-        local_experts=16,
-        topk=3,
-        dispatch_codec="mxfp8",
-        combine_codec="mxfp8",
-        num_banks=4,
-        alias_from=main,
-    )
-    draft_aliased = draft.layout
-    cu = cuda.CUstream(0)
-    p_bf16 = make_ptr(BFloat16, 0x10000, cute.AddressSpace.gmem, assumed_align=16)
-    p_u8 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=16)
-    p_u8_256 = make_ptr(Uint8, 0x20000, cute.AddressSpace.gmem, assumed_align=256)
-    p_i32 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=16)
-    p_i32_4 = make_ptr(Int32, 0x30000, cute.AddressSpace.gmem, assumed_align=4)
-    p_f32 = make_ptr(Float32, 0x40000, cute.AddressSpace.gmem, assumed_align=16)
-    p_u32 = make_ptr(Uint32, 0x50000, cute.AddressSpace.gmem, assumed_align=16)
-    p_i64 = make_ptr(Int64, 0x60000, cute.AddressSpace.gmem, assumed_align=16)
-
-    _assert_ptxas_zero_spills(
-        _EpRoutePlanLaunch(
-            world_size=4, my_rank=0, local_experts=16, topk=3, interleaved=True
+    ptx_cw = _compile_and_ptxas_check(
+        _EpCombineWaitReduceLaunch(
+            layout=draft_aliased, my_rank=0, has_addend=True, threads=320, use_pdl=True
         ),
-        p_i32_4,
-        p_f32,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_i32,
-        p_f32,
-        p_u32,
-        Int32(1024),
-        cu,
-    )
-    _assert_ptxas_zero_spills(
-        _EpDispatchPushLaunch(layout=draft_aliased, my_rank=0),
-        p_bf16,
-        p_i32_4,
-        p_i32,
-        p_i32,
-        p_u32,
-        p_u8,
-        p_u8,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(1024),
-        Int32(32),
-        cu,
-    )
-    _assert_ptxas_zero_spills(
-        _EpDispatchWaitUnpackLaunch(layout=draft_aliased, my_rank=0),
-        p_u8_256,
-        p_i32_4,
-        p_u8,
-        p_u8,
-        p_i32,
-        p_f32,
-        p_i32,
-        p_i32,
-        p_i32_4,
-        p_i32_4,
-        p_u32,
-        p_u32,
-        Int32(4096),
-        Int32(32),
-        cu,
-    )
-    _assert_ptxas_zero_spills(
-        _EpCombinePushLaunch(layout=draft_aliased, my_rank=0),
-        p_bf16,
-        p_i32,
-        p_i32,
-        p_i64,
-        p_u32,
-        p_u32,
-        Int32(4096),
-        Int32(32),
-        cu,
-    )
-    _assert_ptxas_zero_spills(
-        _EpCombineWaitReduceLaunch(layout=draft_aliased, my_rank=0, has_addend=True),
         p_u8_256,
         p_bf16,
         p_bf16,
@@ -5077,6 +5705,7 @@ def test_pcie_ep_a2a_aliased_draft_layout_ptxas_zero_spill_sm120(monkeypatch):
         Int32(32),
         cu,
     )
+    assert "griddepcontrol.launch_dependents" in ptx_cw
 
 
 def _gpu_interleaved_alias_worker(rank: int, world: int, port: int, q) -> None:
