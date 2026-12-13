@@ -680,8 +680,20 @@ def _lower_dense_gemm(
                 and l == 1
                 and not swap_ab
             )
+            mxfp8_multi_m_split_k = (
+                mxfp8_autotune
+                and sm_count >= 128
+                and tile_k == 128
+                and mma_tiler_mn[0] >= 64
+                and not swap_ab
+                and l == 1
+                and non_split_ctas * _split_k_slices_override <= sm_count
+                and k >= 4 * tile_k * _split_k_slices_override
+            )
             row_limit = (
-                128
+                max(mma_tiler_mn[0], 256)
+                if mxfp8_multi_m_split_k
+                else 128
                 if m128_multi_m_split_k
                 else (mma_tiler_mn[0] if non_split_ctas < sm_count else 16)
                 if mxfp8_autotune
@@ -689,7 +701,10 @@ def _lower_dense_gemm(
             )
             if (
                 m > row_limit
-                or (not m128_multi_m_split_k and m > mma_tiler_mn[0])
+                or (
+                    not (m128_multi_m_split_k or mxfp8_multi_m_split_k)
+                    and m > mma_tiler_mn[0]
+                )
                 or l != 1
                 or swap_ab
             ):
@@ -698,7 +713,7 @@ def _lower_dense_gemm(
                     f"L=1, and an unswapped plan; got M={m}, L={l}, "
                     f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
                 )
-            if m128_multi_m_split_k:
+            if m128_multi_m_split_k or (mxfp8_multi_m_split_k and m > mma_tiler_mn[0]):
                 split_k_all_m = True
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(

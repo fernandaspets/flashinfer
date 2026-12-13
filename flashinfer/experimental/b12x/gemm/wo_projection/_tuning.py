@@ -787,10 +787,24 @@ def _sm121_dense_default_config(query, device, dense_geo):
     )
 
 
+def _prefer_mxfp8_over_a16(query, device) -> bool:
+    """Return True when high-SM SM120 MXFP8 TMA DenseGemm beats A16 TC-GEMV.
+
+    On SM120 GPUs with >= 128 SMs (RTX 5090 / RTX PRO 6000), single-launch A16
+    TC-GEMV still wins for TP4 (groups=2) decode, whereas for DP4 (groups >= 8)
+    MXFP8 TMA DenseGemm wins in both cold and hot L2 across M=1..32 and for
+    groups >= 4 at M >= 16.
+    """
+    if device is None or device.compute_capability != (12, 0) or device.sm_count < 128:
+        return False
+    return query.groups >= 8 or (query.groups >= 4 and query.max_tokens >= 16)
+
+
 def _default(query, device):
     use_inv_rope_a16 = (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
+        and not _prefer_mxfp8_over_a16(query, device)
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     )
@@ -1020,20 +1034,25 @@ def _parameters(query, device):
             and not choice["programmatic_serialization"]
         )
 
+    mxfp8_preferred = _prefer_mxfp8_over_a16(query, device)
+
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
         # without activation quantization, consistently beating MXFP8 DenseGemm
-        # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
+        # in cold DRAM for TP4 (groups=2) M <= 32 even when hot-L2 single-layer
+        # tuning prefers MXFP8. On high-SM SM120 DP4 (groups >= 8) and wide
+        # M >= 16 (groups >= 4), MXFP8 TMA DenseGemm wins in both cold and hot
+        # DRAM, so prefer MXFP8.
         # Keep MXFP8 candidates reachable for admitted SM121 plain WO while pruning
         # unpromoted small/dynamic SM121 plain shapes from default-effort A16 search
         # (audit remains free to explore legal small/dynamic A16 candidates).
         if sm121_plain_a16_ok and not sm121_plain_a16_default_ok:
             return choice["backend"] != "a16_tc_gemv"
-        return (
-            not inv_rope_a16_ok
-            or query.dynamic_tokens
-            or choice["backend"] == "a16_tc_gemv"
-        )
+        if not inv_rope_a16_ok or query.dynamic_tokens:
+            return True
+        if mxfp8_preferred:
+            return choice["backend"] == "mxfp8"
+        return choice["backend"] == "a16_tc_gemv"
 
     def compact_dense_search(choice):
         if dense_geo is None or choice["backend"] != "mxfp8":
@@ -1295,7 +1314,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )
