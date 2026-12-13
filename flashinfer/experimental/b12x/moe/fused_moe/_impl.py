@@ -1564,6 +1564,7 @@ class TPMoEFP4Binding:
     skip_w1_csf_decode: bool = False
     a_scales: torch.Tensor | None = None
     csf_route_pack: bool = False
+    ep_local_world_size: int = 1
     csf_inline_scales_validated: bool = False
     mixed_trellis_binding: object | None = None
     mixed_trellis_buffers: object | None = None
@@ -4042,6 +4043,21 @@ def _canonical_moe_policy_source_format(source_format: str) -> str:
     return source_format
 
 
+def _uses_w4a8_n64_repack(n: int, activation: str | None = None) -> bool:
+    """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
+
+    Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
+    gated activation) and EP4-width SiLU intermediates (n >= 1024 and
+    n % 128 == 0, e.g. EP4 I=2304, n64_tail=False), unlocking CSF destination=3,
+    W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2, and inline CSF
+    on dynamic M64/M128 without altering SITU/SwiGLU-OAI/GEGLU layouts.
+    """
+    n = int(n)
+    if n % 128 == 64:
+        return activation is None or is_gated_moe_activation(activation)
+    return n >= 1024 and n % 128 == 0 and (activation is None or activation == "silu")
+
+
 def _w4a8_mx_micro_supported(
     *,
     num_tokens: int,
@@ -4069,7 +4085,7 @@ def _w4a8_mx_micro_supported(
                 weight_E=weight_E,
             )
         )
-    if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+    if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(n, activation):
         # The compact micro kernel grid-strides any token count; the SM120/SM121
         # token caps in _w4a8_mx_micro_preferred are heuristic choices, not
         # capability limits.
@@ -4077,6 +4093,11 @@ def _w4a8_mx_micro_supported(
             1 <= num_tokens
             and k % 256 == 0
             and activation == "silu"
+            and _tiny_decode_swiglu_supported(
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            )
             and 0 < num_topk <= 32
             and weight_E > 0
         )
@@ -4133,17 +4154,41 @@ def _w4a8_mx_micro_preferred(
         if capability == (12, 1)
         else _COMPACT_W4A8_MAX_TOKENS
     )
-    if query.source_format == "fp4_e8m0_k32" and query.intermediate_size % 128 == 64:
-        from b12x.moe._shared.kernels.w4a8_compact_micro import _COALESCED_MAX_PAIRS
+    if query.source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+        query.intermediate_size, query.activation
+    ):
+        from b12x.moe._shared.kernels.w4a8_compact_micro import (
+            _COALESCED_MAX_PAIRS,
+            _COALESCED_MAX_TOKENS,
+        )
 
-        if (
-            query.num_tokens > compact_max_tokens
-            or query.routed_rows > _COALESCED_MAX_PAIRS
-        ):
+        ep4_wide = (
+            query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+        )
+        ep_local_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
+        max_tokens = (
+            min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
+            if (ep4_wide and capability == (12, 0))
+            else compact_max_tokens
+        )
+        if query.num_tokens > max_tokens or query.routed_rows > _COALESCED_MAX_PAIRS:
             # No-tune heuristic: coalesced compact decode stays on the micro
-            # kernel through 64 tokens (at most 1024 routed pairs) on both
-            # SM120 and SM121.
+            # kernel through 64 tokens (TP4) / min(32 * ep_local_w, 170) tokens
+            # (EP4 wide-N on SM120, capping dense W=1 at 32 to avoid skewed
+            # weight re-reads while keeping rank-local EP W=4 eligible through
+            # 128), at most 1024 routed pairs, and 64 tokens on SM121.
             return False
+    if (
+        capability != (12, 1)
+        and query.intermediate_size >= 1024
+        and query.intermediate_size % 128 == 0
+        and query.hidden_size % 256 == 0
+        and query.source_format == "fp4_e8m0_k32"
+        and query.activation == SITU
+        and not query.csf_inline_scales
+        and query.num_tokens >= 4
+    ):
+        return False
     return not (
         capability == (12, 1)
         and query.num_tokens >= 3
@@ -4354,7 +4399,7 @@ def _heuristic_moe_decode_config(
         compact_prequant_micro = bool(
             query.prequantized_input
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and _w4a8_mx_micro_preferred(query, device)
         )
         backend = (
@@ -4421,7 +4466,7 @@ def _heuristic_moe_decode_config(
         compact_n64_pipeline = bool(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and is_gated_moe_activation(query.activation)
         )
         # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), gated W4A8-MX prefill runs
@@ -4455,13 +4500,23 @@ def _heuristic_moe_decode_config(
             # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
             # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
             # expert occupancy reaches >= 16 routed rows/expert for both BF16
-            # and pre-quantized MXFP8 inputs.
+            # and pre-quantized MXFP8 inputs. On SM120 EP4-width SiLU
+            # (I >= 1024, I % 128 == 0), promote dynamic fallback directly to
+            # M64 (M128 above 64 * E routed rows) so wide intermediates skip
+            # the slower M16 tile floor.
+            ep4_compact = (
+                query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+            )
             if (
                 sm121_w4a8_mx_m128_eligible
                 and query.num_tokens > 128
                 and query.routed_rows >= 16 * query.num_experts
             ):
                 dynamic_tile_m = 128
+            elif ep4_compact and capability == (12, 0):
+                dynamic_tile_m = (
+                    128 if query.routed_rows > 64 * query.num_experts else 64
+                )
             elif query.prequantized_input and query.num_tokens > 128:
                 dynamic_tile_m = (
                     128 if query.routed_rows >= 48 * query.num_experts else 64
@@ -4494,9 +4549,27 @@ def _heuristic_moe_decode_config(
             if query.prequantized_input and dynamic_tile_m == 16:
                 dynamic_tile_m = 32
             if (
-                query.prequantized_input
-                and query.quant_mode == "w4a8_mx"
-                and query.routed_rows >= 48 * query.num_experts
+                query.quant_mode == "w4a8_mx"
+                and (
+                    (
+                        query.prequantized_input
+                        and query.routed_rows >= 48 * query.num_experts
+                    )
+                    or (
+                        query.intermediate_size >= 1024
+                        and query.intermediate_size % 128 == 0
+                        and query.hidden_size % 256 == 0
+                        and query.source_format == "fp4_e8m0_k32"
+                        and query.activation in ("silu", SITU)
+                        and not query.csf_inline_scales
+                        and (
+                            query.deterministic_output
+                            or query.prequantized_input
+                            or query.num_tokens >= 4
+                            or query.routed_rows >= 16 * query.num_experts
+                        )
+                    )
+                )
                 and (device is None or device.compute_capability != (12, 1))
             ):
                 dynamic_tile_m = 128
@@ -4538,7 +4611,7 @@ def _heuristic_moe_decode_config(
             deterministic_output=bool(query.deterministic_output),
             w4a8_n64_repacked=bool(
                 query.source_format == "fp4_e8m0_k32"
-                and query.intermediate_size % 128 == 64
+                and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             ),
             prequantized_input=True,
             work_source=query.controls.get("dynamic_work_source"),
@@ -4567,7 +4640,7 @@ def _heuristic_moe_decode_config(
         and capability == (12, 1)
         and query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
+        and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
     ):
         max_active_clusters = (
             12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
@@ -5061,7 +5134,7 @@ def _dynamic_packed_input_shapes(
             w4a8_repacked
             and quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
-            and int(n) % 128 == 64
+            and _uses_w4a8_n64_repack(n, activation)
         )
         token_capacity = max(
             1,
@@ -5826,7 +5899,7 @@ def _plan_core_workspace(
         compact_micro = (
             quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
-            and n % 128 == 64
+            and _uses_w4a8_n64_repack(n, activation_spec.activation)
         )
         nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
         if compact_micro or nvfp4_tc_micro:
@@ -5878,7 +5951,9 @@ def _plan_core_workspace(
                     direct_micro_tokens * num_topk * (n // 2)
                     + direct_micro_tokens * num_topk * (n // 128) * 257,
                 )
-            if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+            if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+                n, activation_spec.activation
+            ):
                 from b12x.moe._shared.kernels.w4a8_compact_micro import (
                     micro_scratch_nbytes,
                 )
@@ -9148,8 +9223,8 @@ def prepare_b12x_fp4_moe_weights(
             source_format=plan.source_format,
             w13_layout=plan.w13_layout,
             n64_repack=(
-                plan.intermediate_size % 128 == 64
-                and is_gated_moe_activation(plan.activation)
+                plan.source_format == "fp4_e8m0_k32"
+                and _uses_w4a8_n64_repack(plan.intermediate_size, plan.activation)
             ),
             allocate=allocate,
             scale_allocate=scale_allocate,
@@ -10235,7 +10310,7 @@ def plan_tp_moe_execution(
         implementation == "micro"
         and quant_mode == "w4a8_mx"
         and source_format == "fp4_e8m0_k32"
-        and n % 128 == 64
+        and _uses_w4a8_n64_repack(n, activation)
     )
     if compact_w4a8_micro:
         if apply_router_weight_on_input:
@@ -10324,7 +10399,7 @@ def _validate_workspace(
     if (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
-        and plan.n % 128 == 64
+        and plan.execution.reduction == OutputReduction.ROUTE_BUFFER_TOPK_SUM
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             micro_scratch_nbytes,
@@ -17806,6 +17881,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=1,
+                route_divisor=binding.ep_local_world_size,
             )
         elif binding.skip_w1_csf_decode:
             experts.nvfp4_csf.decode(
@@ -17815,6 +17891,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=2,
+                route_divisor=binding.ep_local_world_size,
             )
         else:
             experts.nvfp4_csf.decode(
@@ -17830,6 +17907,7 @@ def b12x_moe_fp4(
                 if binding.csf_route_pack
                 else None,
                 expert_map=binding.route_expert_map,
+                route_divisor=binding.ep_local_world_size,
             )
             routes_packed = binding.csf_route_pack
     workspace = None

@@ -241,6 +241,8 @@ class _DirectW4A8CompactLaunch:
         )
         self.split_k_partials_floats = max(1, partials_bytes // 4)
         self.split_k_arrive_len = max(1, max_base_tasks)
+        self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = self.n64_tail or (self.n >= 1024 and self.n % 128 == 0)
         if self.coalesced:
             max_pairs = self.capacity * self.topk
             if self.fc1_split_k:
@@ -276,6 +278,7 @@ class _DirectW4A8CompactLaunch:
                 max_split_base_tasks=max_split_base_tasks,
                 split_k_target_tasks=split_k_target_tasks,
                 split_k_max_base_tasks=split_k_max_base_tasks,
+                n64_repacked=self.n64_repacked,
             )
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
                 max_pairs,
@@ -293,6 +296,7 @@ class _DirectW4A8CompactLaunch:
                 max_pairs,
                 csf_inline=csf_inline_scales,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.topk_sum = W4A8CompactTopkSumKernel(
                 k, num_topk, experts, use_pdl=self.use_pdl
@@ -307,14 +311,15 @@ class _DirectW4A8CompactLaunch:
                 max_copy_groups=fc1_max_copy_groups,
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
         else:
             self.projection = W4A8CompactMicroProjectionKernel(
@@ -325,14 +330,15 @@ class _DirectW4A8CompactLaunch:
                 csf_inline=csf_inline_scales,
                 max_copy_groups=fc1_max_copy_groups,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
 
         if not self.coalesced and self.capacity == 16:

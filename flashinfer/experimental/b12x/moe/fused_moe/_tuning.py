@@ -25,6 +25,10 @@ from b12x.preparation import (
 )
 
 
+def _is_ep_world_size(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 1
+
+
 @dataclass(frozen=True)
 class MoeDecodeQuery:
     """Numerical and lowering contract for a planned token capacity."""
@@ -67,6 +71,7 @@ class MoeDecodeQuery:
     prequantized_input: bool = False
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    ep_local_world_size: int = 1
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -111,6 +116,10 @@ class MoeDecodeQuery:
             d["reserve_sms"] = int(self.reserve_sms)
         if self.skip_zero_scatter:
             d["skip_zero_scatter"] = True
+        if _is_ep_world_size(self.ep_local_world_size):
+            d["ep_local_world_size"] = int(self.ep_local_world_size)
+        elif type(self.ep_local_world_size) is not int or self.ep_local_world_size != 1:
+            d["ep_local_world_size"] = self.ep_local_world_size
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
         return d
@@ -469,6 +478,12 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
     if not query.weight_layouts:
         raise ValueError("MoE query requires declared weight layouts")
     if (
+        isinstance(query.ep_local_world_size, bool)
+        or not isinstance(query.ep_local_world_size, int)
+        or query.ep_local_world_size < 1
+    ):
+        raise ValueError("MoE ep_local_world_size must be a positive integer")
+    if (
         isinstance(query.reserve_sms, bool)
         or not isinstance(query.reserve_sms, int)
         or query.reserve_sms < 0
@@ -733,18 +748,30 @@ def _csf_inline_phase2_eligible(query, config):
 
 
 def _compact_n64_w4a8_query(query):
-    """All gated compact-N64 weight-repack shapes (intermediate_size % 128 == 64)."""
+    """All gated compact-N64 weight-repack shapes."""
+    from ._impl import _uses_w4a8_n64_repack
+
     return (
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
+        and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
         and is_gated_moe_activation(query.activation)
     )
 
 
 def _compact_w4a8_query(query):
     """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
-    return _compact_n64_w4a8_query(query) and query.activation == "silu"
+    from ._impl import _tiny_decode_swiglu_supported
+
+    return (
+        _compact_n64_w4a8_query(query)
+        and query.activation == "silu"
+        and _tiny_decode_swiglu_supported(
+            swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+            swiglu_alpha=query.swiglu_alpha,
+            swiglu_beta=query.swiglu_beta,
+        )
+    )
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -910,7 +937,9 @@ def validate_moe_decode_config(
                 )
             query = replace(query, quant_mode=non_a16[0])
     if config.micro_fc1_tile_n == 64 and not (
-        config.backend == "micro" and _compact_w4a8_query(query)
+        config.backend == "micro"
+        and _compact_w4a8_query(query)
+        and query.intermediate_size % 128 == 64
     ):
         raise ValueError("N64 FC1 tiles require native compact W4A8 micro geometry")
     if config.micro_fc1_max_copy_groups == 1 and not (
@@ -1326,6 +1355,27 @@ def _csf_default_config(query, config, device):
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
     if _compact_w4a8_query(query):
+        ep4_compact = (
+            query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+        )
+        if ep4_compact and device.compute_capability == (12, 0):
+            ep_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
+            if ep_w > 1:
+                # On rank-local EP (W > 1, ~(W-1)/W masked routes), external CSF
+                # scale expansion decodes only active local experts once and beats
+                # inline scale decoding across both micro (M<=128) and dynamic64.
+                use_inline = False
+            elif config.backend == "micro":
+                use_inline = bool(
+                    _csf_inline_eligible(query, config) and query.num_tokens >= 32
+                )
+            else:
+                use_inline = bool(
+                    _csf_inline_eligible(query, config)
+                    and config.dynamic_tile_m == 64
+                    and query.routed_rows <= 32 * query.num_experts
+                )
+            return replace(config, csf_inline_scales=use_inline)
         result = replace(
             config,
             csf_inline_scales=bool(
@@ -1584,7 +1634,7 @@ def _materialize_tuning(query, device, choice):
     if (
         config.backend == "micro"
         and effective_query.quant_mode == "w4a8_mx"
-        and query.intermediate_size % 128 == 64
+        and _compact_w4a8_query(effective_query)
         and query.io_dtype != "bfloat16"
     ):
         raise ValueError("compact W4A8 micro requires BF16 activations")
@@ -1671,7 +1721,9 @@ def _launch_parameter_space(query, device):
             ),
             values={
                 "max_active_clusters": (None, *ladder),
-                "micro_fc1_tile_n": (128, 64),
+                "micro_fc1_tile_n": (
+                    (128, 64) if query.intermediate_size % 128 == 64 else (128,)
+                ),
                 "micro_fc1_max_copy_groups": (2, 1),
                 "compact_fuse_input_quantization": (False, True)
                 if _compact_input_quantization_eligible(
@@ -1831,6 +1883,13 @@ def _tuning_parameters(query, device):
             return elements <= device.sm_count * 128 * 8
         return True
 
+    from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        _COALESCED_MAX_PAIRS,
+        _COALESCED_MAX_TOKENS,
+    )
+
+    ep_local_w = max(1, int(getattr(launch_query, "ep_local_world_size", 1)))
+    ep4_micro_token_cap = min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
@@ -1902,6 +1961,34 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
+            # On SM120 wide-intermediate EP4 (N >= 1024, e.g. 2304), dense
+            # micro (tile_m=8) regresses skewed routing at M > 32 because hot
+            # experts re-read weights per 8-token tile. On rank-local EP
+            # (ep_local_world_size = W > 1, ~(W-1)/W routes masked to -1),
+            # effective per-rank density scales by 1/W, keeping coalesced micro
+            # efficient through min(32 * W, _COALESCED_MAX_TOKENS) tokens and
+            # <= _COALESCED_MAX_PAIRS routed rows.
+            lambda p: not (
+                compact_micro
+                and device.compute_capability == (12, 0)
+                and launch_query.intermediate_size >= 1024
+                and launch_query.intermediate_size % 128 == 0
+                and (
+                    launch_query.num_tokens > ep4_micro_token_cap
+                    or (
+                        ep_local_w > 1
+                        and launch_query.routed_rows > _COALESCED_MAX_PAIRS
+                    )
+                )
+                and p["backend"] == "micro"
+            ),
+            # External multi-CTA Triton route planning loses to the internal
+            # planner at M>=4096 due to launch overhead and unsorted scatter.
+            lambda p: not (
+                query.prequantized_input
+                and query.num_tokens >= 4096
+                and p["route_planner"] == "triton"
+            ),
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -2180,7 +2267,8 @@ TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
     config_schema_version=37,
-    query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
+    query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__)
+    - {"ep_local_world_size"},
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
     encode_config=MoeDecodeConfig.to_dict,
@@ -2188,7 +2276,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=88,
+    candidate_contract_version=89,
     knobs=(
         Knob(
             name="backend",
@@ -2351,8 +2439,25 @@ TUNING = TuningContract(
 )
 
 
+_EP_LOCAL_TUNING = replace(
+    TUNING,
+    query_schema_version=34,
+    query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
+)
+
+
+def contract_for_query(query: MoeDecodeQuery) -> TuningContract:
+    """Preserve schema v33 cache keys when ep_local_world_size == 1."""
+    return (
+        _EP_LOCAL_TUNING
+        if _is_ep_world_size(getattr(query, "ep_local_world_size", 1))
+        else TUNING
+    )
+
+
 __all__ = [
     "TUNING",
+    "contract_for_query",
     "ROUTE_TUNING",
     "FC2_TUNING",
     "NVFP4_DECODE_TC_DIRECT_POOL_TUNING",

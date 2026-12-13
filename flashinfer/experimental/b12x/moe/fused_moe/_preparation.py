@@ -42,6 +42,7 @@ from ._tuning import (
     MoeNvfp4DecodeTcDirectPoolQuery,
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
+    contract_for_query,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 from .planning import _packed_recipe
@@ -332,6 +333,7 @@ def _query(
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
         skip_zero_scatter=capacity.skip_zero_scatter,
+        ep_local_world_size=capacity.ep_local_world_size,
     )
 
 
@@ -368,6 +370,7 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
     """Encode kernel inputs without search-effort policy."""
     payload = query.to_dict()
     payload.pop("autotune_effort")
+    payload.pop("ep_local_world_size", None)
     return payload
 
 
@@ -1057,8 +1060,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     n64_repacked = bool(
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and int(n) % 128 == 64
-        and _impl.is_gated_moe_activation(plan.activation)
+        and _impl._uses_w4a8_n64_repack(n, plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)
@@ -1296,11 +1298,13 @@ def _nvfp4_decode_tc_launches(plan, caps):
 
 
 def _compact_launches(plan, caps):
+    from . import _impl
+
     if not (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.n % 128 == 64
+        and _impl._uses_w4a8_n64_repack(plan.n, plan.activation)
     ):
         return None
     from b12x._lib.quant.mxfp8_rows import (
@@ -2163,6 +2167,7 @@ class _FusedMoeState:
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+    ep_local_world_size: int = 1
 
     @property
     def __b12x_dependencies__(self):
@@ -2464,6 +2469,8 @@ class _FusedMoeState:
                 route_pack.max_route_blocks,
             ):
                 binding = replace(binding, csf_route_pack=True)
+        if self.ep_local_world_size > 1:
+            binding = replace(binding, ep_local_world_size=self.ep_local_world_size)
         return binding
 
     def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
@@ -3253,10 +3260,11 @@ def plan(
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
+                ep_local_world_size=query.ep_local_world_size,
             )
 
         return Plan(
-            contract=TUNING,
+            contract=contract_for_query(query),
             query=query,
             invocation=declaration_invocation,
             override=override,

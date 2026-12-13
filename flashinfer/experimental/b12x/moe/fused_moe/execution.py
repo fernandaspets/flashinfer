@@ -29,12 +29,19 @@ class ExecutionCapacity:
     input_format: str = "bf16"
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    ep_local_world_size: int = 1
 
     def __post_init__(self):
         if self.output_layout not in ("token", "routes"):
             raise ValueError("MoE output layout must be token or routes")
         if self.input_format not in ("bf16", "mxfp8"):
             raise ValueError("MoE input_format must be bf16 or mxfp8")
+        if (
+            isinstance(self.ep_local_world_size, bool)
+            or not isinstance(self.ep_local_world_size, int)
+            or self.ep_local_world_size < 1
+        ):
+            raise ValueError("ep_local_world_size must be a positive integer")
         if (
             isinstance(self.reserve_sms, bool)
             or not isinstance(self.reserve_sms, int)
