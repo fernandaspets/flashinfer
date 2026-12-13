@@ -20,7 +20,7 @@ Provides ``PCIeEpAllToAll`` (exported as ``b12x.comm.pcie.EpAllToAll``):
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import RLock
 from typing import Optional
 
@@ -141,9 +141,124 @@ def _resolve_default_ctas(
     return cap
 
 
+def _alias_or_alloc_tensor(
+    src: Optional[torch.Tensor],
+    shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+    expected_src_device: Optional[torch.device] = None,
+    fill_value: Optional[int] = None,
+) -> tuple[torch.Tensor, bool]:
+    """Return a contiguous view into ``src`` if compatible, else allocate fresh."""
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    src_dev = device if expected_src_device is None else expected_src_device
+    if (
+        src is not None
+        and src.dtype == dtype
+        and src.device == src_dev
+        and src.is_contiguous()
+        and src.numel() >= numel
+    ):
+        return src.reshape(-1)[:numel].view(shape), True
+    if fill_value is not None:
+        return torch.full(shape, fill_value, dtype=dtype, device=device), False
+    return torch.zeros(shape, dtype=dtype, device=device), False
+
+
+def _resolve_aliased_layout(
+    alias_from: "PCIeEpAllToAll",
+    *,
+    group: ProcessGroup,
+    device: torch.device,
+    world_size: int,
+    rank: int,
+    own_layout: EpSlabLayout,
+) -> tuple["PCIeEpAllToAll", EpSlabLayout]:
+    """Validate ``alias_from`` and embed ``own_layout`` inside the owner's banks.
+
+    Sharing the owner's exact ``bank_stride_bytes``, ``combine_recv_offset``,
+    ``dispatch_flags_offset``, and ``combine_flags_offset`` guarantees that
+    interleaved owner and alias rounds advance through the exact same bank flag
+    ring and neither side's payload can ever overlap any bank's flags.
+    """
+    if not isinstance(alias_from, PCIeEpAllToAll):
+        raise TypeError(
+            f"alias_from must be a PCIeEpAllToAll instance, got {type(alias_from)!r}"
+        )
+    if alias_from._is_closed():
+        raise RuntimeError("alias_from PCIeEpAllToAll has been closed")
+    owner = getattr(alias_from, "_alias_owner", None)
+    if owner is None:
+        owner = alias_from
+    if owner._is_closed() or owner._shared_slab is None:
+        raise RuntimeError("alias_from PCIeEpAllToAll has been closed")
+    if owner.group is not group:
+        raise ValueError("alias_from must belong to the same ProcessGroup")
+    if owner.world_size != world_size or owner.rank != rank:
+        raise ValueError(
+            f"alias_from rank/world ({owner.rank}/{owner.world_size}) "
+            f"does not match ({rank}/{world_size})"
+        )
+    if owner.device != device:
+        raise ValueError(f"alias_from device {owner.device} does not match {device}")
+    base = owner.layout
+    if base.num_banks != own_layout.num_banks:
+        raise ValueError(
+            f"alias_from num_banks={base.num_banks} does not match "
+            f"requested num_banks={own_layout.num_banks}"
+        )
+    if own_layout.dispatch_recv_offset != 0 or base.dispatch_recv_offset != 0:
+        raise ValueError("aliased EP slab layouts require zero dispatch_recv_offset")
+    own_dispatch_bytes = (
+        own_layout.combine_recv_offset - own_layout.dispatch_recv_offset
+    )
+    base_dispatch_bytes = base.combine_recv_offset - base.dispatch_recv_offset
+    if own_dispatch_bytes > base_dispatch_bytes:
+        raise ValueError(
+            f"aliased dispatch receive region ({own_dispatch_bytes} B) exceeds "
+            f"alias_from capacity ({base_dispatch_bytes} B)"
+        )
+    own_combine_bytes = (
+        own_layout.dispatch_flags_offset - own_layout.combine_recv_offset
+    )
+    base_combine_bytes = base.dispatch_flags_offset - base.combine_recv_offset
+    if own_combine_bytes > base_combine_bytes:
+        raise ValueError(
+            f"aliased combine receive region ({own_combine_bytes} B) exceeds "
+            f"alias_from capacity ({base_combine_bytes} B)"
+        )
+    if base.total_slab_bytes > owner._shared_slab.nbytes:
+        raise ValueError(
+            f"alias_from slab layout ({base.total_slab_bytes} B) exceeds "
+            f"backing allocation ({owner._shared_slab.nbytes} B)"
+        )
+    aliased_layout = replace(
+        own_layout,
+        dispatch_recv_offset=base.dispatch_recv_offset,
+        combine_recv_offset=base.combine_recv_offset,
+        dispatch_flags_offset=base.dispatch_flags_offset,
+        combine_flags_offset=base.combine_flags_offset,
+        bank_stride_bytes=base.bank_stride_bytes,
+        total_slab_bytes=base.total_slab_bytes,
+    )
+    return owner, aliased_layout
+
+
 @dataclass(frozen=True)
 class EpDispatchResult:
-    """Contiguous rank-local + received remote token buffers ready for EP MoE."""
+    """Contiguous rank-local + received remote token buffers ready for EP MoE.
+
+    All tensor fields are views into the runtime's reusable scratch buffers
+    (and, when constructed with ``alias_from=...`` and ``alias_scratch=True``,
+    into the alias owner's scratch buffers). Callers must finish consuming an
+    ``EpDispatchResult`` before initiating the next round on the same runtime,
+    its alias owner, or any sibling alias; if the alias and owner have
+    different ``topk`` values, ``topk_ids`` and ``topk_weights`` are reshaped
+    flat views whose row strides do not align with the owner's rows.
+    """
 
     values: torch.Tensor
     scales: Optional[torch.Tensor]
@@ -158,6 +273,15 @@ class EpDispatchResult:
     overflow_tokens: Optional[torch.Tensor] = None
 
 
+@dataclass
+class _AliasRoundGuard:
+    """Shared in-flight round lockstep state across an IPC-slab owner and its aliases."""
+
+    owner: Optional["PCIeEpAllToAll"] = None
+    open_rounds: int = 0
+    dispatch_pending_combine: int = 0
+
+
 class PCIeEpAllToAll:
     """Zero-sync PCIe P2P token-deduplicated EP All-to-All runtime.
 
@@ -166,8 +290,22 @@ class PCIeEpAllToAll:
     time per rank; multi-bank slabs permit cross-rank arrival skew, not
     overlapping ``dispatch_start(N+1)`` before ``combine_wait(N)`` completes on
     the same instance. After any mid-round failure once ``*_start`` has run, all
-    ranks must call collective ``reset_state()`` or ``close()`` before issuing
-    further rounds.
+    ranks must call collective ``reset_state()`` on the active runtime (or
+    ``close()``) before issuing further rounds.
+
+    Passing ``alias_from=<owner>`` borrows an existing runtime's IPC slab,
+    monotonic epoch ring, arrival counters, and (when ``alias_scratch=True``)
+    compatible local scratch buffers with zero additional IPC allocation. The
+    aliased runtime inherits the owner's bank stride and flag offsets so
+    strictly serialized interleaved rounds (e.g., main + speculative draft EP
+    collectives) advance through the same flag ring with zero payload/flag
+    overlap or epoch collision. Starting a round or calling ``reset_state()`` on
+    an owner or sibling alias while another member of the alias group has an
+    open round (between ``dispatch_start``/``combine_start`` and
+    ``combine_wait``) fails closed with ``RuntimeError``. When
+    ``alias_scratch=True``, ``EpDispatchResult`` tensors are views into the
+    owner's scratch storage and must be consumed before the next owner or
+    sibling-alias round begins.
     """
 
     def __init__(
@@ -186,6 +324,8 @@ class PCIeEpAllToAll:
         push_ctas: Optional[int] = None,
         wait_ctas: Optional[int] = None,
         ipc: Optional[CudaRTLibrary] = None,
+        alias_from: Optional["PCIeEpAllToAll"] = None,
+        alias_scratch: bool = True,
     ) -> None:
         if expert_layout not in SUPPORTED_EXPERT_LAYOUTS:
             raise ValueError(
@@ -213,7 +353,7 @@ class PCIeEpAllToAll:
         self.wait_ctas = _resolve_default_ctas(
             self.device, wait_ctas, _DEFAULT_WAIT_CTAS
         )
-        self.layout = EpSlabLayout.build(
+        own_layout = EpSlabLayout.build(
             world_size=self.world_size,
             max_local_tokens=int(max_local_tokens),
             hidden_size=int(hidden_size),
@@ -222,13 +362,36 @@ class PCIeEpAllToAll:
             combine_codec=combine_codec,
             num_banks=int(num_banks),
         )
-        self._ipc = ipc if ipc is not None else CudaRTLibrary()
+        alias_owner: Optional[PCIeEpAllToAll] = None
+        if alias_from is not None:
+            alias_owner, self.layout = _resolve_aliased_layout(
+                alias_from,
+                group=group,
+                device=self.device,
+                world_size=self.world_size,
+                rank=self.rank,
+                own_layout=own_layout,
+            )
+            self._ipc = ipc if ipc is not None else alias_owner._ipc
+        else:
+            self.layout = own_layout
+            self._ipc = ipc if ipc is not None else CudaRTLibrary()
+
+        self._alias_owner: Optional[PCIeEpAllToAll] = alias_owner
+        self._is_aliased: bool = alias_owner is not None
+        self._slab_bytes_owned: int = (
+            0 if alias_owner is not None else int(self.layout.total_slab_bytes)
+        )
+        self._round_guard: _AliasRoundGuard = (
+            alias_owner._round_guard if alias_owner is not None else _AliasRoundGuard()
+        )
         self._closed = False
-        self._ipc_imports_closed = False
-        self._ipc_exports_freed = False
+        self._ipc_imports_closed = alias_owner is not None
+        self._ipc_exports_freed = alias_owner is not None
         self._closed_ipc_imports: set[tuple[int, int]] = set()
         self._coordinated_close_complete = False
         self._owned_buffers: list[_OwnedSharedBuffer] = []
+        self._owned_zero_tensors: list[torch.Tensor] = []
         self._shared_slab: Optional[_OwnedSharedBuffer] = None
         self._local_slab_ptr_int = 0
         self._last_dispatch_m_loc: Optional[int] = None
@@ -237,24 +400,51 @@ class PCIeEpAllToAll:
         self._dispatch_start_stream_int: Optional[int] = None
         self._combine_start_stream_int: Optional[int] = None
 
+        contract: tuple[object, ...] = (
+            "pcie_ep_a2a",
+            self.world_size,
+            self.layout.max_local_tokens,
+            self.layout.hidden_size,
+            self.local_experts,
+            self.layout.topk,
+            self.layout.dispatch_codec,
+            self.layout.combine_codec,
+            self.expert_layout,
+            self.layout.num_banks,
+        )
+        if alias_owner is not None:
+            contract = (
+                *contract,
+                "aliased",
+                self.layout.bank_stride_bytes,
+                self.layout.combine_recv_offset,
+                self.layout.dispatch_flags_offset,
+                self.layout.combine_flags_offset,
+                self.layout.total_slab_bytes,
+            )
         _require_collective_contract(
             owner="PCIe EP all-to-all",
             exchange_group=group,
-            contract=(
-                "pcie_ep_a2a",
-                self.world_size,
-                self.layout.max_local_tokens,
-                self.layout.hidden_size,
-                self.local_experts,
-                self.layout.topk,
-                self.layout.dispatch_codec,
-                self.layout.combine_codec,
-                self.expert_layout,
-                self.layout.num_banks,
-            ),
+            contract=contract,
         )
 
         with _cuda_device_context(self.device):
+            if alias_owner is not None:
+                self._shared_slab = alias_owner._shared_slab
+                try:
+                    self._init_runtime_tensors(
+                        alias_owner=alias_owner, alias_scratch=bool(alias_scratch)
+                    )
+                except Exception:
+                    self._shared_slab = None
+                    self._local_slab_ptr_int = 0
+                    self._alias_owner = None
+                    self._owned_zero_tensors.clear()
+                    self._closed = True
+                    self._coordinated_close_complete = True
+                    raise
+                return
+
             self._shared_slab = PCIeOneshotAllReduce._allocate_shared_buffer(
                 group,
                 self.layout.total_slab_bytes,
@@ -284,69 +474,192 @@ class PCIeEpAllToAll:
                 detach_shared_ownership=_detach_shared_ownership,
             )
 
-    def _init_runtime_tensors(self) -> None:
+    def _init_runtime_tensors(
+        self,
+        *,
+        alias_owner: Optional["PCIeEpAllToAll"] = None,
+        alias_scratch: bool = True,
+    ) -> None:
         assert self._shared_slab is not None
-        self._peer_ptrs = torch.tensor(
-            [int(ptr) for ptr in self._shared_slab.peer_ptrs],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        self._local_slab_ptr_int = int(self._shared_slab.local_ptr)
+        owned_zero: list[torch.Tensor] = []
 
-        # Device-side monotonic epoch counters [disp_push, disp_wait, comb_push, comb_wait]
-        # initialized to 1 (0 is reserved as unarrived sentinel).
-        self._epoch_state = torch.ones((4,), dtype=torch.uint32, device=self.device)
-        self._arrived = torch.zeros(
-            (4 * self.layout.num_banks,), dtype=torch.uint32, device=self.device
-        )
+        if alias_owner is not None:
+            self._peer_ptrs = alias_owner._peer_ptrs
+            self._local_slab_ptr_int = int(alias_owner._local_slab_ptr_int)
+            # Share the owner's monotonic epoch ring and arrival counters so
+            # interleaved main/draft rounds strictly advance (gen, bank) with
+            # zero flag/epoch collision.
+            self._epoch_state = alias_owner._epoch_state
+            self._arrived = alias_owner._arrived
+        else:
+            self._peer_ptrs = torch.tensor(
+                [int(ptr) for ptr in self._shared_slab.peer_ptrs],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self._local_slab_ptr_int = int(self._shared_slab.local_ptr)
 
+            # Device-side monotonic epoch counters [disp_push, disp_wait, comb_push, comb_wait]
+            # initialized to 1 (0 is reserved as unarrived sentinel).
+            self._epoch_state = torch.ones((4,), dtype=torch.uint32, device=self.device)
+            self._arrived = torch.zeros(
+                (4 * self.layout.num_banks,), dtype=torch.uint32, device=self.device
+            )
+            owned_zero.append(self._arrived)
+
+        scratch_owner = (
+            alias_owner if (alias_owner is not None and alias_scratch) else None
+        )
+        scratch_device = (
+            None if scratch_owner is None else scratch_owner._peer_ptrs.device
+        )
         m_loc = self.layout.max_local_tokens
         max_ep = self.world_size * m_loc
         hidden_size = self.layout.hidden_size
         topk = self.layout.topk
-        self._send_counts = torch.zeros(
-            (self.world_size,), dtype=torch.int32, device=self.device
+
+        self._send_counts, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._send_counts,
+            (self.world_size,),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
         )
-        self._send_peer_slot = torch.full(
-            (m_loc, self.world_size), -1, dtype=torch.int32, device=self.device
+        if not aliased:
+            owned_zero.append(self._send_counts)
+
+        self._send_peer_slot, _ = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._send_peer_slot,
+            (m_loc, self.world_size),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
+            fill_value=-1,
         )
-        self._send_route_meta = torch.zeros(
+
+        self._send_route_meta, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._send_route_meta,
             (self.world_size, m_loc, self.layout.route_words),
             dtype=torch.uint32,
             device=self.device,
+            expected_src_device=scratch_device,
         )
-        self._recv_counts = torch.zeros(
-            (self.world_size,), dtype=torch.int32, device=self.device
+        if not aliased:
+            owned_zero.append(self._send_route_meta)
+
+        self._recv_counts, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._recv_counts,
+            (self.world_size,),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
         )
-        self._recv_offsets = torch.zeros(
-            (self.world_size,), dtype=torch.int32, device=self.device
+        if not aliased:
+            owned_zero.append(self._recv_counts)
+
+        self._recv_offsets, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._recv_offsets,
+            (self.world_size,),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
         )
-        self._ep_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._ep_overflow = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._default_live_table = torch.arange(
-            m_loc + 1, dtype=torch.int32, device=self.device
+        if not aliased:
+            owned_zero.append(self._recv_offsets)
+
+        self._ep_valid_tokens, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._ep_valid_tokens,
+            (1,),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
         )
+        if not aliased:
+            owned_zero.append(self._ep_valid_tokens)
+
+        self._ep_overflow, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._ep_overflow,
+            (1,),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
+        )
+        if not aliased:
+            owned_zero.append(self._ep_overflow)
+
+        if (
+            scratch_owner is not None
+            and scratch_owner._default_live_table.dtype == torch.int32
+            and scratch_owner._default_live_table.device == scratch_device
+            and scratch_owner._default_live_table.numel() >= m_loc + 1
+        ):
+            self._default_live_table = scratch_owner._default_live_table[: m_loc + 1]
+        else:
+            self._default_live_table = torch.arange(
+                m_loc + 1, dtype=torch.int32, device=self.device
+            )
 
         if self.layout.dispatch_codec == "mxfp8":
-            self._ep_values = torch.zeros(
-                (max_ep, hidden_size), dtype=torch.float8_e4m3fn, device=self.device
+            self._ep_values, aliased = _alias_or_alloc_tensor(
+                None if scratch_owner is None else scratch_owner._ep_values,
+                (max_ep, hidden_size),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+                expected_src_device=scratch_device,
             )
-            self._ep_scales: Optional[torch.Tensor] = torch.zeros(
-                (max_ep, hidden_size // 32), dtype=torch.uint8, device=self.device
+            if not aliased:
+                owned_zero.append(self._ep_values)
+            self._ep_scales: Optional[torch.Tensor]
+            self._ep_scales, scales_aliased = _alias_or_alloc_tensor(
+                None if scratch_owner is None else scratch_owner._ep_scales,
+                (max_ep, hidden_size // 32),
+                dtype=torch.uint8,
+                device=self.device,
+                expected_src_device=scratch_device,
             )
+            if not scales_aliased:
+                owned_zero.append(self._ep_scales)
         else:
-            self._ep_values = torch.zeros(
-                (max_ep, hidden_size), dtype=torch.bfloat16, device=self.device
+            self._ep_values, aliased = _alias_or_alloc_tensor(
+                None if scratch_owner is None else scratch_owner._ep_values,
+                (max_ep, hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+                expected_src_device=scratch_device,
             )
+            if not aliased:
+                owned_zero.append(self._ep_values)
             self._ep_scales = None
 
-        self._ep_topk_ids = torch.full(
-            (max_ep, topk), -1, dtype=torch.int32, device=self.device
+        self._ep_topk_ids, _ = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._ep_topk_ids,
+            (max_ep, topk),
+            dtype=torch.int32,
+            device=self.device,
+            expected_src_device=scratch_device,
+            fill_value=-1,
         )
-        self._ep_topk_weights = torch.zeros(
-            (max_ep, topk), dtype=torch.float32, device=self.device
+        self._ep_topk_weights, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._ep_topk_weights,
+            (max_ep, topk),
+            dtype=torch.float32,
+            device=self.device,
+            expected_src_device=scratch_device,
         )
-        self._dummy_scale = torch.zeros((1,), dtype=torch.uint8, device=self.device)
+        if not aliased:
+            owned_zero.append(self._ep_topk_weights)
+
+        self._dummy_scale, aliased = _alias_or_alloc_tensor(
+            None if scratch_owner is None else scratch_owner._dummy_scale,
+            (1,),
+            dtype=torch.uint8,
+            device=self.device,
+            expected_src_device=scratch_device,
+        )
+        if not aliased:
+            owned_zero.append(self._dummy_scale)
+
+        self._owned_zero_tensors = owned_zero
         if self.device.type == "cuda" and torch.cuda.is_available():
             self._dispatch_start_event = _create_cuda_event()
             self._combine_start_event = _create_cuda_event()
@@ -363,7 +676,82 @@ class PCIeEpAllToAll:
                     _destroy_cuda_event(ev)
 
     @property
+    def is_aliased(self) -> bool:
+        """Whether this runtime borrows its IPC slab from another ``PCIeEpAllToAll``."""
+        if hasattr(self, "_is_aliased"):
+            return bool(self._is_aliased)
+        return getattr(self, "_alias_owner", None) is not None
+
+    def _is_closed(self) -> bool:
+        if getattr(self, "_closed", False):
+            return True
+        owner = getattr(self, "_alias_owner", None)
+        return owner is not None and owner._is_closed()
+
+    def _describe_runtime(self) -> str:
+        role = "alias" if self.is_aliased else "owner"
+        layout = getattr(self, "layout", None)
+        if layout is not None:
+            return (
+                f"{role} id={id(self):#x} "
+                f"(max_local_tokens={layout.max_local_tokens}, topk={layout.topk})"
+            )
+        return f"{role} id={id(self):#x}"
+
+    def _check_round_owner(self, op_name: str) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is None:
+            return
+        holder = guard.owner
+        if holder is not None and holder is not self:
+            raise RuntimeError(
+                f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                f"overlap with {guard.open_rounds} in-flight round(s) held by "
+                f"{holder._describe_runtime()} sharing the same aliased IPC slab; "
+                "complete the active round on that holder with combine_wait() or "
+                "recover it with reset_state() first"
+            )
+
+    def _acquire_round_owner(self, *, is_dispatch: bool) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is None:
+            return
+        guard.owner = self
+        if is_dispatch:
+            guard.open_rounds += 1
+            guard.dispatch_pending_combine += 1
+        elif guard.dispatch_pending_combine > 0:
+            guard.dispatch_pending_combine -= 1
+        else:
+            guard.open_rounds += 1
+
+    def _release_round_owner(self) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is None or guard.owner is not self:
+            return
+        if guard.open_rounds > 1:
+            guard.open_rounds -= 1
+        else:
+            guard.owner = None
+            guard.open_rounds = 0
+            guard.dispatch_pending_combine = 0
+
+    def _clear_round_owner(self) -> None:
+        guard = getattr(self, "_round_guard", None)
+        if guard is not None and guard.owner is self:
+            guard.owner = None
+            guard.open_rounds = 0
+            guard.dispatch_pending_combine = 0
+
+    @property
     def slab_bytes(self) -> int:
+        """Live IPC slab bytes owned by this runtime (0 for aliases or after export free)."""
+        if self.is_aliased:
+            return 0
+        if getattr(self, "_ipc_exports_freed", False):
+            return 0
+        if hasattr(self, "_slab_bytes_owned"):
+            return int(self._slab_bytes_owned)
         return self.layout.total_slab_bytes
 
     def reset_state(self) -> None:
@@ -372,14 +760,20 @@ class PCIeEpAllToAll:
         Synchronizes the device and runs distributed barriers before and after
         zeroing so in-flight BAR1 writes drain first and no peer can publish
         ``gen=1`` before every rank's IPC slab is cleared.
+
+        When used with ``alias_from``, ``reset_state()`` is only legal when the
+        alias group is quiescent or when called on the runtime holding an
+        interrupted round for recovery; calling it on a different member while
+        another runtime holds an active round fails closed with ``RuntimeError``.
         """
-        if self._closed:
+        if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
         device = getattr(self, "device", torch.device("cpu"))
         if device.type == "cuda" and _is_current_stream_capturing(device):
             raise RuntimeError(
                 "PCIeEpAllToAll.reset_state() cannot be called during CUDA graph capture"
             )
+        self._check_round_owner("reset_state")
         group = getattr(self, "group", None)
         if (
             group is None
@@ -416,6 +810,12 @@ class PCIeEpAllToAll:
             self._last_dispatch_m_loc = None
             self._dispatch_start_stream_int = None
             self._combine_start_stream_int = None
+            self._clear_round_owner()
+            alias_owner = getattr(self, "_alias_owner", None)
+            if alias_owner is not None:
+                alias_owner._last_dispatch_m_loc = None
+                alias_owner._dispatch_start_stream_int = None
+                alias_owner._combine_start_stream_int = None
             if self._ipc is not None and self._shared_slab is not None:
                 self._ipc.cudaMemset(
                     self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
@@ -427,21 +827,25 @@ class PCIeEpAllToAll:
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges of zero-initialized disposable scratch."""
-        tensors = [
-            self._arrived,
-            self._send_counts,
-            self._send_route_meta,
-            self._recv_counts,
-            self._recv_offsets,
-            self._ep_valid_tokens,
-            self._ep_values,
-            self._ep_topk_weights,
-            self._dummy_scale,
-        ]
-        if hasattr(self, "_ep_overflow"):
-            tensors.append(self._ep_overflow)
-        if self._ep_scales is not None:
-            tensors.append(self._ep_scales)
+        owned_zero = getattr(self, "_owned_zero_tensors", None)
+        if owned_zero is not None:
+            tensors = list(owned_zero)
+        else:
+            tensors = [
+                self._arrived,
+                self._send_counts,
+                self._send_route_meta,
+                self._recv_counts,
+                self._recv_offsets,
+                self._ep_valid_tokens,
+                self._ep_values,
+                self._ep_topk_weights,
+                self._dummy_scale,
+            ]
+            if hasattr(self, "_ep_overflow"):
+                tensors.append(self._ep_overflow)
+            if self._ep_scales is not None:
+                tensors.append(self._ep_scales)
         return tuple(
             (int(t.data_ptr()), int(t.numel() * t.element_size()))
             for t in tensors
@@ -596,8 +1000,9 @@ class PCIeEpAllToAll:
         stream=None,
     ) -> None:
         """Plan deduplicated routes and push local tokens to peers on ``stream``."""
-        if self._closed:
+        if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("dispatch_start")
         if not isinstance(x, torch.Tensor) or x.ndim != 2:
             raise ValueError(
                 f"x must be a 2D tensor, got {type(x)!r} with shape {getattr(x, 'shape', None)}"
@@ -757,6 +1162,7 @@ class PCIeEpAllToAll:
                 _record_cuda_event(dispatch_event, cu_stream)
         self._last_dispatch_m_loc = m_loc
         self._dispatch_start_stream_int = int(cu_stream)
+        self._acquire_round_owner(is_dispatch=True)
 
     def dispatch_wait(
         self,
@@ -780,8 +1186,9 @@ class PCIeEpAllToAll:
         ``dispatch_start``, ``dispatch_wait`` automatically waits on the internal
         non-timing ``_dispatch_start_event`` before unpacking.
         """
-        if self._closed:
+        if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("dispatch_wait")
         last_m = getattr(self, "_last_dispatch_m_loc", None)
         m_loc = self._resolve_m_loc(
             last_m
@@ -950,8 +1357,9 @@ class PCIeEpAllToAll:
         stream=None,
     ) -> None:
         """Push remote expert outputs back to their owning peers on ``stream``."""
-        if self._closed:
+        if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("combine_start")
         if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
             raise ValueError(
                 f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
@@ -1019,6 +1427,7 @@ class PCIeEpAllToAll:
             if combine_event is not None:
                 _record_cuda_event(combine_event, cu_stream)
         self._combine_start_stream_int = int(cu_stream)
+        self._acquire_round_owner(is_dispatch=False)
 
     def combine_wait(
         self,
@@ -1032,8 +1441,9 @@ class PCIeEpAllToAll:
         stream=None,
     ) -> torch.Tensor:
         """Wait for remote combine payloads and reduce local + remote (+ addend)."""
-        if self._closed:
+        if self._is_closed():
             raise RuntimeError("PCIeEpAllToAll has been closed")
+        self._check_round_owner("combine_wait")
         if not isinstance(ep_out, torch.Tensor) or ep_out.ndim != 2:
             raise ValueError(
                 f"ep_out must be a 2D tensor, got {type(ep_out)!r} with shape {getattr(ep_out, 'shape', None)}"
@@ -1162,6 +1572,7 @@ class PCIeEpAllToAll:
                 Int32(wait_grid),
                 cu_stream,
             )
+        self._release_round_owner()
         return out
 
     def combine(
@@ -1290,6 +1701,21 @@ class PCIeEpAllToAll:
 
     def close(self) -> None:
         if getattr(self, "_coordinated_close_complete", False):
+            return
+        if getattr(self, "_alias_owner", None) is not None:
+            # Borrowed IPC slab: detach locally without unmapping or freeing
+            # the owner's IPC handles or perturbing live owner traffic.
+            self._clear_round_owner()
+            self._closed = True
+            self._ipc_imports_closed = True
+            self._ipc_exports_freed = True
+            self._coordinated_close_complete = True
+            self._shared_slab = None
+            self._local_slab_ptr_int = 0
+            self._alias_owner = None
+            if hasattr(self, "_owned_zero_tensors"):
+                self._owned_zero_tensors = []
+            self._destroy_sync_events()
             return
         exchange_group = getattr(self, "group", None)
         if (
