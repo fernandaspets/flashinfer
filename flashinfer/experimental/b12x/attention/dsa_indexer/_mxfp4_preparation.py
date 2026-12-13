@@ -1013,7 +1013,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 22, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 23, local_spec_key
         ),
     )
     merge = None
@@ -1130,7 +1130,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 21, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
