@@ -1245,6 +1245,8 @@ class W4A8MaterializedPhase2Kernel:
                     n_fragments=n_fragments,
                     aligned_v4_codes=not is_transposed,
                     hoist_bounds=False,
+                    warp_row_lo=warp_idx << Int32(5),
+                    warp_rows=32,
                 )
             elif cutlass.const_expr(not self.w4a8_trellis or self.trellis_scaled):
                 for nt in cutlass.range_constexpr(n_fragments):
@@ -3039,6 +3041,8 @@ class W4A8MaterializedPhase2Kernel:
                                 aligned_v4_codes=True,
                                 branchless=self.csf_inline_branchless,
                                 compact_patch=(self.icache_v2 or self.p2_compact_patch),
+                                warp_row_lo=warp_idx << Int32(5),
+                                warp_rows=32,
                             )
                         else:
                             for nt in cutlass.range_constexpr(n_fragments):
@@ -3531,6 +3535,8 @@ class W4A8MaterializedPhase2Kernel:
                             aligned_v4_codes=True,
                             branchless=self.csf_inline_branchless,
                             compact_patch=(self.icache_v2 or self.p2_compact_patch),
+                            warp_row_lo=warp_idx << Int32(5),
+                            warp_rows=32,
                         )
                     else:
                         for nt in cutlass.range_constexpr(n_fragments):

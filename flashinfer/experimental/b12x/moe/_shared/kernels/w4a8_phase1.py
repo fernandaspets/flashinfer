@@ -2583,6 +2583,11 @@ class W4A8MaterializedPhase1Kernel:
                                         up_scale_words,
                                         branchless=self.csf_inline_branchless,
                                         compact_patch=self.icache_v2,
+                                        warp_row_lo=(
+                                            (output_tile & Int32(1)) << Int32(6)
+                                        )
+                                        + (warp_n << Int32(4)),
+                                        warp_rows=16,
                                     )
                                 else:
                                     up_bounds_cur = gate_bounds_smem + Int32(
@@ -2606,6 +2611,8 @@ class W4A8MaterializedPhase1Kernel:
                                         hoist_bounds=True,
                                         branchless=self.csf_inline_branchless,
                                         compact_patch=self.icache_v2,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                                     self.csf_reader.decode_compact_1bit_words(
                                         w13_sfb_rp.iterator,
@@ -2624,6 +2631,8 @@ class W4A8MaterializedPhase1Kernel:
                                         hoist_bounds=True,
                                         branchless=self.csf_inline_branchless,
                                         compact_patch=self.icache_v2,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                             else:
                                 for nt in cutlass.range_constexpr(n_fragments):
@@ -3458,6 +3467,11 @@ class W4A8MaterializedPhase1Kernel:
                                         up_scale_words,
                                         branchless=self.csf_inline_branchless,
                                         compact_patch=self.icache_v2,
+                                        warp_row_lo=(
+                                            (output_tile & Int32(1)) << Int32(6)
+                                        )
+                                        + (warp_n << Int32(4)),
+                                        warp_rows=16,
                                     )
                                 elif cutlass.const_expr(transpose_grouped):
                                     up_bounds_cur = gate_bounds_smem + Int32(
@@ -3481,6 +3495,8 @@ class W4A8MaterializedPhase1Kernel:
                                         else None,
                                         base_byte_offset=0,
                                         hoist_bounds=False,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                                     self.csf_reader.decode_compact_1bit_words(
                                         w13_sfb_rp.iterator,
@@ -3497,6 +3513,8 @@ class W4A8MaterializedPhase1Kernel:
                                         else None,
                                         base_byte_offset=2,
                                         hoist_bounds=False,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                                 else:
                                     up_bounds_cur = gate_bounds_smem + Int32(
@@ -3519,6 +3537,8 @@ class W4A8MaterializedPhase1Kernel:
                                         aligned_v4_codes=True,
                                         hoist_bounds=self.tile_m != 16,
                                         branchless=self.csf_inline_branchless,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                                     self.csf_reader.decode_compact_1bit_words(
                                         w13_sfb_rp.iterator,
@@ -3536,6 +3556,8 @@ class W4A8MaterializedPhase1Kernel:
                                         aligned_v4_codes=True,
                                         hoist_bounds=self.tile_m != 16,
                                         branchless=self.csf_inline_branchless,
+                                        warp_row_lo=warp_n << Int32(5),
+                                        warp_rows=32,
                                     )
                             else:
                                 # One native K128 word serves both K64 pipeline epochs.
