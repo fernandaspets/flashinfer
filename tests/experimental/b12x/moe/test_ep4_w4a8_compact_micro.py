@@ -603,3 +603,106 @@ def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
             )
     assert torch.equal(outputs["csf_ext_div4"], outputs["native"])
     assert torch.equal(outputs["csf_inl_div4"], outputs["native"])
+
+
+def test_ep4_prequantized_sm120_m128_crossover_and_m16_pruning():
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # Prequantized DP-EP wide-intermediate (N=2304, E=96, K=6): M128 starts at M=512 (32 * E).
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=256, prequantized_input=True), rtx
+        ).dynamic_tile_m
+        == 64
+    )
+    for tokens in (512, 1024, 2048, 12288):
+        cfg = _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=tokens, prequantized_input=True), rtx
+        )
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 128
+
+    # Broader expert counts (E=32/64/128) require both per-expert density (32 * E)
+    # and an intermediate-size-dependent total routed-row floor:
+    # - I == 1024 (< 1536) requires >= 3072 routed rows so small-M shapes
+    #   (E=32 M=256..384, E=64 M=256..416) stay on M64.
+    # - I >= 1536 (1536/2048/2304) uses >= 2048 routed rows so M=342..511
+    #   (rr=2052..3066) capture M128 gains while M=256 (rr=1536) stays on M64.
+    q_e32_256 = replace(
+        _ep4_query(num_tokens=256, intermediate_size=1024, prequantized_input=True),
+        num_experts=32,
+        routed_rows=256 * 6,
+    )
+    assert _heuristic_moe_decode_config(q_e32_256, rtx).dynamic_tile_m == 64
+    q_e32_384_i1024 = replace(q_e32_256, num_tokens=384, routed_rows=384 * 6)
+    assert _heuristic_moe_decode_config(q_e32_384_i1024, rtx).dynamic_tile_m == 64
+    q_e32_512 = replace(q_e32_256, num_tokens=512, routed_rows=512 * 6)
+    assert _heuristic_moe_decode_config(q_e32_512, rtx).dynamic_tile_m == 128
+
+    for inter in (1536, 2048, 2304):
+        q_e64_256 = replace(
+            _ep4_query(
+                num_tokens=256, intermediate_size=inter, prequantized_input=True
+            ),
+            num_experts=64,
+            routed_rows=256 * 6,
+        )
+        assert _heuristic_moe_decode_config(q_e64_256, rtx).dynamic_tile_m == 64
+        q_e64_342 = replace(q_e64_256, num_tokens=342, routed_rows=342 * 6)
+        assert _heuristic_moe_decode_config(q_e64_342, rtx).dynamic_tile_m == 128
+        q_e32_342 = replace(q_e64_342, num_experts=32)
+        assert _heuristic_moe_decode_config(q_e32_342, rtx).dynamic_tile_m == 128
+
+    q_e64_384_i1024 = replace(
+        _ep4_query(num_tokens=384, intermediate_size=1024, prequantized_input=True),
+        num_experts=64,
+        routed_rows=384 * 6,
+    )
+    assert _heuristic_moe_decode_config(q_e64_384_i1024, rtx).dynamic_tile_m == 64
+    q_e64_512_i1024 = replace(q_e64_384_i1024, num_tokens=512, routed_rows=512 * 6)
+    assert _heuristic_moe_decode_config(q_e64_512_i1024, rtx).dynamic_tile_m == 128
+
+    q_e128_512 = replace(
+        _ep4_query(num_tokens=512, intermediate_size=2048, prequantized_input=True),
+        num_experts=128,
+        routed_rows=512 * 6,
+    )
+    assert _heuristic_moe_decode_config(q_e128_512, rtx).dynamic_tile_m == 64
+    q_e128_1024 = replace(q_e128_512, num_tokens=1024, routed_rows=1024 * 6)
+    assert _heuristic_moe_decode_config(q_e128_1024, rtx).dynamic_tile_m == 128
+
+    # Non-prequantized BF16 keeps the > 64 * E threshold (M=1024 -> 64, M=2048 -> 128).
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=1024, prequantized_input=False), rtx
+        ).dynamic_tile_m
+        == 64
+    )
+    assert (
+        _heuristic_moe_decode_config(
+            _ep4_query(num_tokens=2048, prequantized_input=False), rtx
+        ).dynamic_tile_m
+        == 128
+    )
+
+    # Standard tuning prunes dynamic_tile_m=16 on SM120 wide-intermediate prequantized EP4
+    # for M >= 128 (including large hetero-receive envelopes), while audit still exposes it.
+    for tokens in (128, 512, 12288):
+        q_std = _ep4_query(
+            num_tokens=tokens, prequantized_input=True, deterministic_output=False
+        )
+        std_tiles = {
+            c.dynamic_tile_m
+            for _, c in contract_for_query(q_std).choices(q_std, rtx)
+            if c.backend == "dynamic"
+        }
+        assert 16 not in std_tiles
+        assert {64, 128}.issubset(std_tiles)
+
+        q_audit = replace(q_std, autotune_effort="audit")
+        audit_tiles = {
+            c.dynamic_tile_m
+            for _, c in contract_for_query(q_audit).choices(q_audit, rtx)
+            if c.backend == "dynamic"
+        }
+        assert 16 in audit_tiles

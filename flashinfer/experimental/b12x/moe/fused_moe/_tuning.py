@@ -1959,6 +1959,20 @@ def _tuning_parameters(query, device):
                 )
                 and p["backend"] == "micro"
             ),
+            # On SM120 wide-intermediate prequantized EP4 (N >= 1024, e.g. 2304),
+            # dynamic_tile_m=16 loses to M64/M128 across M=64..12288 on both
+            # uniform and Zipf routing and must not be locked into large
+            # hetero-receive envelopes.
+            lambda p: not (
+                compact_micro
+                and device.compute_capability == (12, 0)
+                and launch_query.prequantized_input
+                and launch_query.intermediate_size >= 1024
+                and launch_query.intermediate_size % 128 == 0
+                and launch_query.num_tokens >= 128
+                and p["backend"] == "dynamic"
+                and p["dynamic_tile_m"] == 16
+            ),
             # External multi-CTA Triton route planning loses to the internal
             # planner at M>=4096 due to launch overhead and unsorted scatter,
             # except on SM120 inline-CSF where _heuristic_moe_decode_config
@@ -2258,7 +2272,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=89,
+    candidate_contract_version=90,
     knobs=(
         Knob(
             name="backend",

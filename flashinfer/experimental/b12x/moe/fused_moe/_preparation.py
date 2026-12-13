@@ -3391,6 +3391,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                         "num_topk": int(plan.num_topk),
                         "full_route_plan": full_route_plan,
                         "store_pair_idx": bool(det or raw_routes),
+                        "live_tokens_v1": True,
                     }
                 )
         return tuple(payloads)
@@ -3431,8 +3432,21 @@ def compile_dynamic_route_plan(payload, ordinal):
         full_route_plan = bool(payload["full_route_plan"])
         store_pair_idx = bool(payload["store_pair_idx"])
         rows = _impl._DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+        max_tokens = max(1, rows // max(1, num_topk))
         compiled = []
         with torch.cuda.device(ordinal):
+            if full_route_plan and not store_pair_idx:
+                compiled.append(
+                    _impl._prequant_zero_scatter_live_kernel.warmup(
+                        MockTensor(torch.int64, (max_tokens * 640,)),
+                        MockTensor(torch.int32, (1,)),
+                        max_tokens,
+                        640,
+                        BLOCK_I64=1024,
+                        num_warps=4,
+                        grid=(1,),
+                    )
+                )
             compiled.append(
                 _impl._prequant_route_init_zero_kernel.warmup(
                     MockTensor(torch.int32, (num_experts,)),
@@ -3453,7 +3467,11 @@ def compile_dynamic_route_plan(payload, ordinal):
                     MockTensor(ids_dtype, (rows,)),
                     MockTensor(torch.int32, (num_experts,)),
                     rows,
+                    MockTensor(torch.int32, (1,)),
+                    1,
+                    max_tokens,
                     NUM_EXPERTS=num_experts,
+                    NUM_TOPK=num_topk,
                     BLOCK_ROUTES=_impl._PREQUANT_ROUTE_HIST_BLOCK,
                     num_warps=4,
                     grid=(1,),
@@ -3484,6 +3502,9 @@ def compile_dynamic_route_plan(payload, ordinal):
                         MockTensor(torch.int32, (rows,)),
                         rows,
                         5,
+                        MockTensor(torch.int32, (1,)),
+                        1,
+                        max_tokens,
                         NUM_EXPERTS=num_experts,
                         NUM_TOPK=num_topk,
                         TILE_M=tile_m,

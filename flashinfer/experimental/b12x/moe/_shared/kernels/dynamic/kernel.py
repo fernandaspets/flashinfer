@@ -9,6 +9,7 @@ from cutlass.cutlass_dsl import Int64
 from b12x._lib.quant.csf_inline import Nvfp4CsfStageReader
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
+from b12x.moe._shared.kernels.prequant_route_cute import PrequantRoutePlanCute
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -1068,6 +1069,30 @@ class MoEDynamicKernelBackend:
             and self.w4a8_split_materialized
             and not self.direct_routing
             and not self.w4a8_trellis
+        )
+        self.internal_prequant_fast_route = bool(
+            not self.external_route_plan
+            and self.prequantized_input
+            and self.w4a8_split_materialized
+            and not self.direct_routing
+            and not self.w4a8_trellis
+            and self.split_phase_launch == 0
+        )
+        self.prequant_route_planner = (
+            PrequantRoutePlanCute(
+                tile_m=mma_tiler_mn[0],
+                num_topk=self.num_topk,
+                store_pair_idx=bool(deterministic_output or raw_routes),
+                zero_scatter=bool(
+                    not deterministic_output
+                    and not raw_routes
+                    and not self.skip_zero_scatter
+                ),
+                use_pdl=self.w4a8_pdl,
+                sort_experts_desc=bool(mma_tiler_mn[0] == 128),
+            )
+            if self.internal_prequant_fast_route
+            else None
         )
         if self.prequantized_input and not (
             self.is_w4a8
@@ -2531,6 +2556,8 @@ class MoEDynamicKernelBackend:
         skip_zero_scatter: cutlass.Int32 | None = None,
         a_row_stride_bytes: cutlass.Int32 | None = None,
         sfa_row_stride_bytes: cutlass.Int32 | None = None,
+        live_tokens: cute.Tensor | None = None,  # [1] int32 optional device live count
+        has_live_tokens: cutlass.Int32 = Int32(0),
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -2609,7 +2636,9 @@ class MoEDynamicKernelBackend:
                     self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
         if cutlass.const_expr(
-            not self.external_full_route_plan and self.split_phase_launch != 2
+            not self.external_full_route_plan
+            and not self.internal_prequant_fast_route
+            and self.split_phase_launch != 2
         ):
             sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
                 packed_a.shape, self.sf_vec_size
@@ -2856,7 +2885,26 @@ class MoEDynamicKernelBackend:
                 # frontend cannot deadlock them when no explicit reserve_sms was supplied.
                 if max_active_clusters > Int32(8):
                     frontend_clusters = max_active_clusters - Int32(8)
-        if cutlass.const_expr(
+        if cutlass.const_expr(self.internal_prequant_fast_route):
+            self.prequant_route_planner(
+                topk_ids,
+                topk_weights,
+                row_counts,
+                expert_write_rows,
+                expert_tile_base,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                scatter_output,
+                task_head,
+                producers_done_count,
+                gate_tile_cnt,
+                stream,
+                live_tokens,
+                has_live_tokens,
+            )
+        elif cutlass.const_expr(
             not self.external_full_route_plan and self.split_phase_launch != 2
         ):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
