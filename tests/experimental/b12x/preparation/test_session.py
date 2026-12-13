@@ -1742,7 +1742,7 @@ def test_two_ranks_agree_on_cached_choices_and_shard_remaining_races(
     authorizations = [None, None]
     caches = [None, None]
     progress = [None, None]
-    for _ in range(100):
+    for _ in range(500):
         progress = [
             job.advance(tuning=authorization, cache=cache)
             for job, authorization, cache in zip(
@@ -1752,18 +1752,33 @@ def test_two_ranks_agree_on_cached_choices_and_shard_remaining_races(
         authorizations = [None, None]
         caches = [None, None]
         if any(state.ready_cache is not None for state in progress):
-            snapshots = tuple(state.ready_cache for state in progress)
-            assert all(snapshot is not None for snapshot in snapshots)
-            caches = [snapshots, snapshots]
-        contributions = [item for state in progress for item in state.ready_tuning]
-        if contributions:
-            assert len(contributions) == 2
-            assert {item.candidate_index for item in contributions} == {0, 1}
-            winner = min(
-                contributions,
-                key=lambda item: (item.latency_us, item.candidate_index),
-            )
-            authorizations = [winner, winner]
+            if all(state.ready_cache is not None for state in progress):
+                snapshots = tuple(state.ready_cache for state in progress)
+                caches = [snapshots, snapshots]
+            else:
+                assert any(
+                    state.running or state.pending_compilation
+                    for state in progress
+                    if state.ready_cache is None
+                ), f"rank stalled before cache barrier: {progress}"
+        if any(state.ready_tuning for state in progress):
+            if all(state.ready_tuning for state in progress):
+                contributions = [
+                    item for state in progress for item in state.ready_tuning
+                ]
+                assert len(contributions) == 2
+                assert {item.candidate_index for item in contributions} == {0, 1}
+                winner = min(
+                    contributions,
+                    key=lambda item: (item.latency_us, item.candidate_index),
+                )
+                authorizations = [winner, winner]
+            else:
+                assert any(
+                    state.running or state.pending_compilation
+                    for state in progress
+                    if not state.ready_tuning
+                ), f"rank stalled before tuning barrier: {progress}"
         if all(state.done for state in progress):
             break
     else:

@@ -144,7 +144,7 @@ def test_compilation_and_materialization_preserve_the_selected_owner(
     state = plan._materialize(SimpleNamespace(config=config), DEVICE)
     gc.collect()
     assert state.runtime is owner
-    assert state.query.call == payload["call"]
+    assert state.query.call.to_dict() == payload["call"]
     assert state.launcher() is launcher
 
 

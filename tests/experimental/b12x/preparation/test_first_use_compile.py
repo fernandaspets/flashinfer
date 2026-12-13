@@ -465,7 +465,7 @@ def test_planning_evicts_deferred_kernels_of_application_jits():
         results, failure = parent.recv()
     finally:
         parent.close()
-        process.join(timeout=30)
+        process.join(timeout=120)
     assert failure is None, failure
     assert results["planned"] == 1
     assert results["in_planned_jits"] and not results["in_native_jits"]

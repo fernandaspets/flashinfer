@@ -23,6 +23,7 @@ from ._tuning import (
     pairwise_device,
     PcieQuery,
     TUNING as NATIVE,
+    strip_capacity_metadata,
 )
 
 
@@ -206,19 +207,6 @@ def _configs(query, device=None):
                     )
             continue
         trimmed_wide = _is_trimmed_wide_plain(call)
-        if name in _PAYLOAD_READY_TRANSPORTS:
-            from .pcie_oneshot import _MAX_BLOCKS
-
-            pr_max = (
-                _MAX_BLOCKS
-                if trimmed_wide
-                else _payload_ready_max_blocks(name, payload["setup"])
-            )
-            yield CollectiveConfig(
-                implementation=name, threads=threads, blocks=min(blocks, pr_max)
-            )
-        else:
-            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
         if (
             query.world_size in (2, 3, 4, 6, 8, 10)
             and query.operation == "all_reduce"
@@ -245,19 +233,25 @@ def _configs(query, device=None):
                 )
             if max_blocks not in base_grids:
                 base_grids = (*base_grids, max_blocks)
-            units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+            # Keep the plain all-reduce grid ladder size-independent so nearby
+            # payload sizes share a collective tuning bucket instead of splitting
+            # into singleton buckets on exact ceil(units / threads) counts.
+            default_config = CollectiveConfig(
+                implementation=name,
+                threads=threads,
+                blocks=min(blocks, max_blocks)
+                if name in _PAYLOAD_READY_TRANSPORTS
+                else blocks,
+            )
+            if query.default == default_config:
+                yield default_config
             for count_threads in (32, 64, 128, 256, 512):
-                derived = min(max_blocks, max(1, -(-units // count_threads)))
-                grids = (
-                    (*base_grids, derived)
-                    if (not trimmed_wide or derived >= _TRIMMED_WIDE_MIN_BLOCKS)
-                    else base_grids
-                )
-                for count_blocks in dict.fromkeys(grids):
+                for count_blocks in base_grids:
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name == "dcp_word":
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             from math import prod
             from ._word_exchange import MAX_BLOCKS as _WORD_MAX_BLOCKS
 
@@ -283,27 +277,18 @@ def _configs(query, device=None):
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name in TWOSHOT_ALTERNATIVES:
-            from math import prod
-
-            packs = prod(call["shape"]) // 8
-            shard = -(-packs // query.world_size)
+            default_config = CollectiveConfig(
+                implementation=name, threads=threads, blocks=blocks
+            )
+            if query.default == default_config:
+                yield default_config
             for count_threads in (32, 64, 128, 256, 512):
-                for count in dict.fromkeys(
-                    (
-                        1,
-                        2,
-                        4,
-                        8,
-                        16,
-                        32,
-                        64,
-                        min(64, max(1, -(-shard // count_threads))),
-                    )
-                ):
+                for count in (1, 2, 4, 8, 16, 32, 64):
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count
                     )
         elif name == "dcp":
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             setup = payload["setup"]
             thread_values = (
                 (threads,)
@@ -320,6 +305,8 @@ def _configs(query, device=None):
                     yield CollectiveConfig(
                         implementation=name, threads=threads, blocks=count
                     )
+        else:
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
 
 
 def _efficient_plain_grid(query, value):
@@ -622,15 +609,10 @@ def _bucket(query):
             topology=payload["topology"],
             dtype=call["dtype"],
             stage_input=call.get("stage_input"),
-            remote_push_region_packs=call.get("remote_push_region_packs"),
-            payload_ready_region_packs=call.get("payload_ready_region_packs"),
-            eager_buffer_bytes=setup.get("eager_buffer_bytes"),
             eager_storage_shards=setup.get("eager_storage_shards"),
             registered=setup.get("registered"),
             shard_storage={
-                field: setup[field]
-                for field in ("max_rows", "pack_stride", "slot_bytes", "slots")
-                if field in setup
+                field: setup[field] for field in ("slots",) if field in setup
             },
         )
         if call.get("has_addend", False):
@@ -658,6 +640,28 @@ def _bucket(query):
     return _grid_bucket(size, dict(version=2, **identity))
 
 
+def _encode_collective_query(q):
+    alternatives = {}
+    for name, payload in q.alternatives.items():
+        native = (
+            payload.to_dict() if isinstance(payload, FrozenMapping) else dict(payload)
+        )
+        call, setup = strip_capacity_metadata(
+            native["surface"], native["call"], native["setup"]
+        )
+        native["call"] = call
+        native["setup"] = setup
+        alternatives[name] = native
+    return dict(
+        operation=q.operation,
+        world_size=q.world_size,
+        rank=q.rank,
+        alternatives=alternatives,
+        default=asdict(q.default),
+        inplace=q.inplace,
+    )
+
+
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
@@ -669,14 +673,7 @@ TUNING = TuningContract(
     config_fields=frozenset(
         ("implementation", "threads", "blocks", "submode", "active_blocks")
     ),
-    encode_query=lambda q: dict(
-        operation=q.operation,
-        world_size=q.world_size,
-        rank=q.rank,
-        alternatives=q.alternatives,
-        default=asdict(q.default),
-        inplace=q.inplace,
-    ),
+    encode_query=_encode_collective_query,
     encode_config=asdict,
     decode_config=lambda value: CollectiveConfig(**value),
     validate_query=_validate_query,
@@ -710,7 +707,14 @@ def plan(
         rank=first.rank,
         alternatives=FrozenMapping(
             {
-                name: NATIVE.encode_query(q)
+                name: {
+                    "surface": q.surface,
+                    "world_size": q.world_size,
+                    "rank": q.rank,
+                    "topology": q.topology,
+                    "call": q.call,
+                    "setup": q.setup,
+                }
                 for name, (q, runtime) in alternatives.items()
             }
         ),

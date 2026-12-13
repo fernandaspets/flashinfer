@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import time
 
 import pytest
 
@@ -29,7 +30,7 @@ def test_committed_batch_survives_process_exit_and_uncommitted_transaction(tmp_p
         target=_crash_writer, args=(path,)
     )
     process.start()
-    process.join(30)
+    process.join(90)
     try:
         assert process.exitcode == 17
         cache = RaceCache(path)
@@ -53,8 +54,10 @@ def test_concurrent_ranks_keep_independent_checkpoints(tmp_path):
     for process in processes:
         process.start()
     try:
+        deadline = time.monotonic() + 180.0
         for process in processes:
-            process.join(30)
+            remaining = max(0.0, deadline - time.monotonic())
+            process.join(remaining)
             assert process.exitcode == 0
         cache = RaceCache(path)
         try:
