@@ -54,6 +54,9 @@ def _make_stub_runtime(*, rank: int, world_size: int = 4, use_memop: bool = True
         def dma_wait_flag(self, flag_ptr: int, counter_ptr: int) -> None:
             events.append(("dma_wait_flag", active_stream[0], flag_ptr))
 
+        def dma_wait_prev_flag(self, flag_ptr: int, counter_ptr: int) -> None:
+            events.append(("dma_wait_prev_flag", active_stream[0], flag_ptr))
+
         def dma_memop_wait_reset(self, flag_ptrs) -> None:
             events.append(("dma_memop_wait_reset", active_stream[0], tuple(flag_ptrs)))
 
@@ -137,7 +140,10 @@ def test_memop_ring_rs_zero_sm_sync_and_dma_add(monkeypatch, rank: int) -> None:
     runtime._run_prepared_reduce_scatter(inp, out=out, state=state)
 
     # Zero SM spin kernels, zero flag_stream entries, zero copied[] events.
-    assert not any(ev[0] in ("dma_set_flag", "dma_wait_flag") for ev in events)
+    assert not any(
+        ev[0] in ("dma_set_flag", "dma_wait_flag", "dma_wait_prev_flag")
+        for ev in events
+    )
     assert not any(ev[0] == "enter" and ev[1] == "flag" for ev in events)
     assert not any(
         ev[0] == "record" and str(ev[1]).startswith("copied_") for ev in events
@@ -215,7 +221,10 @@ def test_memop_sym_ag_and_rs_all_peer_tp4_done_barrier(monkeypatch) -> None:
             out = torch.empty_like(inp)
             runtime._run_prepared(inp, out=out, state=state)
 
-        assert not any(ev[0] in ("dma_set_flag", "dma_wait_flag") for ev in events)
+        assert not any(
+            ev[0] in ("dma_set_flag", "dma_wait_flag", "dma_wait_prev_flag")
+            for ev in events
+        )
         assert not any(ev[0] == "enter" and ev[1] == "flag" for ev in events)
         const_one_ptr = runtime._const_one.data_ptr()
         done_copies = [
@@ -248,6 +257,7 @@ def test_legacy_ring_rs_uses_sm_flags(monkeypatch) -> None:
 
     assert any(ev[0] == "dma_set_flag" for ev in events)
     assert any(ev[0] == "dma_wait_flag" for ev in events)
+    assert any(ev[0] == "dma_wait_prev_flag" for ev in events)
     assert not any(ev[0] == "dma_memop_wait_reset" for ev in events)
     assert not any(ev[0] == "dma_memop_barrier_sys" for ev in events)
 

@@ -456,6 +456,7 @@ def test_reduce_scatter_ring_records_caller_p2p_done_event(
         dma_copy=lambda *_args: None,
         dma_set_flag=lambda *_args: None,
         dma_wait_flag=lambda *_args: None,
+        dma_wait_prev_flag=lambda *_args: None,
         dma_add=lambda *_args: None,
     )
     _, state = _stub_prepared_plan(runtime)
