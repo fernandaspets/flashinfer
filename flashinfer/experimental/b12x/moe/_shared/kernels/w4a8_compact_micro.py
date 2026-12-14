@@ -243,6 +243,8 @@ class _DirectW4A8CompactLaunch:
         self.split_k_partials_floats = max(1, partials_bytes // 4)
         self.split_k_arrive_len = max(1, max_base_tasks)
         self.n64_tail = self.n % 128 == 64
+        # Default fallback assumes SiLU geometry (_uses_w4a8_n64_repack(n, "silu"));
+        # non-SiLU callers must pass n64_repacked explicitly.
         self.n64_repacked = (
             (self.n64_tail or (self.n > 1024 and self.n % 128 == 0))
             if n64_repacked is None
@@ -670,7 +672,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            51,
+            52,
             (
                 max_tokens,
                 num_topk,
@@ -691,6 +693,7 @@ def _compiled_direct_w4a8_compact_cached(
                 bool(launch.use_pdl),
                 bool(launch.fc1_split_k),
                 sm_count,
+                bool(launch.n64_repacked),
             ),
         ),
     )
@@ -736,6 +739,7 @@ def _compiled_direct_w4a8_compact(
     resolved_sms = (
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
+    # Fallback assumes SiLU geometry; non-SiLU callers pass n64_repacked explicitly.
     resolved_n64_repacked = (
         bool(n % 128 == 64 or (n > 1024 and n % 128 == 0))
         if n64_repacked is None

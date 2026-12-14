@@ -1532,26 +1532,28 @@ def _csf_default_config(query, config, device):
                 )
             else:
                 use_inline = bool(
-                    _csf_inline_eligible(query, config)
+                    not prefill_full_inline_suppressed
+                    and _csf_inline_eligible(query, config)
                     and config.dynamic_tile_m == 64
                     and query.routed_rows <= 32 * query.num_experts
                 )
-            return replace(config, csf_inline_scales=use_inline)
-        result = replace(
-            config,
-            csf_inline_scales=bool(
-                not prefill_full_inline_suppressed
-                and _csf_inline_eligible(query, config)
-                and (
-                    config.backend == "micro"
-                    or (
-                        config.dynamic_tile_m is not None
-                        and query.routed_rows
-                        <= config.dynamic_tile_m * query.num_experts
+            result = replace(config, csf_inline_scales=use_inline)
+        else:
+            result = replace(
+                config,
+                csf_inline_scales=bool(
+                    not prefill_full_inline_suppressed
+                    and _csf_inline_eligible(query, config)
+                    and (
+                        config.backend == "micro"
+                        or (
+                            config.dynamic_tile_m is not None
+                            and query.routed_rows
+                            <= config.dynamic_tile_m * query.num_experts
+                        )
                     )
-                )
-            ),
-        )
+                ),
+            )
         if (
             not result.csf_inline_scales
             and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
@@ -2715,13 +2717,13 @@ TUNING = TuningContract(
 
 _EP_LOCAL_TUNING = replace(
     TUNING,
-    query_schema_version=34,
+    query_schema_version=TUNING.query_schema_version + 1,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
 )
 
 
 def contract_for_query(query: MoeDecodeQuery) -> TuningContract:
-    """Preserve schema v33 cache keys when ep_local_world_size == 1."""
+    """Preserve base TUNING schema cache keys when ep_local_world_size == 1."""
     return (
         _EP_LOCAL_TUNING
         if _is_ep_world_size(getattr(query, "ep_local_world_size", 1))

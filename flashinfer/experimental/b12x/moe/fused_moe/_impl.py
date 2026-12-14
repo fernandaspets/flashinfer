@@ -4189,18 +4189,20 @@ def _w4a8_mx_micro_preferred(
             _COALESCED_MAX_PAIRS,
         )
 
-        if (
+        is_sm120_ep4_compact = (
+            capability == (12, 0)
+            and query.intermediate_size > 1024
+            and query.intermediate_size % 128 == 0
+        )
+        exceeds_cap = (
             _ep4_compact_micro_exceeds_cap(query, capability)
-            or (
+            if is_sm120_ep4_compact
+            else (
                 query.num_tokens > compact_max_tokens
-                and not (
-                    capability == (12, 0)
-                    and query.intermediate_size > 1024
-                    and query.intermediate_size % 128 == 0
-                )
+                or query.routed_rows > _COALESCED_MAX_PAIRS
             )
-            or query.routed_rows > _COALESCED_MAX_PAIRS
-        ):
+        )
+        if exceeds_cap:
             # No-tune heuristic: coalesced compact decode stays on the micro
             # kernel through 64 tokens (TP4) / min(32 * ep_local_w, 170) tokens
             # (EP4 wide-N on SM120, capping dense W=1 at 32 to avoid skewed
@@ -4609,6 +4611,9 @@ def _heuristic_moe_decode_config(
                         and query.routed_rows >= 48 * query.num_experts
                     )
                     or (
+                        # Non-SM121 wide-SITU M128 promotion intentionally keeps >= 1024
+                        # (guarded by != (12, 1) below), whereas SiLU N64 repack uses > 1024
+                        # for SM121 I=1024 fused-M32 compatibility.
                         query.intermediate_size >= 1024
                         and query.intermediate_size % 128 == 0
                         and query.hidden_size % 256 == 0
@@ -17987,7 +17992,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=1,
-                route_divisor=binding.ep_local_world_size,
+                route_divisor=getattr(binding, "ep_local_world_size", 1),
             )
         elif binding.skip_w1_csf_decode:
             experts.nvfp4_csf.decode(
@@ -17997,7 +18002,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=2,
-                route_divisor=binding.ep_local_world_size,
+                route_divisor=getattr(binding, "ep_local_world_size", 1),
             )
         else:
             experts.nvfp4_csf.decode(
@@ -18013,7 +18018,7 @@ def b12x_moe_fp4(
                 if binding.csf_route_pack
                 else None,
                 expert_map=binding.route_expert_map,
-                route_divisor=binding.ep_local_world_size,
+                route_divisor=getattr(binding, "ep_local_world_size", 1),
             )
             routes_packed = binding.csf_route_pack
     workspace = None

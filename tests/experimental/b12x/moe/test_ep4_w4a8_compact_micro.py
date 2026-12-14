@@ -290,7 +290,9 @@ def test_sm120_prequantized_csf_prefill_m4096_eligible_and_off_effort(
 
 
 @pytest.mark.parametrize("intermediate_size", (1152, 2304))
-def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size):
+def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(
+    intermediate_size, monkeypatch
+):
     """SM120 coalesced compact micro with wide N, csf_inline_scales=True, and default PDL compiles and matches native dense scales."""
     import torch
 
@@ -300,6 +302,8 @@ def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size)
     from b12x.preparation import PreparationSession, PreparedCall, detect_device
     from tests.experimental.b12x.conftest import require_b12x
 
+    monkeypatch.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     device = require_b12x()
     assert w4a8_compact_pdl_enabled(device)
 
@@ -437,10 +441,77 @@ def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size)
     assert torch.equal(outputs["csf_inl"], outputs["native"])
 
 
-def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
-    """SM120 GPU parity for ep_local_world_size=4 (route_divisor=4) with masked -1 routes across external CSF, inline CSF, and native dense scales."""
+def test_compact_micro_compile_spec_includes_n64_repacked_and_version_52(monkeypatch):
+    """KernelCompileSpec for moe.w4a8.compact_micro separates n64_repacked=False vs True."""
     import torch
 
+    from b12x.moe._shared.kernels import w4a8_compact_micro as mod
+
+    recorded: list[object] = []
+    monkeypatch.setattr(
+        mod, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mod, "make_ptr", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda _launch, *a, compile_spec=None, **kw: (
+            recorded.append(compile_spec) or compile_spec
+        ),
+    )
+    mod._compiled_direct_w4a8_compact_cached.cache_clear()
+    try:
+        for flag in (False, True):
+            mod._compiled_direct_w4a8_compact(
+                0,
+                32,
+                6,
+                2048,
+                2304,
+                32,
+                torch.int32,
+                1,
+                1,
+                None,
+                False,
+                use_pdl=False,
+                sm_count=170,
+                n64_repacked=flag,
+            )
+        assert len(recorded) == 2
+        assert recorded[0].version == 52
+        assert recorded[1].version == 52
+        assert recorded[0].hash_key != recorded[1].hash_key
+    finally:
+        mod._compiled_direct_w4a8_compact_cached.cache_clear()
+
+
+def test_sm120_ep4_wide_m_prefill_suppresses_full_inline_and_preserves_phase2_inline():
+    """High-E M>=3072 EP4 shapes respect prefill_full_inline_suppressed and keep csf_inline_phase2=True."""
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    q = replace(
+        _ep4_query(
+            num_tokens=3072,
+            intermediate_size=2304,
+            activation="silu",
+            csf_inline_scales=True,
+        ),
+        num_experts=640,
+        routed_rows=3072 * 6,
+    )
+    cfg = TUNING.default_config(q, rtx)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 64
+    assert cfg.csf_inline_scales is False
+    assert cfg.csf_inline_phase2 is True
+
+
+def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity(monkeypatch):
+    """SM120 GPU parity for ep_local_world_size=4 (route_divisor=4) exercising mode=2 ballot compaction."""
+    import torch
+
+    from b12x._lib.quant import nvfp4_csf as csf_mod
     from b12x.moe import fused_moe as moe
     from b12x.moe.fused_moe._csf_preparation import prepare_online_csf_weights
     from b12x.preparation import PreparationSession, PreparedCall, detect_device
@@ -448,7 +519,12 @@ def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
 
     device = require_b12x()
 
-    h, n, e, topk, tokens = 2048, 2304, 16, 6, 48
+    # Choose e=32, tokens=16, topk=6 so 64 <= ids.numel()=96 < 16*e=512:
+    # route_divisor=1 -> route_count=96 > 32 (bypasses ballot to gy=32), whereas
+    # route_divisor=4 -> route_count=24 <= 32 (selects mode=2 ballot gy=8 -> 15 < 32).
+    h, n, e, topk, tokens = 2048, 2304, 32, 6, 16
+    assert csf_mod._mode2_ballot_grid_y(e, tokens * topk) == e
+    assert 0 < csf_mod._mode2_ballot_grid_y(e, (tokens * topk + 3) // 4) < e
     g = torch.Generator(device=device).manual_seed(4994)
     w13 = torch.randint(
         0, 256, (e, 2 * n, h // 2), generator=g, device=device, dtype=torch.uint8
@@ -521,6 +597,27 @@ def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
     assert (ids == -1).any()
     assert (ids >= 0).any()
 
+    decode_calls: dict[str, list[tuple[int, int, int]]] = {}
+    orig_decode_pair = csf_mod.decode_nvfp4_csf_pair
+    orig_decoder_decode = csf_mod.Nvfp4CsfDecoder.decode
+    active_kind: list[str] = [""]
+    active_divisor: list[int] = [1]
+
+    def _spy_decoder_decode(self_dec, *args, route_divisor=1, **kwargs):
+        active_divisor[0] = int(route_divisor)
+        return orig_decoder_decode(
+            self_dec, *args, route_divisor=route_divisor, **kwargs
+        )
+
+    def _spy_decode_pair(*args, mode=0, mode2_grid_y=0, **kwargs):
+        decode_calls.setdefault(active_kind[0], []).append(
+            (active_divisor[0], int(mode), int(mode2_grid_y))
+        )
+        return orig_decode_pair(*args, mode=mode, mode2_grid_y=mode2_grid_y, **kwargs)
+
+    monkeypatch.setattr(csf_mod.Nvfp4CsfDecoder, "decode", _spy_decoder_decode)
+    monkeypatch.setattr(csf_mod, "decode_nvfp4_csf_pair", _spy_decode_pair)
+
     dev_id = detect_device(device).identity
     outputs = {}
     for kind, owner, inline in (
@@ -528,6 +625,7 @@ def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
         ("csf_ext_div4", csf, False),
         ("csf_inl_div4", csf, True),
     ):
+        active_kind[0] = kind
         plan = moe.plan_execution(
             experts=owner,
             capacity=moe.ExecutionCapacity(
@@ -586,10 +684,20 @@ def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
             if kind != "native":
                 for buf in scratch_scales:
                     buf.fill_(0x7F)
+            decode_calls[kind] = []
             moe.run(binding=binding)
             torch.cuda.synchronize()
             outputs[kind] = out.clone()
 
+    assert decode_calls["csf_ext_div4"], (
+        "csf_ext_div4 must invoke decode_nvfp4_csf_pair"
+    )
+    assert all(
+        div == 4 and mode == 2 and 0 < gy < e
+        for div, mode, gy in decode_calls["csf_ext_div4"]
+    ), (
+        f"expected route_divisor=4 mode=2 compacted ballot (<{e}), got {decode_calls['csf_ext_div4']}"
+    )
     assert torch.isfinite(outputs["csf_ext_div4"]).all()
     assert torch.isfinite(outputs["csf_inl_div4"]).all()
     assert torch.count_nonzero(outputs["native"]) > 0

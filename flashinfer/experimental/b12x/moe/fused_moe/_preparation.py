@@ -2481,8 +2481,9 @@ class _FusedMoeState:
                 route_pack.max_route_blocks,
             ):
                 binding = replace(binding, csf_route_pack=True)
-        if self.ep_local_world_size > 1:
-            binding = replace(binding, ep_local_world_size=self.ep_local_world_size)
+        ep_local_w = getattr(self, "ep_local_world_size", 1)
+        if ep_local_w > 1:
+            binding = replace(binding, ep_local_world_size=ep_local_w)
         return binding
 
     def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
@@ -3272,7 +3273,7 @@ def plan(
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
-                ep_local_world_size=query.ep_local_world_size,
+                ep_local_world_size=getattr(query, "ep_local_world_size", 1),
             )
 
         return Plan(
