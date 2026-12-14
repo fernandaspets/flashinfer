@@ -14,7 +14,36 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
-from .compressed_reference import DEEPSEEK_V41_SWA_RECORD_BYTES
+# Pure-Python DeepSeek-V4.1 record geometry constants (kept torch-free so
+# traits.py stays lightweight and does not pull compressed_reference.py into
+# MLA SourceDependencies compile fingerprints).
+DEEPSEEK_V41_HEAD_DIM = 512
+DEEPSEEK_V41_SWA_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM
+DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE = 32
+DEEPSEEK_V41_SWA_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_SWA_RECORD_BYTES = (
+    DEEPSEEK_V41_SWA_PAYLOAD_BYTES + DEEPSEEK_V41_SWA_SCALE_BYTES
+)
+DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM // 2
+DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE = 16
+DEEPSEEK_V41_INDEXED_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_INDEXED_RECORD_BYTES = (
+    DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES + DEEPSEEK_V41_INDEXED_SCALE_BYTES
+)
+
+
+def deepseek_v41_record_nbytes(cache_kind: str) -> int:
+    """Return the per-token byte record width for DeepSeek-V4.1 caches."""
+
+    if cache_kind == "swa":
+        return DEEPSEEK_V41_SWA_RECORD_BYTES
+    if cache_kind == "indexed":
+        return DEEPSEEK_V41_INDEXED_RECORD_BYTES
+    raise ValueError("cache_kind must be 'swa' or 'indexed'")
 
 
 KV_FP8_ROPE_ENV = "KV_FP8_ROPE"

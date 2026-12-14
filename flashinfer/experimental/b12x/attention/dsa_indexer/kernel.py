@@ -2070,6 +2070,20 @@ def _build_dsa_schedule_multi_row_kernel(
     )
 
 
+def _is_index_k_cache_16b_aligned(index_k_cache: torch.Tensor) -> bool:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) % 16 != 0:
+        return False
+    if isinstance(index_k_cache, FakeTensor) or getattr(
+        index_k_cache, "is_meta", False
+    ):
+        return (
+            int(index_k_cache.storage_offset()) * int(index_k_cache.element_size())
+        ) % 16 == 0
+    return int(index_k_cache.data_ptr()) % 16 == 0
+
+
 def _validate_index_k_cache_non_overlapping(index_k_cache: torch.Tensor) -> None:
     if index_k_cache.ndim != 2:
         raise ValueError(
@@ -2085,6 +2099,15 @@ def _validate_index_k_cache_non_overlapping(index_k_cache: torch.Tensor) -> None
         raise ValueError(
             "index_k_cache page stride must be at least page width "
             f"{int(index_k_cache.shape[1])}, got stride={index_k_cache.stride()}"
+        )
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) % 16 != 0:
+        raise ValueError(
+            "index_k_cache page stride must be 16-byte aligned for cp.async/TMA "
+            f"loads and FP32 scale views, got stride={index_k_cache.stride()}"
+        )
+    if not _is_index_k_cache_16b_aligned(index_k_cache):
+        raise ValueError(
+            "index_k_cache base storage must be 16-byte aligned for cp.async/TMA loads"
         )
 
 
@@ -2162,6 +2185,8 @@ def supports_paged_logits_kernel(
     if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
         index_k_cache.shape[1]
     ):
+        return False
+    if not _is_index_k_cache_16b_aligned(index_k_cache):
         return False
     if real_page_table.dtype != torch.int32 or seqlens_per_query.dtype != torch.int32:
         return False

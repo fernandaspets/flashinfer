@@ -2589,26 +2589,9 @@ def _to_cute(x, dtype, align=16, dynamic_layout=False):
 
 
 def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
-    # Contiguous cache can use the historical flat view. Packed vLLM cache views
-    # are non-contiguous tensors whose storage_offset points at this layer's
-    # payload inside a larger packed block. Do not reshape those: reshape would
-    # materialize a contiguous copy and lose the packed layout.
-    if cache.is_contiguous():
-        return cache.reshape(-1)
-    if cache.ndim < 2:
-        return cache
-    if not all(cache.shape):
-        return torch.as_strided(cache, size=(0,), stride=(1,))
+    from b12x.attention._shared.mla.kv_cache import cache_base_tensor
 
-    # Kernels compute raw byte offsets as block * stride_kv_block + in-page byte.
-    # Give Cute a 1-D view over the physical byte span for this layer so
-    # pointer+offset arithmetic stays raw-address based while preserving the
-    # original storage_offset. The explicit stride_kv_block argument still
-    # carries the packed block stride; this view only defines the base pointer.
-    span = 1
-    for size, stride in zip(cache.shape, cache.stride(), strict=True):
-        span += (int(size) - 1) * int(stride)
-    return torch.as_strided(cache, size=(span,), stride=(1,))
+    return cache_base_tensor(cache)
 
 
 def _cache_block_stride_bytes(
@@ -2627,7 +2610,6 @@ def _cache_block_stride_bytes(
         model_type=model_type,
         record_bytes=record_bytes,
         cache_kind=cache_kind,
-        default_glm_record_bytes=_GLM_KV_GMEM_STRIDE,
         stride_error_prefix="SM120 sparse MLA cache block stride",
     )
 

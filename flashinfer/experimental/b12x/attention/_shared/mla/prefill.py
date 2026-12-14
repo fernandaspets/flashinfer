@@ -23,7 +23,6 @@ DSV4 + GLM DECODE kernels are untouched and stay byte-identical.
 
 from __future__ import annotations
 
-import math
 import os
 from dataclasses import replace
 
@@ -63,7 +62,6 @@ def _cache_block_stride_bytes(
         model_type=model_type,
         record_bytes=record_bytes,
         cache_kind=cache_kind,
-        default_glm_record_bytes=_GLM_KV_GMEM_STRIDE,
         stride_error_prefix="SM120 sparse MLA cache block stride",
     )
 

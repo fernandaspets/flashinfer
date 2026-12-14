@@ -7961,7 +7961,7 @@ def run_h24_prefill(
             kv_cache,
             page_size=int(page_block_size),
             model_type=int(ModelType.DSV41),
-            record_bytes=528,
+            cache_kind="swa",
         )
     kv_flat = _cache_base_tensor(kv_cache)
     num_main_tiles = (topk + BI - 1) // BI
@@ -7979,7 +7979,7 @@ def run_h24_prefill(
                 extra_kv_cache,
                 page_size=pbs_extra,
                 model_type=int(ModelType.DSV41),
-                record_bytes=288,
+                cache_kind="indexed",
             )
         extra_kv_flat = _cache_base_tensor(extra_kv_cache)
         num_extra_tiles = (extra_topk + BI - 1) // BI

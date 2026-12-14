@@ -568,14 +568,9 @@ def _normalize_angles(
 
 
 def _cache_flat_view(cache: torch.Tensor) -> torch.Tensor:
-    if cache.is_contiguous():
-        return cache.reshape(-1)
-    if cache.ndim < 2:
-        return cache
-    span = 1
-    for size, stride in zip(cache.shape, cache.stride(), strict=True):
-        span += (int(size) - 1) * int(stride)
-    return torch.as_strided(cache, size=(span,), stride=(1,))
+    from .kv_cache import cache_base_tensor
+
+    return cache_base_tensor(cache)
 
 
 def _normalize_split_swa(
@@ -7200,7 +7195,7 @@ def run_h24_decode(
         swa_k_cache,
         page_size=int(swa_page_size),
         model_type=int(ModelType.DSV41),
-        record_bytes=528,
+        cache_kind="swa",
     )
     kv_flat = _cache_base_tensor(swa_k_cache)
     if has_extra:
@@ -7209,7 +7204,7 @@ def run_h24_decode(
             indexed_k_cache,
             page_size=pbs_extra,
             model_type=int(ModelType.DSV41),
-            record_bytes=288,
+            cache_kind="indexed",
         )
         extra_kv_flat = _cache_base_tensor(indexed_k_cache)
         extra_indices_t = indexed_indices.contiguous()

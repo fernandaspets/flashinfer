@@ -1897,3 +1897,261 @@ def test_fp8_dsa_interleaved_slab_parity_and_mismatched_stride_rejected() -> Non
         slab_sorted, _ = torch.sort(out_scr_slab, dim=-1, descending=True)
         ref_sorted, _ = torch.sort(out_scr_ref, dim=-1, descending=True)
         assert torch.equal(slab_sorted, ref_sorted)
+
+
+def test_traits_module_excludes_compressed_reference_from_source_closure() -> None:
+    """traits.py stays pure-Python and has no torch or compressed_reference imports."""
+    import ast
+    from pathlib import Path
+
+    import b12x
+
+    traits_path = (
+        Path(b12x.__file__).resolve().parent
+        / "attention"
+        / "_shared"
+        / "mla"
+        / "traits.py"
+    )
+    tree = ast.parse(traits_path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert not any("compressed_reference" in mod for mod in imported)
+    assert not any(mod == "torch" or mod.startswith("torch.") for mod in imported)
+
+
+def test_fp8_dsa_16byte_alignment_contracts() -> None:
+    """FP8 DSA stride and base alignment helpers reject unaligned stride(0) and data_ptr/storage_offset."""
+    # stride(0) % 4 != 0 (8449) and stride(0) % 16 != 0 (8456) must fail closed.
+    raw_odd = torch.zeros((4, _FP8_INDEX_PAGE_BYTES + 1), dtype=torch.uint8)
+    bad_stride_1 = raw_odd[:, :_FP8_INDEX_PAGE_BYTES]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        dsa_kernel._validate_index_k_cache_non_overlapping(bad_stride_1)
+
+    raw_8b = torch.zeros((4, _FP8_INDEX_PAGE_BYTES + 8), dtype=torch.uint8)
+    bad_stride_8 = raw_8b[:, :_FP8_INDEX_PAGE_BYTES]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        dsa_kernel._validate_index_k_cache_non_overlapping(bad_stride_8)
+
+    # Misaligned base storage_offset (offset=4) on 16B-aligned stride must fail closed.
+    raw_base = torch.zeros((4, _FP8_INDEX_PAGE_BYTES + 32), dtype=torch.uint8)
+    bad_base = raw_base[:, 4 : 4 + _FP8_INDEX_PAGE_BYTES]
+    assert bad_base.stride(0) % 16 == 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        dsa_kernel._validate_index_k_cache_non_overlapping(bad_base)
+
+    # Meta tensor alignment checks storage_offset * element_size % 16.
+    meta_slab = torch.empty(
+        (4, _FP8_INDEX_PAGE_BYTES + 32), dtype=torch.uint8, device="meta"
+    )
+    assert dsa_kernel._is_index_k_cache_16b_aligned(
+        meta_slab[:, 16 : 16 + _FP8_INDEX_PAGE_BYTES]
+    )
+    assert not dsa_kernel._is_index_k_cache_16b_aligned(
+        meta_slab[:, 4 : 4 + _FP8_INDEX_PAGE_BYTES]
+    )
+
+
+def test_bitmask_union_verify_mla_interleaved_slab_sm120_parity() -> None:
+    """bitmask_union_verify_mla preserves strided interleaved SWA + indexed slabs at 0-ULP parity."""
+    from b12x.attention._shared.mla.bitmask_union import bitmask_union_merge
+    from b12x.attention._shared.mla.bitmask_verify import bitmask_union_verify_mla
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+
+    device = _require_device()
+    gen = torch.Generator(device=device).manual_seed(49101)
+
+    b, w, h = 2, 4, 32
+    rows = b * w
+    swa_ps = 128
+    idx_ps = 64
+    n_swa_pages = 4
+    n_idx_pages = 8
+
+    # Build poisoned 2-plane SWA slab (use plane 1 at non-zero offset) and 8-plane indexed slab
+    # (use l8_indexed at non-zero byte offset 22_784), plus packed reference pools.
+    swa_kv = (
+        torch.randn(
+            (n_swa_pages * swa_ps, 512),
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+        * 0.25
+    )
+    swa_packed = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=swa_ps, cache_kind="swa"
+    )
+    swa_slab = torch.full(
+        (n_swa_pages, _DSV41_SWA_SLAB_BYTES), 0x7F, dtype=torch.uint8, device=device
+    )
+    swa_interleaved = swa_slab[:, _DSV41_SWA_PAGE_BYTES : 2 * _DSV41_SWA_PAGE_BYTES]
+    swa_interleaved.copy_(swa_packed)
+
+    idx_kv = (
+        torch.randn(
+            (n_idx_pages * idx_ps, 512),
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+        * 0.25
+    )
+    idx_packed = pack_deepseek_v41_cache_reference(
+        idx_kv, page_size=idx_ps, cache_kind="indexed"
+    )
+    idx_slab = torch.full(
+        (n_idx_pages, _DSV41_SLAB_BYTES), 0x7F, dtype=torch.uint8, device=device
+    )
+    idx_interleaved = _slice_dsv41_slab(idx_slab)["l8_indexed"]
+    idx_interleaved.copy_(idx_packed)
+
+    q = (
+        torch.randn((rows, h, 512), dtype=torch.bfloat16, device=device, generator=gen)
+        * 0.25
+    )
+    swa_sel = torch.randint(
+        0,
+        n_swa_pages * swa_ps,
+        (b, w, 128),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    idx_sel = torch.randint(
+        0,
+        n_idx_pages * idx_ps,
+        (b, w, 256),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    swa_u_keys, swa_u_mask, swa_u_len = bitmask_union_merge(swa_sel)
+    idx_u_keys, idx_u_mask, idx_u_len = bitmask_union_merge(idx_sel)
+
+    out_slab, lse_slab = bitmask_union_verify_mla(
+        q,
+        swa_interleaved,
+        verify_width=w,
+        sm_scale=_SM_SCALE,
+        swa_unique_keys=swa_u_keys,
+        swa_mask_bits=swa_u_mask,
+        swa_union_len=swa_u_len,
+        swa_contiguous=False,
+        swa_page_size=swa_ps,
+        indexed_k_cache=idx_interleaved,
+        indexed_unique_keys=idx_u_keys,
+        indexed_mask_bits=idx_u_mask,
+        indexed_union_len=idx_u_len,
+        indexed_page_size=idx_ps,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    out_ref, lse_ref = bitmask_union_verify_mla(
+        q,
+        swa_packed,
+        verify_width=w,
+        sm_scale=_SM_SCALE,
+        swa_unique_keys=swa_u_keys,
+        swa_mask_bits=swa_u_mask,
+        swa_union_len=swa_u_len,
+        swa_contiguous=False,
+        swa_page_size=swa_ps,
+        indexed_k_cache=idx_packed,
+        indexed_unique_keys=idx_u_keys,
+        indexed_mask_bits=idx_u_mask,
+        indexed_union_len=idx_u_len,
+        indexed_page_size=idx_ps,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_slab).all()
+    assert torch.equal(out_slab, out_ref)
+    assert torch.equal(lse_slab, lse_ref)
+
+    # Also verify swa_contiguous=True with a non-contiguous strided per-request SWA slab.
+    n_swa_contig = 128 + w
+    contig_row_bytes = n_swa_contig * DEEPSEEK_V41_SWA_RECORD_BYTES
+    contig_slab_stride = contig_row_bytes + 4096
+    swa_contig_kv = (
+        torch.randn(
+            (b * n_swa_contig, 512),
+            dtype=torch.bfloat16,
+            device=device,
+            generator=gen,
+        )
+        * 0.25
+    )
+    swa_contig_packed = pack_deepseek_v41_cache_reference(
+        swa_contig_kv, page_size=n_swa_contig, cache_kind="swa"
+    )
+    swa_contig_slab = torch.full(
+        (b, contig_slab_stride), 0x7F, dtype=torch.uint8, device=device
+    )
+    swa_contig_strided = swa_contig_slab[:, 2048 : 2048 + contig_row_bytes]
+    swa_contig_strided.copy_(swa_contig_packed)
+    swa_hist = torch.full((b,), 128, dtype=torch.int32, device=device)
+
+    out_c_slab, lse_c_slab = bitmask_union_verify_mla(
+        q,
+        swa_contig_strided,
+        verify_width=w,
+        sm_scale=_SM_SCALE,
+        swa_history_lens=swa_hist,
+        swa_contiguous=True,
+        indexed_k_cache=idx_interleaved,
+        indexed_unique_keys=idx_u_keys,
+        indexed_mask_bits=idx_u_mask,
+        indexed_union_len=idx_u_len,
+        indexed_page_size=idx_ps,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    out_c_ref, lse_c_ref = bitmask_union_verify_mla(
+        q,
+        swa_contig_packed,
+        verify_width=w,
+        sm_scale=_SM_SCALE,
+        swa_history_lens=swa_hist,
+        swa_contiguous=True,
+        indexed_k_cache=idx_packed,
+        indexed_unique_keys=idx_u_keys,
+        indexed_mask_bits=idx_u_mask,
+        indexed_union_len=idx_u_len,
+        indexed_page_size=idx_ps,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_c_slab).all()
+    assert torch.equal(out_c_slab, out_c_ref)
+    assert torch.equal(lse_c_slab, lse_c_ref)
+
+    # Misaligned indexed slab (offset=4) must fail closed before kernel launch.
+    bad_idx = idx_slab[:, 4 : 4 + idx_ps * DEEPSEEK_V41_INDEXED_RECORD_BYTES]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        bitmask_union_verify_mla(
+            q,
+            swa_packed,
+            verify_width=w,
+            sm_scale=_SM_SCALE,
+            swa_unique_keys=swa_u_keys,
+            swa_mask_bits=swa_u_mask,
+            swa_union_len=swa_u_len,
+            swa_contiguous=False,
+            swa_page_size=swa_ps,
+            indexed_k_cache=bad_idx,
+            indexed_unique_keys=idx_u_keys,
+            indexed_mask_bits=idx_u_mask,
+            indexed_union_len=idx_u_len,
+            indexed_page_size=idx_ps,
+            return_lse=True,
+        )

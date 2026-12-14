@@ -514,21 +514,9 @@ def _to_cute(x, dtype, align=16, dynamic_layout=False):
 
 
 def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
-    if cache.is_contiguous():
-        return cache.reshape(-1)
-    if cache.ndim < 2:
-        return cache
-    if not all(cache.shape):
-        return torch.as_strided(cache, size=(0,), stride=(1,))
+    from b12x.attention._shared.mla.kv_cache import cache_base_tensor
 
-    # Packed vLLM cache views retain page subdimensions and a storage_offset
-    # into a larger per-block allocation. The MG kernels do raw pointer-offset
-    # indexing, so expose this layer's full physical span as a 1-D view and keep
-    # the packed block stride in the explicit stride argument.
-    span = 1
-    for size, stride in zip(cache.shape, cache.stride(), strict=True):
-        span += (int(size) - 1) * int(stride)
-    return torch.as_strided(cache, size=(span,), stride=(1,))
+    return cache_base_tensor(cache)
 
 
 def _cache_block_stride_bytes(
@@ -549,7 +537,6 @@ def _cache_block_stride_bytes(
         is_glm=is_glm,
         record_bytes=record_bytes,
         cache_kind=cache_kind,
-        default_glm_record_bytes=_GLM_IO_STRIDE,
         stride_error_prefix="SM120 sparse MLA prefill cache block stride",
     )
 

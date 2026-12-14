@@ -1576,6 +1576,29 @@ def page_nbytes(
     return page_size * deepseek_v41_record_nbytes(cache_kind)
 
 
+_DEFAULT_GLM_RECORD_BYTES = 656
+
+
+def cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
+    """Return a 1-D zero-copy byte base view preserving non-zero storage_offset.
+
+    Contiguous caches use ``reshape(-1)``. Non-contiguous strided views (such as
+    interleaved multi-plane KV slabs) must NOT be reshaped (which would allocate
+    a packed copy and invalidate the explicit ``stride(0)`` byte stride); instead
+    we expose a 1-D ``as_strided`` span anchored at the original ``storage_offset``.
+    """
+    if not all(cache.shape):
+        return torch.as_strided(cache, size=(0,), stride=(1,))
+    if cache.is_contiguous():
+        return cache.reshape(-1)
+    if cache.ndim < 2:
+        return cache
+    span = 1
+    for size, stride in zip(cache.shape, cache.stride(), strict=True):
+        span += (int(size) - 1) * int(stride)
+    return torch.as_strided(cache, size=(span,), stride=(1,))
+
+
 def cache_block_stride_bytes(
     cache: torch.Tensor,
     *,
@@ -1584,7 +1607,6 @@ def cache_block_stride_bytes(
     is_glm: bool | None = None,
     record_bytes: int | None = None,
     cache_kind: str | None = None,
-    default_glm_record_bytes: int = 656,
     stride_error_prefix: str = "SM120 sparse MLA cache block stride",
 ) -> int:
     """Resolve and validate the physical per-page byte stride for SM120 MLA caches.
@@ -1628,9 +1650,7 @@ def cache_block_stride_bytes(
                 )
     elif use_glm:
         rec = (
-            int(record_bytes)
-            if record_bytes is not None
-            else int(default_glm_record_bytes)
+            int(record_bytes) if record_bytes is not None else _DEFAULT_GLM_RECORD_BYTES
         )
         expected = int(page_size) * rec
     else:
@@ -1727,7 +1747,9 @@ def _compressed_cache_writer_args(
         assumed_align=8 if slot_mapping.dtype == torch.int64 else 4,
         leading_dim=0,
     )
-    record_bytes = 528 if cache_kind == "swa" else 288
+    from .traits import deepseek_v41_record_nbytes
+
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     tail_args = (
         Int64(int(cache.stride(0))),
         Int64(record_bytes),
