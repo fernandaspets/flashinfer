@@ -1,4 +1,4 @@
-"""CPU policy and contract tests for EP4 W4A8_MX compact-micro and ep_local_world_size."""
+"""CPU policy, contract, and SM120 GPU tests for EP4 W4A8_MX compact-micro and ep_local_world_size."""
 
 from __future__ import annotations
 
@@ -227,3 +227,184 @@ def test_csf_decoder_rejects_invalid_route_divisor_unconditionally(bad):
     decoder = object.__new__(Nvfp4CsfDecoder)
     with pytest.raises(ValueError, match="route_divisor"):
         decoder.decode(None, None, None, route_divisor=bad)
+
+
+@pytest.mark.parametrize("intermediate_size", (576, 1024, 2304))
+@pytest.mark.parametrize("activation", ("silu", "situ"))
+def test_sm120_prequantized_csf_prefill_m4096_eligible_and_off_effort(
+    intermediate_size, activation
+):
+    """SM120 prequantized CSF prefill at M>=4096 keeps route_planner='triton' eligible."""
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    q = _ep4_query(
+        num_tokens=4096,
+        intermediate_size=intermediate_size,
+        activation=activation,
+        prequantized_input=True,
+        csf_inline_scales=True,
+        deterministic_output=False,
+    )
+    default = TUNING.default_config(q, rtx)
+    assert default.route_planner == "triton"
+
+    eligible = TUNING.eligible_plan(q, rtx)
+    assert default in {cfg for _, cfg in eligible.candidates}
+
+    cfg_default = TUNING.configure(q, device=rtx)
+    default_payload = TUNING.config_payload(cfg_default.default)
+    cfg_default.space.validate(default_payload)
+    assert TUNING.lower(q, rtx, default_payload) == cfg_default.default
+
+    q_off = replace(q, autotune_effort="off")
+    cfg_off = TUNING.configure(q_off, device=rtx)
+    assert list(TUNING.iterate(cfg_off)) == [
+        (TUNING.config_payload(cfg_off.default), cfg_off.default)
+    ]
+
+
+@pytest.mark.parametrize("intermediate_size", (1024, 2304))
+def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size):
+    """SM120 coalesced compact micro with wide N, csf_inline_scales=True, and default PDL compiles and matches native dense scales."""
+    import torch
+
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._csf_preparation import prepare_online_csf_weights
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    assert sm120_consumer_pdl_enabled(device, default=True)
+
+    h, n, e, topk, tokens = 2048, intermediate_size, 8, 4, 32
+    g = torch.Generator(device=device).manual_seed(41 + n)
+    w13 = torch.randint(
+        0, 256, (e, 2 * n, h // 2), generator=g, device=device, dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (e, h, n // 2), generator=g, device=device, dtype=torch.uint8
+    )
+
+    def _make_scales(shape):
+        base = torch.randint(
+            120, 125, shape[:-1] + (1,), generator=g, device=device, dtype=torch.int32
+        )
+        off = torch.randint(0, 2, shape, generator=g, device=device, dtype=torch.int32)
+        sc = (base + off).to(torch.uint8)
+        mask = torch.rand(shape, generator=g, device=device) < 0.04
+        wild = torch.randint(
+            110, 117, shape, generator=g, device=device, dtype=torch.uint8
+        )
+        return torch.where(mask, wild, sc)
+
+    w13_s = _make_scales((e, 2 * n, h // 32))
+    w2_s = _make_scales((e, h, n // 32))
+    one = torch.ones(e, device=device, dtype=torch.float32)
+
+    wplan = moe.plan_weights(
+        source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=None
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=n),
+    )
+    nat = moe.prepare_weights(
+        plan=wplan,
+        weights=moe.PackedWeights(
+            w13=w13.clone(),
+            w2=w2.clone(),
+            w13_block_scales=w13_s.clone(),
+            w2_block_scales=w2_s.clone(),
+            w13_global_scales=one.clone(),
+            w2_global_scales=one.clone(),
+        ),
+    )
+    scratch_scales = (
+        torch.empty_like(nat._impl.w1_blockscale).view(torch.uint8),
+        torch.empty_like(nat._impl.w2_blockscale).view(torch.uint8),
+    )
+    csf = prepare_online_csf_weights(
+        wplan,
+        moe.PackedWeights(
+            w13=w13.clone(),
+            w2=w2.clone(),
+            w13_block_scales=w13_s.clone(),
+            w2_block_scales=w2_s.clone(),
+            w13_global_scales=one.clone(),
+            w2_global_scales=one.clone(),
+        ),
+        scratch_scales,
+    )
+
+    x = torch.randn((tokens, h), generator=g, dtype=torch.bfloat16, device=device) * 0.1
+    logits = torch.randn((tokens, e), generator=g, dtype=torch.float32, device=device)
+    vals, ids = torch.topk(logits, topk, dim=-1)
+    weights = torch.softmax(vals, dim=-1).to(torch.float32)
+    ids = ids.to(torch.int32)
+
+    dev_id = detect_device(device).identity
+    outputs = {}
+    for kind, owner, inline in (("native", nat, False), ("csf_inl", csf, True)):
+        plan = moe.plan_execution(
+            experts=owner,
+            capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
+            invocation={"fast_math": False},
+            routing=moe.RoutingSpec(deterministic_output=True),
+        )
+        base_cfg = plan.contract.default_config(plan.query, dev_id)
+        cfg = replace(
+            base_cfg,
+            backend="micro",
+            micro_fc1_tile_n=128,
+            dynamic_tile_m=None,
+            dynamic_route_mode=None,
+            csf_inline_scales=inline,
+        )
+        plan = replace(plan, override=cfg)
+
+        def prepare_call(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            b = state.bind(
+                a=x,
+                topk_ids=ids,
+                topk_weights=weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=4
+        ) as sess:
+            sess.prepare(
+                (plan.request(name=f"ep4-micro-{kind}-{n}", prepare_call=prepare_call),)
+            )
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in plan.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            binding = moe.bind(
+                plan,
+                a=x,
+                topk_ids=ids,
+                topk_weights=weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            if inline:
+                for buf in scratch_scales:
+                    buf.fill_(0x7F)
+            moe.run(binding=binding)
+            torch.cuda.synchronize()
+            outputs[kind] = out.clone()
+
+    assert torch.isfinite(outputs["csf_inl"]).all()
+    assert torch.count_nonzero(outputs["csf_inl"]) > 0
+    assert torch.equal(outputs["csf_inl"], outputs["native"])

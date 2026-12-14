@@ -3098,7 +3098,7 @@ class W4A8CompactCoalescedFC2Kernel:
                 first_expert = coalesce_meta[Int64(1) + Int64(first_group)]
                 csf_bounds = (
                     smem_base + Int32(self.csf_bounds_offset)
-                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
+                    if cutlass.const_expr(self.csf_inline and self.n64_repacked)
                     else None
                 )
                 self._stage_slice_weights(

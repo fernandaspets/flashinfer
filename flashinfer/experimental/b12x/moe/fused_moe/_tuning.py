@@ -477,12 +477,9 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         raise TypeError("csf_inline_scales_versioned must be boolean")
     if not query.weight_layouts:
         raise ValueError("MoE query requires declared weight layouts")
-    if (
-        isinstance(query.ep_local_world_size, bool)
-        or not isinstance(query.ep_local_world_size, int)
-        or query.ep_local_world_size < 1
-    ):
-        raise ValueError("MoE ep_local_world_size must be a positive integer")
+    from .execution import _validate_positive_int
+
+    _validate_positive_int(query.ep_local_world_size, "MoE ep_local_world_size")
     if (
         isinstance(query.reserve_sms, bool)
         or not isinstance(query.reserve_sms, int)
@@ -1983,10 +1980,15 @@ def _tuning_parameters(query, device):
                 and p["backend"] == "micro"
             ),
             # External multi-CTA Triton route planning loses to the internal
-            # planner at M>=4096 due to launch overhead and unsorted scatter.
+            # planner at M>=4096 due to launch overhead and unsorted scatter,
+            # except on SM120 inline-CSF where _heuristic_moe_decode_config
+            # pins route_planner="triton".
             lambda p: not (
                 query.prequantized_input
                 and query.num_tokens >= 4096
+                and not (
+                    device.compute_capability == (12, 0) and query.csf_inline_scales
+                )
                 and p["route_planner"] == "triton"
             ),
             # Caps below a quarter of the ladder's top rung never win a race.

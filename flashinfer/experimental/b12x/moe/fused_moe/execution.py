@@ -9,6 +9,12 @@ import torch
 from b12x.preparation import FrozenMapping
 
 
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExecutionCapacity:
     """Token capacity, decode specializations, and output storage geometry.
@@ -36,12 +42,7 @@ class ExecutionCapacity:
             raise ValueError("MoE output layout must be token or routes")
         if self.input_format not in ("bf16", "mxfp8"):
             raise ValueError("MoE input_format must be bf16 or mxfp8")
-        if (
-            isinstance(self.ep_local_world_size, bool)
-            or not isinstance(self.ep_local_world_size, int)
-            or self.ep_local_world_size < 1
-        ):
-            raise ValueError("ep_local_world_size must be a positive integer")
+        _validate_positive_int(self.ep_local_world_size, "ep_local_world_size")
         if (
             isinstance(self.reserve_sms, bool)
             or not isinstance(self.reserve_sms, int)

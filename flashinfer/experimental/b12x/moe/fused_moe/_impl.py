@@ -4043,7 +4043,7 @@ def _canonical_moe_policy_source_format(source_format: str) -> str:
     return source_format
 
 
-def _uses_w4a8_n64_repack(n: int, activation: str | None = None) -> bool:
+def _uses_w4a8_n64_repack(n: int, activation: str) -> bool:
     """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
 
     Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
@@ -4054,8 +4054,8 @@ def _uses_w4a8_n64_repack(n: int, activation: str | None = None) -> bool:
     """
     n = int(n)
     if n % 128 == 64:
-        return activation is None or is_gated_moe_activation(activation)
-    return n >= 1024 and n % 128 == 0 and (activation is None or activation == "silu")
+        return is_gated_moe_activation(activation)
+    return n >= 1024 and n % 128 == 0 and activation == "silu"
 
 
 def _w4a8_mx_micro_supported(
@@ -4178,17 +4178,6 @@ def _w4a8_mx_micro_preferred(
             # weight re-reads while keeping rank-local EP W=4 eligible through
             # 128), at most 1024 routed pairs, and 64 tokens on SM121.
             return False
-    if (
-        capability != (12, 1)
-        and query.intermediate_size >= 1024
-        and query.intermediate_size % 128 == 0
-        and query.hidden_size % 256 == 0
-        and query.source_format == "fp4_e8m0_k32"
-        and query.activation == SITU
-        and not query.csf_inline_scales
-        and query.num_tokens >= 4
-    ):
-        return False
     return not (
         capability == (12, 1)
         and query.num_tokens >= 3
@@ -4560,7 +4549,7 @@ def _heuristic_moe_decode_config(
                         and query.intermediate_size % 128 == 0
                         and query.hidden_size % 256 == 0
                         and query.source_format == "fp4_e8m0_k32"
-                        and query.activation in ("silu", SITU)
+                        and query.activation == SITU
                         and not query.csf_inline_scales
                         and (
                             query.deterministic_output
