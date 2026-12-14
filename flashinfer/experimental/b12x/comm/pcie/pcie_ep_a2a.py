@@ -1943,15 +1943,15 @@ register_program_cache(_EP_A2A_CACHE, lock=_EP_A2A_CACHE_LOCK)
 def _ep_a2a_pdl_enabled(device: torch.device) -> bool:
     """Resolve SM120+ PDL enablement for PCIe EP All-to-All kernels.
 
-    Defaults on for SM120+ (``get_sm_version(device) >= 120``, covering SM120
-    and SM121 and matching sibling ``comm/pcie`` collectives) and respects
+    Opt-in by default (``default=False``) on SM120+ (``get_sm_version(device) >= 120``),
+    matching ``sm120_consumer_pdl_enabled`` defaults, and respects
     ``B12X_PCIE_EP_A2A_PDL=0/1`` (falling back to global
     ``B12X_SM120_CONSUMER_PDL``).
     """
     return sm120_consumer_pdl_enabled(
         device,
         env_var="B12X_PCIE_EP_A2A_PDL",
-        default=True,
+        default=False,
     )
 
 
@@ -2143,7 +2143,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 9, disk_key
+                "comm.pcie_ep_combine_push", 10, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:

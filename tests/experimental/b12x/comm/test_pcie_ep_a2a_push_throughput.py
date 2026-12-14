@@ -108,7 +108,7 @@ def test_push_compile_disk_key_includes_threads(monkeypatch):
         assert dp_threads == 320
         assert cp_threads == 320
         assert dp_spec.version == 8
-        assert cp_spec.version == 9
+        assert cp_spec.version == 10
         assert any(f.value == 320 for f in dp_spec.fields)
         assert any(f.value == 320 for f in cp_spec.fields)
     finally:

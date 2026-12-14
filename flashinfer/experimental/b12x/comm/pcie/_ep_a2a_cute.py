@@ -93,50 +93,6 @@ def _peer_for_step(rank: int, step: int, world_size: int) -> int:
     return (rank + step) % world_size
 
 
-def _combine_should_swap(cnt_a: int, cnt_b: int) -> bool:
-    """Return True iff peer ``a`` is materially heavier than peer ``b`` (>1.5x + 32).
-
-    Preserves the exact conflict-free XOR schedule under symmetric decode loads
-    while ordering small decoding / zero-live peers strictly ahead of heavy
-    prefilling peers under asymmetric ``HeteroSplit`` waves.
-    """
-    return cnt_a > cnt_b + (cnt_b >> 1) + 32
-
-
-def _order_combine_peers_by_count(
-    rank: int,
-    recv_counts: list[int] | tuple[int, ...],
-    world_size: int,
-    *,
-    recv_offsets: list[int] | tuple[int, ...] | None = None,
-    max_local_tokens: int | None = None,
-    max_ep_tokens: int | None = None,
-) -> list[int]:
-    """Reference asymmetric ascending peer schedule matching ``_EpCombinePushLaunch``.
-
-    When ``recv_offsets``, ``max_local_tokens``, and/or ``max_ep_tokens`` are
-    provided, each peer count is clamped identically to ``_EpCombinePushLaunch``:
-    ``max(0, min(raw_cnt, max_local_tokens, max_ep_tokens - max(0, recv_offsets[p])))``.
-    """
-    peers = [_peer_for_step(rank, step, world_size) for step in range(1, world_size)]
-    counts: list[int] = []
-    for p in peers:
-        cnt = max(0, int(recv_counts[p]))
-        if max_local_tokens is not None:
-            cnt = min(cnt, int(max_local_tokens))
-        if recv_offsets is not None and max_ep_tokens is not None:
-            safe_off = max(0, int(recv_offsets[p]))
-            cnt = max(0, min(cnt, int(max_ep_tokens) - safe_off))
-        counts.append(cnt)
-    n = len(peers)
-    for _ in range(max(0, n - 1)):
-        for j in range(n - 1):
-            if _combine_should_swap(counts[j], counts[j + 1]):
-                peers[j], peers[j + 1] = peers[j + 1], peers[j]
-                counts[j], counts[j + 1] = counts[j + 1], counts[j]
-    return peers
-
-
 def ep_arrived_words(layout: EpSlabLayout) -> int:
     """Number of uint32 slots required in rank-local ``arrived`` scratch.
 
@@ -2169,10 +2125,8 @@ class _EpCombinePushLaunch:
         gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
         bank = Int64(gen & Uint32(lay.num_banks - 1))
         bank_off = bank * Int64(lay.bank_stride_bytes)
-        # Compute deterministic peer push order in SMEM (0 extra registers):
-        # starts from conflict-free XOR `_peer_for_step` and stably moves materially
-        # smaller peers (>1.5x + 32 lighter) ahead of heavy prefill peers so decoding
-        # ranks under HeteroSplit never block behind 3-to-1 BAR1 prefill incast.
+        # Stage conflict-free bijective `_peer_for_step` peer order, clamped counts,
+        # and offsets in SMEM (0 extra registers; keeps runtime peer loop compact).
         num_peers = lay.world_size - 1
         if tid == Int32(0):
             for idx in cutlass.range_constexpr(num_peers):
@@ -2189,22 +2143,6 @@ class _EpCombinePushLaunch:
                 s_peer_order[idx] = Int32(pr)
                 s_peer_cnt[idx] = safe_cnt
                 s_peer_off[idx] = safe_off
-            if cutlass.const_expr(num_peers > 1):
-                for _pass in cutlass.range_constexpr(num_peers - 1):
-                    for j in cutlass.range_constexpr(num_peers - 1):
-                        ca = s_peer_cnt[j]
-                        cb = s_peer_cnt[j + 1]
-                        if ca > cb + (cb >> Int32(1)) + Int32(32):
-                            pa = s_peer_order[j]
-                            pb = s_peer_order[j + 1]
-                            oa = s_peer_off[j]
-                            ob = s_peer_off[j + 1]
-                            s_peer_order[j] = pb
-                            s_peer_order[j + 1] = pa
-                            s_peer_cnt[j] = cb
-                            s_peer_cnt[j + 1] = ca
-                            s_peer_off[j] = ob
-                            s_peer_off[j + 1] = oa
         cute.arch.sync_threads()
 
         buf_idx = Int32(0)
@@ -3098,12 +3036,10 @@ __all__ = [
     "SUPPORTED_NUM_BANKS",
     "ep_arrived_words",
     "route_header_words",
-    "_combine_should_swap",
     "_default_combine_push_threads",
     "_default_combine_wait_threads",
     "_default_dispatch_push_threads",
     "_default_dispatch_wait_threads",
-    "_order_combine_peers_by_count",
     "_EpRoutePlanLaunch",
     "_EpDispatchPushLaunch",
     "_EpDispatchWaitUnpackLaunch",

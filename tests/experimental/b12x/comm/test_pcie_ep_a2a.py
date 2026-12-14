@@ -2425,7 +2425,7 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
         assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 9
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 9
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 10
         assert recorded_specs["comm.pcie_ep_combine_wait"].version == 10
     finally:
         with mod._EP_A2A_CACHE_LOCK:
@@ -3928,23 +3928,26 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
     monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
-    # Real sm120_consumer_pdl_enabled gate: CPU is always False, SM90 is False,
-    # SM120 and SM121 default True and obey op-specific > global env precedence.
+    # Real sm120_consumer_pdl_enabled gate: CPU and SM90 are always False;
+    # SM120 and SM121 default False (opt-in) and obey op-specific > global env precedence.
     monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 120)
     assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is False
-    assert mod._ep_a2a_pdl_enabled(cuda0) is True
-    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     assert mod._ep_a2a_pdl_enabled(cuda0) is False
-    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
-    assert mod._ep_a2a_pdl_enabled(cuda0) is True
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert mod._ep_a2a_pdl_enabled(cuda0) is True
     monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
     assert mod._ep_a2a_pdl_enabled(cuda0) is False
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+    assert mod._ep_a2a_pdl_enabled(cuda0) is True
     monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
     monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 121)
+    assert mod._ep_a2a_pdl_enabled(cuda0) is False
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
     assert mod._ep_a2a_pdl_enabled(cuda0) is True
+    monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
     monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 90)
     assert mod._ep_a2a_pdl_enabled(cuda0) is False
     monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
@@ -3996,7 +3999,7 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
         assert by_id["comm.pcie_ep_route_plan"].version == 6
         assert by_id["comm.pcie_ep_dispatch_push"].version == 8
         assert by_id["comm.pcie_ep_dispatch_wait"].version == 9
-        assert by_id["comm.pcie_ep_combine_push"].version == 9
+        assert by_id["comm.pcie_ep_combine_push"].version == 10
         assert by_id["comm.pcie_ep_combine_wait"].version == 10
         # Expect 3 distinct combine_push compiles: (pdl=1,ppr=1), (pdl=1,ppr=0), (pdl=0,ppr=1).
         cp_entries = [
@@ -4130,6 +4133,9 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     assert "griddepcontrol.wait" in ptx_rp
     assert "griddepcontrol.launch_dependents" in ptx_rp
     assert "st.relaxed.gpu.global.u32" in ptx_rp
+    assert ptx_rp.index("griddepcontrol.wait") < ptx_rp.index(
+        "st.relaxed.gpu.global.u32"
+    )
 
     # 2. DispatchPush (PDL wait + launch_dependents)
     ptx_dp = _compile_and_ptxas_check(
