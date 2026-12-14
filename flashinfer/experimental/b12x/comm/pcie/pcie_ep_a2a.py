@@ -41,7 +41,7 @@ from b12x._lib.utils.device import (
     get_visible_sm_count,
     require_min_compute_sms,
 )
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, sm120_decode_pdl_default
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import (
     BFloat16,
@@ -424,6 +424,7 @@ class PCIeEpAllToAll:
         self._combine_start_event: Optional[cuda.CUevent] = None
         self._dispatch_start_stream_int: Optional[int] = None
         self._combine_start_stream_int: Optional[int] = None
+        self._use_pdl: Optional[bool] = None
 
         contract: tuple[object, ...] = (
             "pcie_ep_a2a",
@@ -984,7 +985,15 @@ class PCIeEpAllToAll:
     def _combine_per_peer_release(self) -> bool:
         return int(self._arrived.numel()) >= ep_arrived_words(self.layout)
 
+    def _resolve_use_pdl(self) -> bool:
+        cached = getattr(self, "_use_pdl", None)
+        if cached is None:
+            cached = _ep_a2a_pdl_enabled(self.device)
+            self._use_pdl = cached
+        return cached
+
     def _compile_all(self, *, has_addend: bool = False) -> None:
+        use_pdl = self._resolve_use_pdl()
         with _cuda_device_context(self.device):
             _get_compiled_route_plan(
                 world_size=self.world_size,
@@ -993,24 +1002,33 @@ class PCIeEpAllToAll:
                 topk=self.layout.topk,
                 interleaved=self.interleaved,
                 device=self.device,
+                use_pdl=use_pdl,
             )
             _get_compiled_dispatch_push(
-                layout=self.layout, my_rank=self.rank, device=self.device
+                layout=self.layout,
+                my_rank=self.rank,
+                device=self.device,
+                use_pdl=use_pdl,
             )
             _get_compiled_dispatch_wait(
-                layout=self.layout, my_rank=self.rank, device=self.device
+                layout=self.layout,
+                my_rank=self.rank,
+                device=self.device,
+                use_pdl=use_pdl,
             )
             _get_compiled_combine_push(
                 layout=self.layout,
                 my_rank=self.rank,
                 device=self.device,
                 per_peer_release=self._combine_per_peer_release(),
+                use_pdl=use_pdl,
             )
             _get_compiled_combine_wait(
                 layout=self.layout,
                 my_rank=self.rank,
                 has_addend=has_addend,
                 device=self.device,
+                use_pdl=use_pdl,
             )
 
     def prime(self, *, has_addend: bool = False) -> None:
@@ -1170,6 +1188,7 @@ class PCIeEpAllToAll:
             align=4,
         )
         live = self._resolve_live_local(m_loc, live_local_tokens)
+        use_pdl = self._resolve_use_pdl()
         with _cuda_device_context(self.device):
             compiled_route = _get_compiled_route_plan(
                 world_size=self.world_size,
@@ -1178,9 +1197,13 @@ class PCIeEpAllToAll:
                 topk=self.layout.topk,
                 interleaved=self.interleaved,
                 device=self.device,
+                use_pdl=use_pdl,
             )
             compiled_dispatch_push = _get_compiled_dispatch_push(
-                layout=self.layout, my_rank=self.rank, device=self.device
+                layout=self.layout,
+                my_rank=self.rank,
+                device=self.device,
+                use_pdl=use_pdl,
             )
             cu_stream = _resolve_cu_stream(stream)
             compiled_route(
@@ -1342,7 +1365,10 @@ class PCIeEpAllToAll:
             local_count = self._send_counts[self.rank : self.rank + 1]
         with _cuda_device_context(self.device):
             compiled_dispatch_wait = _get_compiled_dispatch_wait(
-                layout=self.layout, my_rank=self.rank, device=self.device
+                layout=self.layout,
+                my_rank=self.rank,
+                device=self.device,
+                use_pdl=self._resolve_use_pdl(),
             )
             cu_stream = _resolve_cu_stream(stream)
             dispatch_event = getattr(self, "_dispatch_start_event", None)
@@ -1518,6 +1544,7 @@ class PCIeEpAllToAll:
                 my_rank=self.rank,
                 device=self.device,
                 per_peer_release=per_peer_release,
+                use_pdl=self._resolve_use_pdl(),
             )
             cu_stream = _resolve_cu_stream(stream)
             push_grid = min(self.push_ctas, max(16, max_ep))
@@ -1644,6 +1671,7 @@ class PCIeEpAllToAll:
                 my_rank=self.rank,
                 has_addend=has_addend,
                 device=self.device,
+                use_pdl=self._resolve_use_pdl(),
             )
             cu_stream = _resolve_cu_stream(stream)
             combine_event = getattr(self, "_combine_start_event", None)
@@ -1913,15 +1941,17 @@ register_program_cache(_EP_A2A_CACHE, lock=_EP_A2A_CACHE_LOCK)
 
 
 def _ep_a2a_pdl_enabled(device: torch.device) -> bool:
-    """Resolve SM120 PDL enablement for PCIe EP All-to-All kernels.
+    """Resolve SM120+ PDL enablement for PCIe EP All-to-All kernels.
 
-    Defaults on for SM120 (RTX 5090 / RTX PRO 6000) and respects
-    ``B12X_PCIE_EP_A2A_PDL=0/1`` (and global ``B12X_SM120_CONSUMER_PDL``).
+    Defaults on for SM120+ (``get_sm_version(device) >= 120``, covering SM120
+    and SM121 and matching sibling ``comm/pcie`` collectives) and respects
+    ``B12X_PCIE_EP_A2A_PDL=0/1`` (falling back to global
+    ``B12X_SM120_CONSUMER_PDL``).
     """
     return sm120_consumer_pdl_enabled(
         device,
         env_var="B12X_PCIE_EP_A2A_PDL",
-        default=sm120_decode_pdl_default(device),
+        default=True,
     )
 
 
@@ -1933,9 +1963,10 @@ def _get_compiled_route_plan(
     topk: int,
     interleaved: bool,
     device: torch.device,
+    use_pdl: Optional[bool] = None,
 ):
     dev_idx = _resolve_device_index(device)
-    use_pdl = _ep_a2a_pdl_enabled(device)
+    use_pdl = _ep_a2a_pdl_enabled(device) if use_pdl is None else bool(use_pdl)
     disk_key = (
         "pcie_ep_route_plan",
         world_size,
@@ -1973,7 +2004,7 @@ def _get_compiled_route_plan(
             Int32(1),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_route_plan", 5, disk_key
+                "comm.pcie_ep_route_plan", 6, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -1982,11 +2013,15 @@ def _get_compiled_route_plan(
 
 
 def _get_compiled_dispatch_push(
-    *, layout: EpSlabLayout, my_rank: int, device: torch.device
+    *,
+    layout: EpSlabLayout,
+    my_rank: int,
+    device: torch.device,
+    use_pdl: Optional[bool] = None,
 ):
     dev_idx = _resolve_device_index(device)
     threads = _default_dispatch_push_threads(layout)
-    use_pdl = _ep_a2a_pdl_enabled(device)
+    use_pdl = _ep_a2a_pdl_enabled(device) if use_pdl is None else bool(use_pdl)
     disk_key = ("pcie_ep_dispatch_push", layout, my_rank, threads, use_pdl)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
@@ -2014,7 +2049,7 @@ def _get_compiled_dispatch_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_push", 7, disk_key
+                "comm.pcie_ep_dispatch_push", 8, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -2023,11 +2058,15 @@ def _get_compiled_dispatch_push(
 
 
 def _get_compiled_dispatch_wait(
-    *, layout: EpSlabLayout, my_rank: int, device: torch.device
+    *,
+    layout: EpSlabLayout,
+    my_rank: int,
+    device: torch.device,
+    use_pdl: Optional[bool] = None,
 ):
     dev_idx = _resolve_device_index(device)
     threads = _default_dispatch_wait_threads(layout)
-    use_pdl = _ep_a2a_pdl_enabled(device)
+    use_pdl = _ep_a2a_pdl_enabled(device) if use_pdl is None else bool(use_pdl)
     disk_key = ("pcie_ep_dispatch_wait", layout, my_rank, threads, use_pdl)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
@@ -2057,7 +2096,7 @@ def _get_compiled_dispatch_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_dispatch_wait", 8, disk_key
+                "comm.pcie_ep_dispatch_wait", 9, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -2071,10 +2110,11 @@ def _get_compiled_combine_push(
     my_rank: int,
     device: torch.device,
     per_peer_release: bool = False,
+    use_pdl: Optional[bool] = None,
 ):
     dev_idx = _resolve_device_index(device)
     threads = _default_combine_push_threads(layout)
-    use_pdl = _ep_a2a_pdl_enabled(device)
+    use_pdl = _ep_a2a_pdl_enabled(device) if use_pdl is None else bool(use_pdl)
     per_peer = bool(per_peer_release)
     disk_key = ("pcie_ep_combine_push", layout, my_rank, threads, use_pdl, per_peer)
     cache_key = (*disk_key, dev_idx)
@@ -2103,7 +2143,7 @@ def _get_compiled_combine_push(
             Int32(_DEFAULT_PUSH_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_push", 8, disk_key
+                "comm.pcie_ep_combine_push", 9, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:
@@ -2112,11 +2152,16 @@ def _get_compiled_combine_push(
 
 
 def _get_compiled_combine_wait(
-    *, layout: EpSlabLayout, my_rank: int, has_addend: bool, device: torch.device
+    *,
+    layout: EpSlabLayout,
+    my_rank: int,
+    has_addend: bool,
+    device: torch.device,
+    use_pdl: Optional[bool] = None,
 ):
     dev_idx = _resolve_device_index(device)
     threads = _default_combine_wait_threads(layout)
-    use_pdl = _ep_a2a_pdl_enabled(device)
+    use_pdl = _ep_a2a_pdl_enabled(device) if use_pdl is None else bool(use_pdl)
     disk_key = ("pcie_ep_combine_wait", layout, my_rank, has_addend, threads, use_pdl)
     cache_key = (*disk_key, dev_idx)
     with _EP_A2A_CACHE_LOCK:
@@ -2147,7 +2192,7 @@ def _get_compiled_combine_wait(
             Int32(_DEFAULT_WAIT_CTAS),
             cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie_ep_combine_wait", 9, disk_key
+                "comm.pcie_ep_combine_wait", 10, disk_key
             ),
         )
     with _EP_A2A_CACHE_LOCK:

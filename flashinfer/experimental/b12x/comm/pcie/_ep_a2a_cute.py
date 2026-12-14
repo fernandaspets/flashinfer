@@ -162,31 +162,28 @@ def _validate_wait_threads(owner: str, threads: int) -> int:
     return t
 
 
-def _default_dispatch_push_threads(layout: EpSlabLayout) -> int:
-    """Return a warp-aligned CTA size matching dispatch push row width.
+def _default_push_threads(layout: EpSlabLayout) -> int:
+    """Return a warp-aligned CTA size matching dispatch/combine push row width.
 
     Choosing ``hidden_size // 16`` (320 for H=5120, 448 for H=7168, 256 for
     H=4096) yields ``warps = hidden_size // 512`` so ``groups_k = hidden_size // 32``
-    is an exact 2-pass multiple of ``warps * 8`` with zero idle tail warps and
-    2x BF16 load prefetch MLP.
+    is an exact 2-pass multiple of ``warps * 8`` for MXFP8 quantization and an
+    exact 2-vector unrolled transfer for BF16 with zero idle tail warps.
     """
     vec16_count = layout.hidden_size // 16
     if (layout.hidden_size % 512) == 0 and _DEFAULT_THREADS < vec16_count <= 512:
         return vec16_count
     return _DEFAULT_THREADS
+
+
+def _default_dispatch_push_threads(layout: EpSlabLayout) -> int:
+    """Return a warp-aligned CTA size matching dispatch push row width."""
+    return _default_push_threads(layout)
 
 
 def _default_combine_push_threads(layout: EpSlabLayout) -> int:
-    """Return a warp-aligned CTA size matching combine push row width.
-
-    Choosing ``hidden_size // 16`` (320 for H=5120, 448 for H=7168, 256 for
-    H=4096) makes MXFP8 quantization an exact 2-pass multiple of ``warps * 8``
-    and BF16 push an exact 2-vector unrolled transfer with zero tail warps.
-    """
-    vec16_count = layout.hidden_size // 16
-    if (layout.hidden_size % 512) == 0 and _DEFAULT_THREADS < vec16_count <= 512:
-        return vec16_count
-    return _DEFAULT_THREADS
+    """Return a warp-aligned CTA size matching combine push row width."""
+    return _default_push_threads(layout)
 
 
 def _default_dispatch_wait_threads(layout: EpSlabLayout) -> int:
@@ -891,10 +888,15 @@ class _EpRoutePlanLaunch:
             chunk_base = chunk_base + Int32(self._threads)
 
         if tid < Int32(self._world):
-            if tid == Int32(self._rank):
-                send_counts[tid] = n_live
-            else:
-                send_counts[tid] = peer_running[tid]
+            sc_val = (
+                n_live.to(Uint32)
+                if tid == Int32(self._rank)
+                else peer_running[tid].to(Uint32)
+            )
+            _st_relaxed_gpu_u32(
+                get_ptr_as_int64(send_counts, Int64(tid)),
+                sc_val,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1018,11 +1020,6 @@ class _EpDispatchPushLaunch:
         subgroup = lane // Int32(4)
         lane4 = lane % Int32(4)
 
-        epoch_addr = get_ptr_as_int64(epoch_state, Int64(0))
-        gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
-        bank = Int64(gen & Uint32(lay.num_banks - 1))
-        bank_off = bank * Int64(lay.bank_stride_bytes)
-
         x_base = get_ptr_as_int64(x, Int64(0))
         ep_val_base = get_ptr_as_int64(ep_values, Int64(0))
         ep_sc_base = get_ptr_as_int64(ep_scales, Int64(0))
@@ -1072,13 +1069,6 @@ class _EpDispatchPushLaunch:
         )
         payload_smem_base = shared_ptr_to_u32(s_payload_u32.iterator)
 
-        reg_peer_slabs = cute.make_rmem_tensor((lay.world_size,), Int64)
-        for p in cutlass.range_constexpr(lay.world_size):
-            if cutlass.const_expr(p != self._rank):
-                reg_peer_slabs[p] = peer_slabs[p].to(Int64) + bank_off + peer_rank_off
-            else:
-                reg_peer_slabs[p] = Int64(0)
-
         if cutlass.const_expr(
             stage_payload
             and lay.dispatch_codec == "mxfp8"
@@ -1095,9 +1085,22 @@ class _EpDispatchPushLaunch:
                         Uint32(0),
                     )
         if cutlass.const_expr(self._use_pdl):
-            # Wait for `_EpRoutePlanLaunch` stores (`send_peer_slot`, `send_route_meta`,
-            # `send_counts`) and upstream `local_x`/`live_local` before reading them.
+            # Must wait before reading epoch_state[0], peer_slabs, live_local, or
+            # `_EpRoutePlanLaunch` outputs so back-to-back PDL collectives never race.
             cute.arch.griddepcontrol_wait()
+
+        epoch_addr = get_ptr_as_int64(epoch_state, Int64(0))
+        gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
+        bank = Int64(gen & Uint32(lay.num_banks - 1))
+        bank_off = bank * Int64(lay.bank_stride_bytes)
+
+        reg_peer_slabs = cute.make_rmem_tensor((lay.world_size,), Int64)
+        for p in cutlass.range_constexpr(lay.world_size):
+            if cutlass.const_expr(p != self._rank):
+                reg_peer_slabs[p] = peer_slabs[p].to(Int64) + bank_off + peer_rank_off
+            else:
+                reg_peer_slabs[p] = Int64(0)
+
         if tid == Int32(0):
             raw_live = live_local[0].to(Int32)
             s_n_live[0] = cutlass.max(Int32(0), cutlass.min(raw_live, max_local_tokens))
@@ -1534,10 +1537,6 @@ class _EpDispatchPushLaunch:
             t = t + Int32(gdim)
 
         cute.arch.sync_threads()
-        if cutlass.const_expr(self._use_pdl):
-            # Launch downstream kernel (shared expert or `_EpDispatchWaitUnpackLaunch`)
-            # once BAR1 payload stores complete so launch/flag-poll overlaps barrier + teardown.
-            cute.arch.griddepcontrol_launch_dependents()
         if tid == Int32(0):
             _fence_acq_rel_sys()
             arr_addr = get_ptr_as_int64(arrived, bank)
@@ -1552,8 +1551,13 @@ class _EpDispatchPushLaunch:
                         + bank_off
                         + Int64(lay.dispatch_flags_offset + self._rank * 8)
                     )
-                    cnt_p = send_counts[p].to(Uint32)
+                    cnt_p = ld_relaxed_gpu_u32(get_ptr_as_int64(send_counts, Int64(p)))
                     _st_release_sys_global_u64(flag_addr, _pack_u64_flag(gen, cnt_p))
+        if cutlass.const_expr(self._use_pdl):
+            # Launch downstream kernel only after arrival, epoch_state[0] advance,
+            # and all remote BAR1 dispatch flags are published by the final CTA.
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 # ---------------------------------------------------------------------------
@@ -1683,6 +1687,12 @@ class _EpDispatchWaitUnpackLaunch:
         s_offsets = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
         s_total = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), 16)
 
+        if cutlass.const_expr(self._use_pdl):
+            # Must wait before reading epoch_state[1], spinning on remote flags, or
+            # reading local_count/ep_values so back-to-back PDL collectives never race
+            # on epoch slots or starve SMs ahead of upstream flag publication.
+            cute.arch.griddepcontrol_wait()
+
         epoch_addr = get_ptr_as_int64(epoch_state, Int64(1))
         gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
         bank = Int64(gen & Uint32(lay.num_banks - 1))
@@ -1691,7 +1701,14 @@ class _EpDispatchWaitUnpackLaunch:
         )
 
         if tid < Int32(lay.world_size):
-            if tid != Int32(self._rank):
+            if tid == Int32(self._rank):
+                raw_live = ld_relaxed_gpu_u32(
+                    get_ptr_as_int64(local_count, Int64(0))
+                ).to(Int32)
+                s_counts[tid] = cutlass.max(
+                    Int32(0), cutlass.min(raw_live, Int32(lay.max_local_tokens))
+                )
+            else:
                 flag_addr = (
                     slab_base + Int64(lay.dispatch_flags_offset) + Int64(tid) * Int64(8)
                 )
@@ -1699,15 +1716,6 @@ class _EpDispatchWaitUnpackLaunch:
                 s_counts[tid] = cutlass.max(
                     Int32(0), cutlass.min(cnt, Int32(lay.max_local_tokens))
                 )
-        if cutlass.const_expr(self._use_pdl):
-            # Ensure local `_EpDispatchPushLaunch` (or preceding stream op) has committed
-            # local `ep_values`/`ep_scales` and `local_count` before assembling EP metadata.
-            cute.arch.griddepcontrol_wait()
-        if tid == Int32(self._rank):
-            raw_live = local_count[0].to(Int32)
-            s_counts[Int32(self._rank)] = cutlass.max(
-                Int32(0), cutlass.min(raw_live, Int32(lay.max_local_tokens))
-            )
         cute.arch.sync_threads()
 
         if tid == Int32(0):
@@ -1991,14 +1999,15 @@ class _EpDispatchWaitUnpackLaunch:
             tail_idx = tail_idx + tail_stride
 
         cute.arch.sync_threads()
-        if cutlass.const_expr(self._use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
         if tid == Int32(0):
             arr_addr = get_ptr_as_int64(arrived, Int64(lay.num_banks) + bank)
             prior = _atom_release_gpu_inc_u32(arr_addr, Uint32(gdim) - Uint32(1))
             if prior == Uint32(gdim) - Uint32(1):
                 _fence_acquire_gpu()
                 _st_relaxed_gpu_u32(epoch_addr, _next_gen_u32(gen))
+        if cutlass.const_expr(self._use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 # ---------------------------------------------------------------------------
@@ -2096,11 +2105,6 @@ class _EpCombinePushLaunch:
         subgroup = lane // Int32(4)
         lane4 = lane % Int32(4)
 
-        epoch_addr = get_ptr_as_int64(epoch_state, Int64(2))
-        gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
-        bank = Int64(gen & Uint32(lay.num_banks - 1))
-        bank_off = bank * Int64(lay.bank_stride_bytes)
-
         ep_out_base = get_ptr_as_int64(ep_out, Int64(0))
         row_stride_bf16 = Int64(lay.hidden_size * 2)
         peer_rank_off = Int64(lay.combine_recv_offset) + Int64(
@@ -2157,9 +2161,14 @@ class _EpCombinePushLaunch:
                         Uint32(0),
                     )
         if cutlass.const_expr(self._use_pdl):
-            # Wait for upstream MoE Phase 2 (`ep_out`) and `recv_counts`/`recv_offsets`
-            # before reading them.
+            # Must wait before reading epoch_state[2], `ep_out`, `recv_counts`, and
+            # `recv_offsets` so back-to-back PDL collectives never race.
             cute.arch.griddepcontrol_wait()
+
+        epoch_addr = get_ptr_as_int64(epoch_state, Int64(2))
+        gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
+        bank = Int64(gen & Uint32(lay.num_banks - 1))
+        bank_off = bank * Int64(lay.bank_stride_bytes)
         # Compute deterministic peer push order in SMEM (0 extra registers):
         # starts from conflict-free XOR `_peer_for_step` and stably moves materially
         # smaller peers (>1.5x + 32 lighter) ahead of heavy prefill peers so decoding
@@ -2515,11 +2524,6 @@ class _EpCombinePushLaunch:
 
             if cutlass.const_expr(self._per_peer_release):
                 cute.arch.sync_threads()
-                if cutlass.const_expr(self._use_pdl):
-                    if p_idx == Int32(num_peers - 1):
-                        # Release downstream kernel (`_EpCombineWaitReduceLaunch` or shared
-                        # expert) once all BAR1 combine stores complete.
-                        cute.arch.griddepcontrol_launch_dependents()
                 if tid == Int32(0):
                     _fence_acq_rel_sys()
                     peer_arr_slot = (
@@ -2547,8 +2551,6 @@ class _EpCombinePushLaunch:
 
         if cutlass.const_expr(not self._per_peer_release):
             cute.arch.sync_threads()
-            if cutlass.const_expr(self._use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
             if tid == Int32(0):
                 _fence_acq_rel_sys()
                 arr_addr = get_ptr_as_int64(arrived, Int64(2 * lay.num_banks) + bank)
@@ -2567,6 +2569,11 @@ class _EpCombinePushLaunch:
                         _st_release_sys_global_u64(
                             flag_addr, _pack_u64_flag(gen, cnt_r)
                         )
+        if cutlass.const_expr(self._use_pdl):
+            # Release downstream kernel only after all BAR1 combine flags and
+            # epoch_state[2] advance have been published by the final CTA.
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 # ---------------------------------------------------------------------------
@@ -2674,6 +2681,12 @@ class _EpCombineWaitReduceLaunch:
         gdim, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
 
+        if cutlass.const_expr(self._use_pdl):
+            # Must wait before reading epoch_state[3], spinning on peer combine flags,
+            # or reading live_local/ep_out/addend/send_peer_slot so back-to-back PDL
+            # collectives never race on epoch selection or starve SMs.
+            cute.arch.griddepcontrol_wait()
+
         epoch_addr = get_ptr_as_int64(epoch_state, Int64(3))
         gen = sync_threads_after_u32(ld_relaxed_gpu_u32(epoch_addr))
         bank = Int64(gen & Uint32(lay.num_banks - 1))
@@ -2709,7 +2722,15 @@ class _EpCombineWaitReduceLaunch:
         s_comb_counts = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8,)), 16)
 
         if tid < Int32(lay.world_size):
-            if tid != Int32(self._rank):
+            if tid == Int32(self._rank):
+                raw_live = ld_relaxed_gpu_u32(
+                    get_ptr_as_int64(live_local, Int64(0))
+                ).to(Int32)
+                s_n_live[0] = cutlass.max(
+                    Int32(0), cutlass.min(raw_live, max_local_tokens)
+                )
+                s_comb_counts[tid] = Int32(0)
+            else:
                 flag_addr = (
                     slab_base + Int64(lay.combine_flags_offset) + Int64(tid) * Int64(8)
                 )
@@ -2717,16 +2738,6 @@ class _EpCombineWaitReduceLaunch:
                 s_comb_counts[tid] = cutlass.max(
                     Int32(0), cutlass.min(cnt, Int32(lay.max_local_tokens))
                 )
-            else:
-                s_comb_counts[tid] = Int32(0)
-        if cutlass.const_expr(self._use_pdl):
-            # Ensure preceding stream op (`_EpCombinePushLaunch` or shared expert) has
-            # committed `live_local`, `ep_out`, `addend`, and `send_peer_slot` before
-            # reading them, writing `out`, or advancing `epoch_state[3]`.
-            cute.arch.griddepcontrol_wait()
-        if tid == Int32(self._rank):
-            raw_live = live_local[0].to(Int32)
-            s_n_live[0] = cutlass.max(Int32(0), cutlass.min(raw_live, max_local_tokens))
         cute.arch.sync_threads()
 
         n_live = s_n_live[0]
@@ -3067,14 +3078,15 @@ class _EpCombineWaitReduceLaunch:
             t_pad = t_pad + Int32(gdim)
 
         cute.arch.sync_threads()
-        if cutlass.const_expr(self._use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
         if tid == Int32(0):
             arr_addr = get_ptr_as_int64(arrived, Int64(3 * lay.num_banks) + bank)
             prior = _atom_release_gpu_inc_u32(arr_addr, Uint32(gdim) - Uint32(1))
             if prior == Uint32(gdim) - Uint32(1):
                 _fence_acquire_gpu()
                 _st_relaxed_gpu_u32(epoch_addr, _next_gen_u32(gen))
+        if cutlass.const_expr(self._use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = [

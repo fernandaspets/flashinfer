@@ -2424,9 +2424,9 @@ def test_ep_a2a_combine_max_ep_tokens_bounds_ptx_and_dispatch_wait_selection(
         mod._get_compiled_combine_wait(
             layout=lay_s, my_rank=0, has_addend=False, device=torch.device("cpu")
         )
-        assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 8
-        assert recorded_specs["comm.pcie_ep_combine_push"].version == 8
-        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 9
+        assert recorded_specs["comm.pcie_ep_dispatch_wait"].version == 9
+        assert recorded_specs["comm.pcie_ep_combine_push"].version == 9
+        assert recorded_specs["comm.pcie_ep_combine_wait"].version == 10
     finally:
         with mod._EP_A2A_CACHE_LOCK:
             mod._EP_A2A_CACHE.clear()
@@ -3478,7 +3478,6 @@ def _multigpu_ep_a2a_worker(
         aux_stream = torch.cuda.Stream(device=device)
         main_stream = torch.cuda.current_stream(device)
         ev_handoff = torch.cuda.Event()
-        ev_done = torch.cuda.Event()
         for step in range(5):
             xs_cpu, adds_cpu, ids_cpu, ws_cpu = _multigpu_ep_a2a_make_inputs(
                 step=step,
@@ -3506,9 +3505,8 @@ def _multigpu_ep_a2a_worker(
 
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
+            # Rely on PCIeEpAllToAll's built-in cross-stream event sync (no manual aux->main event).
             ep.dispatch_start(x_r, ids_r, w_r, stream=aux_stream)
-            ev_done.record(aux_stream)
-            main_stream.wait_event(ev_done)
             res = ep.dispatch_wait()
             assert res.values.shape == (world_size * m_small, hidden)
             assert res.send_peer_slot.shape == (m_small, world_size)
@@ -3517,8 +3515,6 @@ def _multigpu_ep_a2a_worker(
             ev_handoff.record(main_stream)
             aux_stream.wait_event(ev_handoff)
             ep.combine_start(ep_out, stream=aux_stream)
-            ev_done.record(aux_stream)
-            main_stream.wait_event(ev_done)
             out = ep.combine_wait(ep_out, addend=add_r)
             torch.cuda.synchronize(device)
 
@@ -3537,6 +3533,7 @@ def _multigpu_ep_a2a_worker(
                 )
                 return (
                     f"step={step} rank={rank} codecs={dispatch_codec}/{combine_codec} "
+                    f"pdl={os.environ.get('B12X_PCIE_EP_A2A_PDL', '<default>')} "
                     f"ov={ov_d} "
                     f"recv_counts={rb.read_i64(res.recv_counts)} "
                     f"recv_offsets={rb.read_i64(res.recv_offsets)} "
@@ -3615,12 +3612,12 @@ def _multigpu_ep_a2a_worker(
         g_out_1 = torch.empty((m_graph, hidden), dtype=torch.bfloat16, device=device)
 
         ev_g_handoffs = [torch.cuda.Event(), torch.cuda.Event()]
-        ev_g_dones = [torch.cuda.Event(), torch.cuda.Event()]
 
         def _capture_two_banks():
             for bank_i, dst in enumerate((g_out_0, g_out_1)):
                 ev_g_handoffs[bank_i].record(cap_stream)
                 aux_stream.wait_event(ev_g_handoffs[bank_i])
+                # Built-in cross-stream event sync joins aux_stream back into cap_stream for capture.
                 ep.dispatch_start(
                     x_buf,
                     ids_buf,
@@ -3629,8 +3626,6 @@ def _multigpu_ep_a2a_worker(
                     max_local_tokens=m_graph,
                     stream=aux_stream,
                 )
-                ev_g_dones[bank_i].record(aux_stream)
-                cap_stream.wait_event(ev_g_dones[bank_i])
                 res_g = ep.dispatch_wait(
                     live_local_tokens=live_buf,
                     max_local_tokens=m_graph,
@@ -3742,6 +3737,7 @@ def _multigpu_ep_a2a_worker(
             def _phase3_diag() -> str:
                 return (
                     f"replay={r_idx} rank={rank} lives={lives} "
+                    f"pdl={os.environ.get('B12X_PCIE_EP_A2A_PDL', '<default>')} "
                     f"ov={ov_g} n_valid={nv_g} bad_tail={bad_tail_g} "
                     f"recv_counts={rb.read_i64(ep._recv_counts)} "
                     f"recv_offsets={rb.read_i64(ep._recv_offsets)} "
@@ -3926,29 +3922,41 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
     )
     assert ep_arrived_words(lay) == (4 + 4) * lay.num_banks
 
-    # Simulate an SM120 device capability so the consumer PDL default turns on unless overridden.
-    monkeypatch.setattr(mod, "sm120_decode_pdl_default", lambda _dev: True)
-    monkeypatch.setattr(
-        mod,
-        "sm120_consumer_pdl_enabled",
-        lambda dev, env_var, default: (
-            False
-            if os.environ.get(env_var) == "0"
-            else (True if os.environ.get(env_var) == "1" else bool(default))
-        ),
-    )
+    import b12x._lib.utils.pdl as pdl_mod
+
+    cuda0 = torch.device("cuda", 0)
     monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
-    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
-    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    # Real sm120_consumer_pdl_enabled gate: CPU is always False, SM90 is False,
+    # SM120 and SM121 default True and obey op-specific > global env precedence.
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 120)
     assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is False
+    assert mod._ep_a2a_pdl_enabled(cuda0) is True
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert mod._ep_a2a_pdl_enabled(cuda0) is False
     monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
-    assert mod._ep_a2a_pdl_enabled(torch.device("cpu")) is True
+    assert mod._ep_a2a_pdl_enabled(cuda0) is True
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
+    assert mod._ep_a2a_pdl_enabled(cuda0) is False
+    monkeypatch.delenv("B12X_PCIE_EP_A2A_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 121)
+    assert mod._ep_a2a_pdl_enabled(cuda0) is True
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 90)
+    assert mod._ep_a2a_pdl_enabled(cuda0) is False
+    monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "1")
+    assert mod._ep_a2a_pdl_enabled(cuda0) is False
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev=None: 120)
 
     # Verify all 5 compile specs bump versions and separate cache keys across use_pdl / per_peer_release.
     recorded: list[tuple[str, object, object]] = []
     with mod._EP_A2A_CACHE_LOCK:
         saved_cache = dict(mod._EP_A2A_CACHE)
         mod._EP_A2A_CACHE.clear()
+    monkeypatch.setattr(mod, "_cuda_device_context", lambda _dev: mod.nullcontext())
     monkeypatch.setattr(mod, "make_ptr", lambda *a, **kw: 0)
     monkeypatch.setattr(mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None)
     monkeypatch.setattr(
@@ -3967,33 +3975,29 @@ def test_pcie_ep_a2a_pdl_toggle_cache_keys_and_per_peer_arrived_guard(monkeypatc
             local_experts=32,
             topk=6,
             interleaved=True,
-            device=torch.device("cpu"),
+            device=cuda0,
         )
-        mod._get_compiled_dispatch_push(
-            layout=lay, my_rank=0, device=torch.device("cpu")
-        )
-        mod._get_compiled_dispatch_wait(
-            layout=lay, my_rank=0, device=torch.device("cpu")
+        mod._get_compiled_dispatch_push(layout=lay, my_rank=0, device=cuda0)
+        mod._get_compiled_dispatch_wait(layout=lay, my_rank=0, device=cuda0)
+        mod._get_compiled_combine_push(
+            layout=lay, my_rank=0, device=cuda0, per_peer_release=True
         )
         mod._get_compiled_combine_push(
-            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
-        )
-        mod._get_compiled_combine_push(
-            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=False
+            layout=lay, my_rank=0, device=cuda0, per_peer_release=False
         )
         mod._get_compiled_combine_wait(
-            layout=lay, my_rank=0, has_addend=True, device=torch.device("cpu")
+            layout=lay, my_rank=0, has_addend=True, device=cuda0
         )
         monkeypatch.setenv("B12X_PCIE_EP_A2A_PDL", "0")
         mod._get_compiled_combine_push(
-            layout=lay, my_rank=0, device=torch.device("cpu"), per_peer_release=True
+            layout=lay, my_rank=0, device=cuda0, per_peer_release=True
         )
         by_id = {kid: spec for kid, spec, _ in recorded}
-        assert by_id["comm.pcie_ep_route_plan"].version == 5
-        assert by_id["comm.pcie_ep_dispatch_push"].version == 7
-        assert by_id["comm.pcie_ep_dispatch_wait"].version == 8
-        assert by_id["comm.pcie_ep_combine_push"].version == 8
-        assert by_id["comm.pcie_ep_combine_wait"].version == 9
+        assert by_id["comm.pcie_ep_route_plan"].version == 6
+        assert by_id["comm.pcie_ep_dispatch_push"].version == 8
+        assert by_id["comm.pcie_ep_dispatch_wait"].version == 9
+        assert by_id["comm.pcie_ep_combine_push"].version == 9
+        assert by_id["comm.pcie_ep_combine_wait"].version == 10
         # Expect 3 distinct combine_push compiles: (pdl=1,ppr=1), (pdl=1,ppr=0), (pdl=0,ppr=1).
         cp_entries = [
             (spec, launcher)
@@ -4125,6 +4129,7 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     )
     assert "griddepcontrol.wait" in ptx_rp
     assert "griddepcontrol.launch_dependents" in ptx_rp
+    assert "st.relaxed.gpu.global.u32" in ptx_rp
 
     # 2. DispatchPush (PDL wait + launch_dependents)
     ptx_dp = _compile_and_ptxas_check(
@@ -4145,6 +4150,15 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     )
     assert "griddepcontrol.wait" in ptx_dp
     assert "griddepcontrol.launch_dependents" in ptx_dp
+    assert ptx_dp.index("griddepcontrol.wait") < ptx_dp.index(
+        "ld.relaxed.gpu.global.u32"
+    )
+    assert ptx_dp.rindex("st.release.sys.global.u64") < ptx_dp.index(
+        "griddepcontrol.launch_dependents"
+    )
+    assert ptx_dp.rindex("st.relaxed.gpu.global.u32") < ptx_dp.index(
+        "griddepcontrol.launch_dependents"
+    )
 
     # 3. DispatchWait (PDL wait + launch_dependents)
     ptx_dw = _compile_and_ptxas_check(
@@ -4167,6 +4181,15 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     )
     assert "griddepcontrol.wait" in ptx_dw
     assert "griddepcontrol.launch_dependents" in ptx_dw
+    assert ptx_dw.index("griddepcontrol.wait") < ptx_dw.index(
+        "ld.relaxed.gpu.global.u32"
+    )
+    assert ptx_dw.index("griddepcontrol.wait") < ptx_dw.index(
+        "ld.acquire.sys.global.u64"
+    )
+    assert ptx_dw.rindex("st.relaxed.gpu.global.u32") < ptx_dw.index(
+        "griddepcontrol.launch_dependents"
+    )
 
     # 4. CombinePush (asymmetric peer ordering + per_peer_release + PDL wait & launch_dependents)
     ptx_cp = _compile_and_ptxas_check(
@@ -4191,6 +4214,15 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     assert "griddepcontrol.launch_dependents" in ptx_cp
     assert "st.release.sys.global.u64" in ptx_cp
     assert "atom.release.gpu.global.inc.u32" in ptx_cp
+    assert ptx_cp.index("griddepcontrol.wait") < ptx_cp.index(
+        "ld.relaxed.gpu.global.u32"
+    )
+    assert ptx_cp.rindex("st.release.sys.global.u64") < ptx_cp.index(
+        "griddepcontrol.launch_dependents"
+    )
+    assert ptx_cp.rindex("st.relaxed.gpu.global.u32") < ptx_cp.index(
+        "griddepcontrol.launch_dependents"
+    )
 
     # 5. CombineWait (PDL wait + launch_dependents)
     ptx_cw = _compile_and_ptxas_check(
@@ -4212,6 +4244,15 @@ def test_pcie_ep_a2a_all_five_kernels_pdl_and_per_peer_combine_ptx_zero_spill_sm
     )
     assert "griddepcontrol.wait" in ptx_cw
     assert "griddepcontrol.launch_dependents" in ptx_cw
+    assert ptx_cw.index("griddepcontrol.wait") < ptx_cw.index(
+        "ld.relaxed.gpu.global.u32"
+    )
+    assert ptx_cw.index("griddepcontrol.wait") < ptx_cw.index(
+        "ld.acquire.sys.global.u64"
+    )
+    assert ptx_cw.rindex("st.relaxed.gpu.global.u32") < ptx_cw.index(
+        "griddepcontrol.launch_dependents"
+    )
 
 
 def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 0):

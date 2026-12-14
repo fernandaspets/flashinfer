@@ -67,18 +67,42 @@ def _assert_single_thread_live_local_smem_broadcast(
     uses = [
         i
         for i, line in enumerate(lines)
-        if re.search(rf"ld\.global\.[^\[]*\[{re.escape(ptr_reg)}\]", line)
+        if re.search(
+            rf"ld\.(?:relaxed\.gpu\.)?global\.[^\[]*\[{re.escape(ptr_reg)}\]", line
+        )
     ]
     assert len(uses) == 1, (
         f"expected exactly 1 global load of live_local ({ptr_reg}), found {len(uses)}"
     )
     load_idx = uses[0]
 
-    # Preceding instructions must guard this load with tid == expected_tid.
-    pre_window = "\n".join(lines[max(0, load_idx - 4) : load_idx])
-    assert re.search(
-        rf"setp\.ne\.b32\s+%p\d+,\s+%r\d+,\s+{expected_tid};", pre_window
-    ), f"expected tid == {expected_tid} guard before live_local load:\n{pre_window}"
+    # Preceding instructions must guard this load with tid == expected_tid and matching polarity:
+    # setp.ne branches around the load (@%p bra) or predicates the load (@!%p ld), while
+    # setp.eq branches around with @!%p bra or predicates the load directly with @%p ld.
+    pre_start = max(0, load_idx - 8)
+    pre_window = "\n".join(lines[pre_start : load_idx + 1])
+    pred_match = re.search(
+        rf"setp\.(ne|eq)\.b32\s+(%p\d+),\s+%r\d+,\s+{expected_tid};",
+        "\n".join(lines[pre_start:load_idx]),
+    )
+    assert pred_match is not None, (
+        f"expected tid == {expected_tid} guard before live_local load:\n{pre_window}"
+    )
+    cmp_op, pred_reg = pred_match.group(1), pred_match.group(2)
+    guard_slice = "\n".join(lines[pre_start : load_idx + 1])
+    if cmp_op == "ne":
+        polarity_ok = bool(
+            re.search(rf"@{re.escape(pred_reg)}\s+bra\b", guard_slice)
+            or re.search(rf"@!{re.escape(pred_reg)}\s+ld\.", lines[load_idx])
+        )
+    else:
+        polarity_ok = bool(
+            re.search(rf"@!{re.escape(pred_reg)}\s+bra\b", guard_slice)
+            or re.search(rf"@{re.escape(pred_reg)}\s+ld\.", lines[load_idx])
+        )
+    assert polarity_ok, (
+        f"expected matching predicate polarity for setp.{cmp_op} {pred_reg}:\n{guard_slice}"
+    )
 
     # Following instructions must clamp and store into shared memory before bar.sync 0.
     post_window = "\n".join(lines[load_idx : min(len(lines), load_idx + 60)])
