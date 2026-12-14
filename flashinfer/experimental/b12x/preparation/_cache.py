@@ -94,8 +94,13 @@ class SelectionCache:
                 "selection_checkpoint": selection_checkpoint,
             }
             file_namespace["checkpoint"] = selection_checkpoint
+            file_namespace["selection_checkpoint"] = selection_checkpoint
             self.identity = {**strict_identity, "namespace": file_namespace}
-        elif "checkpoint" in file_namespace and "workload_schema" in file_namespace:
+        elif (
+            "checkpoint" in file_namespace
+            and "workload_schema" in file_namespace
+            and "selection_checkpoint" not in file_namespace
+        ):
             # Recipe flags are folded into the caller's opaque checkpoint digest
             # for forward caches and exported cores, while individual kernel
             # choice keys already carry query, program, dependency and protocol

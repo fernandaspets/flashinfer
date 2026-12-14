@@ -148,6 +148,14 @@ def test_explicit_selection_checkpoint_scopes_strictly_and_isolates_progress(
             )
         )
 
+    # Reloading via SelectionCache(root, cache.identity) must stay idempotent
+    # even when both checkpoint and workload_schema are present.
+    reloaded = SelectionCache(tmp_path, seed.selection_cache().identity)
+    assert reloaded.identity == seed.selection_cache().identity
+    assert reloaded.path == seed.selection_cache().path
+    assert reloaded._shared_checkpoint is False
+    assert reloaded.get("shape") == seed.selection_cache().get("shape")
+
 
 def test_legacy_checkpoint_sibling_hydrates_readonly_and_promotes(
     cache_device,

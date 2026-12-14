@@ -622,7 +622,7 @@ def select(job, obligation, selections):
     )
     matched_kind = None
     record = None
-    for source in ranked_records:
+    for idx, source in enumerate(ranked_records):
         candidate_record = source["record"]
         source_kind = source["hit_kind"]
         choices = _record_choices(candidate_record)
@@ -649,7 +649,7 @@ def select(job, obligation, selections):
                     job, obligation, missing, set(admitted_set)
                 )
                 fit_peers = yield from exchange(
-                    requirement, "cache_fit", fits=local_fits
+                    requirement, f"cache_fit/{idx}", fits=local_fits
                 )
                 if not all(peer["fits"] for peer in fit_peers):
                     continue
@@ -958,20 +958,20 @@ def _restored(job, obligation):
     every member are skipped, at the slowest member's latency, so all members
     run the same pairs.
     """
-    local = {}
-    if obligation.key is not None:
-        cache = job.session._race_progress_cache()
-        indices = range(len(obligation.candidates))
-        local = job._restored_measurements(obligation, cache, indices)
-        local.update(
-            (
-                yield from job._restore_after_publish(
-                    obligation,
-                    cache,
-                    [index for index in indices if index not in local],
-                )
+    if obligation.key is None:
+        return {}
+    cache = job.session._race_progress_cache()
+    indices = range(len(obligation.candidates))
+    local = job._restored_measurements(obligation, cache, indices)
+    local.update(
+        (
+            yield from job._restore_after_publish(
+                obligation,
+                cache,
+                [index for index in indices if index not in local],
             )
         )
+    )
     peers = yield from exchange(
         obligation.request.collective,
         "restored",
@@ -1136,6 +1136,7 @@ def race(job, obligation, *, bucket=None):
                     live,
                     ledger=ledger,
                 )
+                record_lazy_runtime(champion)
                 champion.latency_us = restored[champion_index]
         for index, (assignment, config) in pending:
             compile_before = ledger.phase_seconds.get("compile", 0.0)

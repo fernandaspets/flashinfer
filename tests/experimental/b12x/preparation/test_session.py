@@ -3616,3 +3616,51 @@ def test_effective_collective_rounds_consistent_across_measurement_collective_le
     assert checkpoint_keys[0] == checkpoint_keys[1]
     assert ledger_rounds == [15, 15]
     assert observed_measure_rounds and all(r == 15 for r in observed_measure_rounds)
+
+
+def test_described_candidates_separates_dynamic_autotune_effort_tiers(
+    tmp_path, monkeypatch
+):
+    """_described_candidates must key on effort so dynamic-effort contracts do not collide."""
+    from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
+    from b12x.preparation.tuning import ParameterSpace
+
+    _deterministic_timer(monkeypatch)
+    base_contract = contract(default=1, values=(1, 2, 3, 4))
+
+    def dynamic_parameters(_query, _device):
+        effort = capture_autotune_effort()
+        return ParameterSpace.create(
+            base_contract.knobs,
+            values={
+                "width": (1, 2) if effort is AutotuneEffort.DEFAULT else (1, 2, 3, 4)
+            },
+            autotune_effort=effort,
+        )
+
+    dynamic_contract = replace(
+        base_contract,
+        component_id="test.dynamic_effort_cache",
+        parameters=dynamic_parameters,
+    )
+
+    def make_req():
+        return request(
+            name="dyn",
+            tuning=dynamic_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+
+    with session(tmp_path) as engine:
+        monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "default")
+        engine._autotune_effort = AutotuneEffort.DEFAULT
+        res_default = engine.prepare((make_req(),))
+        assert res_default.benchmarked_candidates == 2
+
+        monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "audit")
+        engine._autotune_effort = AutotuneEffort.AUDIT
+        res_audit = engine.prepare((make_req(),))
+        assert res_audit.benchmarked_candidates == 4
+        assert len(engine._described_candidates) == 2

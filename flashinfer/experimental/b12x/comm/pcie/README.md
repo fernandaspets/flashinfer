@@ -195,8 +195,9 @@ boundaries. Coordinators must propagate preparation exceptions to every member.
 
 Collective candidates execute on the whole group; they are not divided among
 the individual-kernel tuner's candidate shards. Independent TP replicas tune
-their own communication group. The selection key includes the ordered GPU UUIDs,
-rank-local query/program identities, and measurement policy. A valid cached
+their own communication group. The selection key is silicon-hardware keyed
+(board-UUID-independent) and includes the capacity-stripped rank-local
+query/program identities and measurement policy. A valid cached
 record from any member is adopted by the group. Cache-only mode fails if none
 has a record. Interrupted collective races restart; completed selections reuse
 the ordinary selection cache.

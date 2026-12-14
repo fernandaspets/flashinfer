@@ -155,7 +155,7 @@ def _extent(data, offset):
     return max(end, 1)
 
 
-def _cubin_digest(data, offset):
+def _cubin_digest(data, offset, prefix=None):
     machine, e_flags, sections = _sections(data, offset)
     if machine != EM_CUDA:
         raise _ElfError("not a cubin")
@@ -172,7 +172,7 @@ def _cubin_digest(data, offset):
         elif name.startswith(".nv.info"):
             fields = ("info", kind, size)
         elif name.startswith((".nv.shared.", ".nv.local.", ".nv.constant0.")):
-            fields = (name.split(".", 3)[2], kind, align, size)
+            fields = (_scrub_name(name, prefix), kind, align, size)
             body = b""
         elif name.startswith((".nv.constant", ".nv.global.init")):
             bank = (
@@ -312,11 +312,12 @@ def artifact_digest(data, cache_key=None):
     """Digest normalized host launch sections and embedded cubins; ``None`` if invalid."""
     raw = bytes(data)
     cubins = []
+    prefix = _key_prefix(cache_key)
     # Offset 0 is the host relocatable object itself.
     position = raw.find(_ELF_MAGIC, 1)
     while position >= 0:
         try:
-            cubin_hash = _cubin_digest(raw, position)
+            cubin_hash = _cubin_digest(raw, position, prefix)
             extent = _extent(raw, position)
             cubins.append((position, position + extent, cubin_hash))
             position = raw.find(_ELF_MAGIC, position + extent)
@@ -325,7 +326,7 @@ def artifact_digest(data, cache_key=None):
     if not cubins:
         return None
     try:
-        host = _host_digest(raw, cubins, _key_prefix(cache_key))
+        host = _host_digest(raw, cubins, prefix)
     except (_ElfError, struct.error):
         return None
     cubin_hashes = tuple(entry[2] for entry in cubins)

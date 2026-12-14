@@ -359,16 +359,24 @@ def strip_capacity_metadata(surface: str, call, setup):
     return call_dict, setup_dict
 
 
-def _encode_query(query: PcieQuery) -> dict:
-    call, setup = strip_capacity_metadata(query.surface, query.call, query.setup)
+def encode_raw_query(query: PcieQuery) -> dict:
+    """Serialize a ``PcieQuery`` with its raw unstripped call/setup metadata."""
     return {
         "surface": query.surface,
         "world_size": query.world_size,
         "rank": query.rank,
         "topology": query.topology,
-        "call": call,
-        "setup": setup,
+        "call": query.call,
+        "setup": query.setup,
     }
+
+
+def _encode_query(query: PcieQuery) -> dict:
+    call, setup = strip_capacity_metadata(query.surface, query.call, query.setup)
+    raw = encode_raw_query(query)
+    raw["call"] = call
+    raw["setup"] = setup
+    return raw
 
 
 TUNING = replace(

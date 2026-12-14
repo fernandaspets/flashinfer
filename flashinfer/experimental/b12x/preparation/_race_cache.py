@@ -168,7 +168,8 @@ class RaceCache:
                         )
                     connection.execute("COMMIT")
                 except BaseException:
-                    connection.execute("ROLLBACK")
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
                     raise
                 if len(rows) < RESTORE_BACKFILL_CHUNK:
                     return
@@ -382,7 +383,8 @@ class RaceCache:
             )
             connection.execute("COMMIT")
         except BaseException:
-            connection.execute("ROLLBACK")
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
             raise
 
     def ledger_records(self, key=None):

@@ -2369,7 +2369,9 @@ class PreparationJob:
         contract = plan.contract
         state = obligation.discovery
         if state is None or state.done:
-            cached = self._described_candidates.get(_declaration_key(plan))
+            cached = self._described_candidates.get(
+                self._candidate_catalog_key(obligation)
+            )
             if cached is not None:
                 (
                     obligation.candidate_program_identity,
@@ -2474,7 +2476,7 @@ class PreparationJob:
         state.done = True
         if obligation.request is self._active_request:
             self._candidates_described = len(obligation.candidates)
-        self._described_candidates[_declaration_key(obligation.request.plan)] = (
+        self._described_candidates[self._candidate_catalog_key(obligation)] = (
             obligation.candidate_program_identity,
             dict(obligation.compiled),
             dict(obligation.programs),
@@ -2499,15 +2501,11 @@ class PreparationJob:
             for name in obligation.request.dependencies
             if name in self._selections
         )
-        base = (declaration, self.session.device.identity, effort, dep_configs)
-        if self.session._scratch_limit is None:
-            return base
         return (
-            *base,
-            tuple(
-                (FrozenMapping(assignment), self._payload(obligation, config))
-                for assignment, config in obligation.candidates
-            ),
+            declaration,
+            self.session.device.identity,
+            effort,
+            dep_configs,
         )
 
     def _discover_candidates(self, obligation, state, wait):

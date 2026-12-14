@@ -20,6 +20,7 @@ from b12x.preparation._efficiency import capture_autotune_effort
 from ._tuning import (
     PAIRWISE_THREADS,
     PAIRWISE_BLOCKS,
+    encode_raw_query,
     pairwise_device,
     PcieQuery,
     TUNING as NATIVE,
@@ -720,17 +721,7 @@ def plan(
         world_size=first.world_size,
         rank=first.rank,
         alternatives=FrozenMapping(
-            {
-                name: {
-                    "surface": q.surface,
-                    "world_size": q.world_size,
-                    "rank": q.rank,
-                    "topology": q.topology,
-                    "call": q.call,
-                    "setup": q.setup,
-                }
-                for name, (q, runtime) in alternatives.items()
-            }
+            {name: encode_raw_query(q) for name, (q, runtime) in alternatives.items()}
         ),
         default=CollectiveConfig(
             implementation=default,

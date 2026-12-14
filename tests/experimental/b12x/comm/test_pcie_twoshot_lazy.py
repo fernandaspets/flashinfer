@@ -595,3 +595,142 @@ def test_collective_race_lazy_protocol_multi_rank_agreement_and_mismatch(monkeyp
     rt_ok = _ProtocolLazyRuntime("custom-lazy", releasable=True)
     _run_race(rt_ok, lambda p: p, lambda p: p)
     assert rt_ok.released == 1
+
+
+def test_collective_race_releases_losing_restored_lazy_champion(monkeypatch):
+    """Restored lazy champion defeated by a pending challenger must still be released."""
+    from b12x.preparation import _collective as collective
+    from b12x.preparation.types import CollectiveRequirement, FrozenMapping
+
+    class _ProtocolLazyRuntime:
+        def __init__(self, key: str):
+            self._key = key
+            self.released = 0
+
+        def lazy_storage_key(self):
+            return self._key
+
+        def can_release_storage(self):
+            return True
+
+        def release_storage(self):
+            self.released += 1
+
+    rt_lazy = _ProtocolLazyRuntime("restored-lazy-champ")
+    non_lazy_rt = SimpleNamespace()
+
+    def fake_prepare_trial(
+        _job, _obligation, index, assignment, config, live, **_kwargs
+    ):
+        if False:
+            yield
+        rt = rt_lazy if index == 0 else non_lazy_rt
+        trial = SimpleNamespace(
+            index=index,
+            assignment=assignment,
+            config=config,
+            state=SimpleNamespace(runtime=rt),
+            call=SimpleNamespace(benchmark_repetitions=1),
+            latency_us=None,
+            close=lambda: None,
+        )
+        live.append(trial)
+        return trial
+
+    def fake_measure(trials, **_kwargs):
+        if False:
+            yield
+        return SimpleNamespace(
+            latencies_us=(10.0, 2.0),
+            winner_index=1,
+            samples_us=((10.0,), (2.0,)),
+            champion_samples_us=(10.0,),
+            challenger_samples_us=(2.0,),
+            decisive=True,
+        )
+
+    monkeypatch.setattr(collective, "_prepare_trial", fake_prepare_trial)
+    monkeypatch.setattr(
+        collective,
+        "RaceLedger",
+        lambda **_kwargs: SimpleNamespace(
+            phase_seconds={},
+            add_phase=lambda *_a, **_k: None,
+            prepared=lambda *_a, **_k: None,
+            compared=lambda *_a, **_k: None,
+            finished=lambda *_a, **_k: None,
+            commit=lambda *_a, **_k: None,
+            observer=lambda *_a, **_k: None,
+            batch=lambda *_a, **_k: None,
+        ),
+    )
+
+    def fake_restore_after_publish(_ob, _cache, _idx):
+        if False:
+            yield
+        return {}
+
+    job = SimpleNamespace(
+        session=SimpleNamespace(
+            _race_progress_cache=lambda: None,
+            device=SimpleNamespace(ordinal=0, identity=None),
+            _cache=None,
+            _autotune_effort="default",
+            _scratch_limit=None,
+            _synchronize=lambda: None,
+            _plans=(),
+            reclaim_programs_enabled=False,
+            rounds=1,
+            compile_workers=0,
+        ),
+        _timing=SimpleNamespace(
+            record=lambda *a, **k: None, span=lambda *a, **k: nullcontext()
+        ),
+        _program_cache={},
+        _maybe_reclaim_device_pressure=lambda: None,
+        _measure=fake_measure,
+        _restored=0,
+        _benchmarked=0,
+        _candidates_prepared=0,
+        _batch_index=0,
+        _batch_candidates=0,
+        _restored_measurements=lambda _ob, _cache, _idx: {0: 10.0},
+        _restore_after_publish=fake_restore_after_publish,
+        _selection=lambda ob, cfg, src, asgn: SimpleNamespace(
+            config=cfg, source=src, assignment=asgn
+        ),
+    )
+    obligation = SimpleNamespace(
+        request=SimpleNamespace(
+            name="ar",
+            collective=CollectiveRequirement(key="ar", ranks=(0, 1)),
+            finalist_policy=None,
+            plan=SimpleNamespace(contract=SimpleNamespace()),
+        ),
+        candidates=[
+            (FrozenMapping({"impl": "lazy"}), "cfg_lazy"),
+            (FrozenMapping({"impl": "fast"}), "cfg_fast"),
+        ],
+        coverage={},
+        key="non-none-key",
+        cache_pending=False,
+    )
+    gen = collective.race(job, obligation)
+    req = next(gen)
+    assert req.step == "restored"
+    req = gen.send(
+        (SimpleNamespace(payload=req.payload), SimpleNamespace(payload=req.payload))
+    )
+    assert req.step == "selected"
+    assert req.payload["lazy_keys"] == ("restored-lazy-champ",)
+    req = gen.send(
+        (SimpleNamespace(payload=req.payload), SimpleNamespace(payload=req.payload))
+    )
+    assert req.step == "release_lazy"
+    assert req.payload["releasable"] == (True,)
+    with pytest.raises(StopIteration) as stop:
+        gen.send(
+            (SimpleNamespace(payload=req.payload), SimpleNamespace(payload=req.payload))
+        )
+    assert stop.value.value.config == "cfg_fast"
+    assert rt_lazy.released == 1
