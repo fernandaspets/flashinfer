@@ -2662,6 +2662,16 @@ class PCIeDmaAllReduce:
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = self._resolve_rs_1hop(p2p_done_event=p2p_done_event)
+        if (
+            not use_1hop
+            and world > 2
+            and getattr(self, "_scratch_slots", 2 * (world - 1)) < 2 * world - 3
+        ):
+            raise ValueError(
+                "ring reduce_scatter for world_size > 2 requires at least "
+                f"{2 * world - 3} scratch slots (got {self._scratch_slots}); "
+                "enable use_rs_1hop=True or allocate with all_reduce_capable=True"
+            )
         if not use_1hop:
             self._begin_done_barrier(use_memop=use_memop)
         self._input_ready.record(main)
@@ -2891,15 +2901,6 @@ class PCIeDmaAllReduce:
                     )
             return out
 
-        if (
-            world > 2
-            and getattr(self, "_scratch_slots", 2 * (world - 1)) < 2 * world - 3
-        ):
-            raise ValueError(
-                "ring reduce_scatter for world_size > 2 requires at least "
-                f"{2 * world - 3} scratch slots (got {self._scratch_slots}); "
-                "enable use_rs_1hop=True or allocate with all_reduce_capable=True"
-            )
         copy_stream.wait_event(self._input_ready)
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
@@ -3520,6 +3521,10 @@ class PCIeDmaAllReduce:
             # The final slot is beyond both transport layouts for supported worlds.
             slot = FLAG_SLOTS - 1
             flag = self._flag_ptr(self.rank, slot)
+            # Load-bearing 2-publish balance: dma_wait_prev_flag consumes wait_c
+            # (0 -> 1, expecting flag >= 0) and dma_wait_flag below consumes wait_c
+            # (1 -> 2, expecting flag >= 2). Both dma_set_flag calls are required
+            # so flag == send_c == wait_c stays in lockstep across repeat primes.
             self._kernels.dma_wait_prev_flag(flag, self._wait_counter_ptr(slot))
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))

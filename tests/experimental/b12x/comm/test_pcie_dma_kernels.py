@@ -359,6 +359,13 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
         ch._eager_replays = {}
         ch._flags_base = list(flags_base)
         ch._scratch_base = list(scratch_base)
+        ch._scratch_u8_views = [
+            slabs[r][
+                flags_bytes + s * shard_capacity : flags_bytes
+                + (s + 1) * shard_capacity
+            ]
+            for s in range(world - 1)
+        ]
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
@@ -418,7 +425,7 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
 
     done_slot = FLAG_SLOTS - 2
     ring_ops_run = 0
-    for op_kind in ("ag", "rs", "ar", "a2a", "ag", "rs"):
+    for op_kind in ("ag", "rs", "ar", "a2a", "ag_scratch", "ag", "rs"):
         for r in range(world):
             logs[r].clear()
             cur_rank[0] = r
@@ -428,6 +435,17 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
                     torch.zeros(shard_elems, dtype=torch.bfloat16),
                     out=torch.zeros(world, shard_elems, dtype=torch.bfloat16),
                 )
+            elif op_kind == "ag_scratch":
+                states[r].run_all_gather_to_scratch(
+                    torch.zeros(shard_elems, dtype=torch.bfloat16),
+                )
+                # Before release, gather must NOT have published done_slot yet.
+                assert not any(
+                    ev[0] == "set_flag"
+                    and ev[2] == channels[r]._flag_ptr((r - 1) % world, done_slot)
+                    for ev in logs[r]
+                )
+                states[r].release_all_gather_scratch()
             elif op_kind == "rs":
                 states[r].run_reduce_scatter(
                     torch.zeros(world, shard_elems, dtype=torch.bfloat16),
@@ -477,3 +495,363 @@ def test_ring_deferred_done_wait_interleaved_ops_cpu_dag(monkeypatch) -> None:
             for r in range(world):
                 assert int(channels[r]._send_counters[done_slot].item()) == ring_ops_run
                 assert int(channels[r]._wait_counters[done_slot].item()) == ring_ops_run
+
+
+def test_ring_reduce_scatter_insufficient_scratch_does_not_advance_done_counter(
+    monkeypatch,
+) -> None:
+    """Validation failure on insufficient _scratch_slots must not launch dma_wait_prev_flag."""
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie._dma_preparation import _DmaExecutionState
+    from b12x.comm.pcie.pcie_dma import FLAG_SLOTS, FLAG_STRIDE, PCIeDmaAllReduce
+
+    world = 4
+    shard_elems = 128
+    shard_capacity = 256
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    slab = torch.zeros(flags_bytes + (world - 1) * shard_capacity, dtype=torch.uint8)
+
+    ch = PCIeDmaAllReduce.__new__(PCIeDmaAllReduce)
+    ch.rank, ch.world_size = 0, world
+    ch.device = torch.device("cpu")
+    ch.max_bytes = world * shard_capacity
+    ch.shard_capacity = shard_capacity
+    ch.min_bytes = 0
+    ch._scratch_slots = world - 1  # all_reduce_capable=False -> 3 < 2*4 - 3 = 5
+    ch._fp8 = ""
+    ch._fp8_stage = None
+    ch._fp8_stage_stride = 0
+    ch._pieces_override = 1
+    ch._closed = False
+    ch._capture_context_depth = 0
+    ch._eager_replays = {}
+    ch._flags_base = [slab.data_ptr()] * world
+    ch._scratch_base = [slab.data_ptr() + flags_bytes] * world
+    ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._send_counters_base = ch._send_counters.data_ptr()
+    ch._wait_counters_base = ch._wait_counters.data_ptr()
+    ch._wait_done_base = ch._wait_done.data_ptr()
+    ch._copy_stream = object()
+    ch._flag_stream = object()
+    ch._piece_events = []
+    ch._copied_events = []
+    ch._sent_events = []
+    ch._input_ready = SimpleNamespace(record=lambda _s: calls.append("record"))
+    calls: list[str] = []
+    ch._kernels = SimpleNamespace(
+        dma_wait_prev_flag=lambda *_a: calls.append("wait_prev_flag"),
+        dma_set_flag=lambda *_a: calls.append("set_flag"),
+    )
+    st = _DmaExecutionState(
+        query=SimpleNamespace(rank=0, world_size=world), runtime=ch, launchers=None
+    )
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: object())
+
+    with pytest.raises(ValueError, match="requires at least 5 scratch slots"):
+        st.run_reduce_scatter(
+            torch.zeros(world, shard_elems, dtype=torch.bfloat16),
+            out=torch.zeros(1, shard_elems, dtype=torch.bfloat16),
+        )
+    assert calls == []
+    assert int(ch._wait_counters[FLAG_SLOTS - 2].item()) == 0
+
+
+def test_prime_prepared_double_invocation_balances_flag_counters(monkeypatch) -> None:
+    """Calling _prime_prepared twice keeps flag == send_counter == wait_counter on slot FLAG_SLOTS - 1."""
+    import ctypes
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie._dma_preparation import _DmaExecutionState
+    from b12x.comm.pcie.pcie_dma import FLAG_SLOTS, FLAG_STRIDE, PCIeDmaAllReduce
+
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    slab = torch.zeros(flags_bytes + 256, dtype=torch.uint8)
+
+    ch = PCIeDmaAllReduce.__new__(PCIeDmaAllReduce)
+    ch.rank, ch.world_size = 0, 4
+    ch.device = torch.device("cpu")
+    ch._use_memop_sync = False
+    ch._fp8 = ""
+    ch._flags_base = [slab.data_ptr()] * 4
+    ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._send_counters_base = ch._send_counters.data_ptr()
+    ch._wait_counters_base = ch._wait_counters.data_ptr()
+    ch._wait_done_base = ch._wait_done.data_ptr()
+
+    class _SimKernels:
+        def install(self, _launchers):
+            pass
+
+        def dma_wait_prev_flag(self, fptr, cptr):
+            c = ctypes.c_uint32.from_address(cptr)
+            f = ctypes.c_uint32.from_address(fptr)
+            exp = c.value
+            c.value = (exp + 1) & 0xFFFFFFFF
+            assert f.value == exp
+
+        def dma_set_flag(self, fptr, cptr):
+            c = ctypes.c_uint32.from_address(cptr)
+            f = ctypes.c_uint32.from_address(fptr)
+            c.value = (c.value + 1) & 0xFFFFFFFF
+            f.value = c.value
+
+        def dma_wait_flag(self, fptr, cptr):
+            c = ctypes.c_uint32.from_address(cptr)
+            f = ctypes.c_uint32.from_address(fptr)
+            c.value = (c.value + 1) & 0xFFFFFFFF
+            assert f.value == c.value
+
+        def dma_copy(self, *_a):
+            pass
+
+        def dma_sm_copy(self, *_a):
+            pass
+
+        def dma_add(self, *_a, wait=None):
+            if wait is not None:
+                self.dma_wait_flag(wait[0], wait[1])
+
+        def dma_add3(self, *_a, **_kw):
+            pass
+
+    ch._kernels = _SimKernels()
+    st = _DmaExecutionState(
+        query=SimpleNamespace(rank=0, world_size=4), runtime=ch, launchers=None
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _d=None: SimpleNamespace(synchronize=lambda: None),
+    )
+
+    slot = FLAG_SLOTS - 1
+    flag_val = ctypes.c_uint32.from_address(ch._flag_ptr(0, slot))
+    ch._prime_prepared(st)
+    assert flag_val.value == 5
+    assert int(ch._send_counters[slot].item()) == 5
+    assert int(ch._wait_counters[slot].item()) == 5
+
+    ch._prime_prepared(st)
+    assert flag_val.value == 10
+    assert int(ch._send_counters[slot].item()) == 10
+    assert int(ch._wait_counters[slot].item()) == 10
+
+
+def test_4x4_deferred_done_wait_cpu_dag(monkeypatch) -> None:
+    """Verify TP16 4x4 RS/AG/AR deferred done-wait on _DONE_INTRA_SLOT and _DONE_CROSS_SLOT."""
+    import ctypes
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie.pcie_dma import (
+        FLAG_SLOTS,
+        FLAG_STRIDE,
+        PCIeDmaAllReduce,
+        _DONE_CROSS_SLOT,
+        _DONE_INTRA_SLOT,
+    )
+
+    world = 16
+    shard_elems = 64
+    shard_bytes = shard_elems * 2
+    shard_capacity = max(shard_bytes, 256)
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    slabs = [
+        torch.zeros(flags_bytes + 20 * shard_capacity, dtype=torch.uint8)
+        for _ in range(world)
+    ]
+    flags_base = [s.data_ptr() for s in slabs]
+    scratch_base = [s.data_ptr() + flags_bytes for s in slabs]
+
+    class _Ev:
+        def __init__(self, name, log):
+            self.name, self.log = name, log
+
+        def record(self, stream):
+            self.log.append(("record_event", stream.name, self.name))
+
+    class _St:
+        def __init__(self, name, log):
+            self.name, self.log = name, log
+
+        def wait_event(self, ev):
+            self.log.append(("wait_event", self.name, ev.name))
+
+        def wait_stream(self, other):
+            self.log.append(("wait_stream", self.name, other.name))
+
+    class _RecKernels:
+        def __init__(self, cur, log):
+            self.cur, self.log = cur, log
+
+        def dma_copy(self, dst, src, n):
+            self.log.append(("copy", self.cur().name, dst, src, n))
+
+        def dma_sm_copy(self, dst, src, n):
+            self.log.append(("sm_copy", self.cur().name, dst, src, n))
+
+        def dma_set_flag(self, f, c):
+            self.log.append(("set_flag", self.cur().name, f, c))
+
+        def dma_wait_flag(self, f, c):
+            self.log.append(("wait_flag", self.cur().name, f, c))
+
+        def dma_wait_prev_flag(self, f, c):
+            self.log.append(("wait_prev_flag", self.cur().name, f, c))
+
+        def dma_add(self, dst, a, b, elems, dtype_code, **kw):
+            self.log.append(("add", self.cur().name, dst, a, b, elems, dtype_code))
+
+    channels, logs = [], [[] for _ in range(world)]
+    active = [None] * world
+    for r in range(world):
+        ch = PCIeDmaAllReduce.__new__(PCIeDmaAllReduce)
+        ch.rank, ch.world_size = r, world
+        ch.device = torch.device("cpu")
+        ch.shard_capacity = shard_capacity
+        ch._island, ch._lane = r // 4, r % 4
+        ch._intra_nxt = 4 * ch._island + (ch._lane + 1) % 4
+        ch._intra_prv = 4 * ch._island + (ch._lane - 1) % 4
+        ch._cross_nxt = 4 * ((ch._island + 1) % 4) + ch._lane
+        ch._cross_prv = 4 * ((ch._island - 1) % 4) + ch._lane
+        ch._pieces_override = 1
+        ch._flags_base = list(flags_base)
+        ch._scratch_base = list(scratch_base)
+        ch._scratch_u8_views = [
+            slabs[r][
+                flags_bytes + s * shard_capacity : flags_bytes
+                + (s + 1) * shard_capacity
+            ]
+            for s in range(world - 1)
+        ]
+        ch._local_accum = torch.zeros(8 * shard_capacity, dtype=torch.uint8)
+        ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
+        ch._copy_stream = _St("copy", logs[r])
+        ch._flag_stream = _St("flag", logs[r])
+        ch._input_ready = _Ev("input_ready", logs[r])
+        ch._p1_done = _Ev("p1_done", logs[r])
+        ch._piece_events = [_Ev(f"p_{i}", logs[r]) for i in range(4)]
+        ch._p2_piece_events = [_Ev(f"p2_{i}", logs[r]) for i in range(4)]
+        ch._copied_intra = [_Ev(f"ci_{i}", logs[r]) for i in range(8)]
+        ch._copied_cross = [_Ev(f"cc_{i}", logs[r]) for i in range(8)]
+        ch._sent_intra = [_Ev(f"si_{i}", logs[r]) for i in range(8)]
+        ch._sent_cross = [_Ev(f"sc_{i}", logs[r]) for i in range(8)]
+        ch._kernels = _RecKernels(lambda r=r: active[r], logs[r])
+        channels.append(ch)
+
+    cur_rank = [0]
+
+    @contextmanager
+    def _fake_ctx(stream):
+        r = cur_rank[0]
+        prev = active[r]
+        active[r] = stream
+        try:
+            yield
+        finally:
+            active[r] = prev
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: active[cur_rank[0]])
+    monkeypatch.setattr(torch.cuda, "stream", _fake_ctx)
+
+    def _exec_flag(op, fptr, cptr):
+        c = ctypes.c_uint32.from_address(cptr)
+        f = ctypes.c_uint32.from_address(fptr)
+        if op == "set_flag":
+            c.value = (c.value + 1) & 0xFFFFFFFF
+            f.value = c.value
+        elif op == "wait_prev_flag":
+            exp = c.value
+            c.value = (exp + 1) & 0xFFFFFFFF
+            assert f.value == exp
+
+    expected_rounds = 0
+    for op_kind in ("rs", "ag", "ar", "rs", "ag"):
+        rounds_in_op = 2 if op_kind == "ar" else 1
+        for r in range(world):
+            logs[r].clear()
+            cur_rank[0] = r
+            active[r] = _St("main", logs[r])
+            if op_kind == "rs":
+                channels[r]._run_prepared_reduce_scatter_4x4(
+                    torch.zeros(world * shard_elems, dtype=torch.bfloat16),
+                    out=torch.zeros(shard_elems, dtype=torch.bfloat16),
+                )
+            elif op_kind == "ag":
+                channels[r]._run_prepared_all_gather_4x4(
+                    torch.zeros(shard_elems, dtype=torch.bfloat16),
+                    out=torch.zeros(world * shard_elems, dtype=torch.bfloat16),
+                )
+            else:
+                channels[r]._run_prepared_all_reduce_4x4(
+                    torch.zeros(world * shard_elems, dtype=torch.bfloat16),
+                    out=torch.zeros(world * shard_elems, dtype=torch.bfloat16),
+                )
+        # Replay all 4x4 done-slot wait_prev_flag / set_flag events in wave lockstep across ranks.
+        for wave in range(rounds_in_op):
+            expected_rounds += 1
+            for r in range(world):
+                waits = [ev for ev in logs[r] if ev[0] == "wait_prev_flag"]
+                assert len(waits) == 2 * rounds_in_op
+                w_intra, w_cross = waits[2 * wave], waits[2 * wave + 1]
+                assert w_intra == (
+                    "wait_prev_flag",
+                    "main",
+                    channels[r]._flag_ptr(r, _DONE_INTRA_SLOT),
+                    channels[r]._wait_counter_ptr(_DONE_INTRA_SLOT),
+                )
+                assert w_cross == (
+                    "wait_prev_flag",
+                    "main",
+                    channels[r]._flag_ptr(r, _DONE_CROSS_SLOT),
+                    channels[r]._wait_counter_ptr(_DONE_CROSS_SLOT),
+                )
+                _exec_flag("wait_prev_flag", w_intra[2], w_intra[3])
+                _exec_flag("wait_prev_flag", w_cross[2], w_cross[3])
+            for r in range(world):
+                done_sets = [
+                    ev
+                    for ev in logs[r]
+                    if ev[0] == "set_flag"
+                    and ev[3]
+                    in (
+                        channels[r]._send_counter_ptr(_DONE_INTRA_SLOT),
+                        channels[r]._send_counter_ptr(_DONE_CROSS_SLOT),
+                    )
+                ]
+                assert len(done_sets) == 2 * rounds_in_op
+                s_intra, s_cross = done_sets[2 * wave], done_sets[2 * wave + 1]
+                assert s_intra == (
+                    "set_flag",
+                    "main",
+                    channels[r]._flag_ptr(channels[r]._intra_prv, _DONE_INTRA_SLOT),
+                    channels[r]._send_counter_ptr(_DONE_INTRA_SLOT),
+                )
+                assert s_cross == (
+                    "set_flag",
+                    "main",
+                    channels[r]._flag_ptr(channels[r]._cross_prv, _DONE_CROSS_SLOT),
+                    channels[r]._send_counter_ptr(_DONE_CROSS_SLOT),
+                )
+                _exec_flag("set_flag", s_intra[2], s_intra[3])
+                _exec_flag("set_flag", s_cross[2], s_cross[3])
+            for r in range(world):
+                for slot in (_DONE_INTRA_SLOT, _DONE_CROSS_SLOT):
+                    assert (
+                        int(channels[r]._send_counters[slot].item()) == expected_rounds
+                    )
+                    assert (
+                        int(channels[r]._wait_counters[slot].item()) == expected_rounds
+                    )

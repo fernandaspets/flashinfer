@@ -662,10 +662,8 @@ def _warp_amax_8(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
 
 
 class _FlagLaunch:
-    def __init__(self, mode: bool | str) -> None:
-        if isinstance(mode, bool):
-            self._mode = "wait" if mode else "set"
-        elif mode in ("set", "wait", "wait_prev"):
+    def __init__(self, mode: str) -> None:
+        if mode in ("set", "wait", "wait_prev"):
             self._mode = mode
         else:
             raise ValueError(f"unknown DMA flag mode {mode!r}")
