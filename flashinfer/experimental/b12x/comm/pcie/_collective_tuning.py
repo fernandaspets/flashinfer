@@ -207,6 +207,19 @@ def _configs(query, device=None):
                     )
             continue
         trimmed_wide = _is_trimmed_wide_plain(call)
+        if name in _PAYLOAD_READY_TRANSPORTS:
+            from .pcie_oneshot import _MAX_BLOCKS
+
+            pr_max = (
+                _MAX_BLOCKS
+                if trimmed_wide
+                else _payload_ready_max_blocks(name, payload["setup"])
+            )
+            yield CollectiveConfig(
+                implementation=name, threads=threads, blocks=min(blocks, pr_max)
+            )
+        else:
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
         if (
             query.world_size in (2, 3, 4, 6, 8, 10)
             and query.operation == "all_reduce"
@@ -233,25 +246,19 @@ def _configs(query, device=None):
                 )
             if max_blocks not in base_grids:
                 base_grids = (*base_grids, max_blocks)
-            # Keep the plain all-reduce grid ladder size-independent so nearby
-            # payload sizes share a collective tuning bucket instead of splitting
-            # into singleton buckets on exact ceil(units / threads) counts.
-            default_config = CollectiveConfig(
-                implementation=name,
-                threads=threads,
-                blocks=min(blocks, max_blocks)
-                if name in _PAYLOAD_READY_TRANSPORTS
-                else blocks,
-            )
-            if query.default == default_config:
-                yield default_config
+            units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
             for count_threads in (32, 64, 128, 256, 512):
-                for count_blocks in base_grids:
+                derived = min(max_blocks, max(1, -(-units // count_threads)))
+                grids = (
+                    (*base_grids, derived)
+                    if (not trimmed_wide or derived >= _TRIMMED_WIDE_MIN_BLOCKS)
+                    else base_grids
+                )
+                for count_blocks in dict.fromkeys(grids):
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name == "dcp_word":
-            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             from math import prod
             from ._word_exchange import MAX_BLOCKS as _WORD_MAX_BLOCKS
 
@@ -277,18 +284,27 @@ def _configs(query, device=None):
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
         elif name in TWOSHOT_ALTERNATIVES:
-            default_config = CollectiveConfig(
-                implementation=name, threads=threads, blocks=blocks
-            )
-            if query.default == default_config:
-                yield default_config
+            from math import prod
+
+            packs = prod(call["shape"]) // 8
+            shard = -(-packs // query.world_size)
             for count_threads in (32, 64, 128, 256, 512):
-                for count in (1, 2, 4, 8, 16, 32, 64):
+                for count in dict.fromkeys(
+                    (
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        min(64, max(1, -(-shard // count_threads))),
+                    )
+                ):
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count
                     )
         elif name == "dcp":
-            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
             setup = payload["setup"]
             thread_values = (
                 (threads,)
@@ -305,8 +321,6 @@ def _configs(query, device=None):
                     yield CollectiveConfig(
                         implementation=name, threads=threads, blocks=count
                     )
-        else:
-            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
 
 
 def _efficient_plain_grid(query, value):
@@ -664,7 +678,7 @@ def _encode_collective_query(q):
 
 TUNING = TuningContract(
     component_id="comm.pcie",
-    query_schema_version=8,
+    query_schema_version=9,
     candidate_contract_version=15,
     config_schema_version=2,
     query_fields=frozenset(

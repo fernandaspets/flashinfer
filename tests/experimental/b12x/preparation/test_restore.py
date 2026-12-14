@@ -302,6 +302,7 @@ def _cubin(
     shared=1024,
     *,
     e_flags=0,
+    nv_info=b"\x04\x11",
     const_bank="constant2",
     const_data=b"\xaa\xbb",
     extra_sections=(),
@@ -310,7 +311,7 @@ def _cubin(
         _artifact.EM_CUDA,
         [
             (f".text.b12x_cute_{key}_kernel", 1, 6, (registers << 24) | 3, code),
-            (f".nv.info.b12x_cute_{key}_kernel", 0x70000000, 0, 0, b"\x04\x11"),
+            (f".nv.info.b12x_cute_{key}_kernel", 0x70000000, 0, 0, nv_info),
             (f".nv.shared.b12x_cute_{key}_kernel", 8, 3, 0, b"\0" * shared),
             (f".nv.constant0.b12x_cute_{key}_kernel", 1, 2, 0, b"\0" * 64),
             (f".nv.{const_bank}.b12x_cute_{key}_kernel", 1, 2, 0, const_data),
@@ -380,6 +381,7 @@ def test_artifact_digest_ignores_names_and_tracks_code(tmp_path):
         _host_object(key_a, _cubin(key_a, registers=40)),
         _host_object(key_a, _cubin(key_a, shared=2048)),
         _host_object(key_a, _cubin(key_a, e_flags=0x00010078)),
+        _host_object(key_a, _cubin(key_a, nv_info=b"\x04\x22")),
         _host_object(key_a, _cubin(key_a, const_bank="constant3")),
         _host_object(
             key_a, _cubin(key_a), host_text=f"grid=2 b12x_cute_{key_a}".encode()
@@ -1026,3 +1028,211 @@ def test_partial_restore_normalizes_latencies_under_clock_drift(tmp_path, monkey
         0.0,
         5.0,
     ]
+
+
+def test_post_publish_restore_normalizes_latencies_under_clock_drift(
+    tmp_path, monkeypatch
+):
+    """Post-publish artifact-digest restore with checkpoint=None must still rescale drift."""
+    from b12x.preparation import _measurement
+
+    table = {3: 10.0, 6: 12.0, 12: 15.0}
+    versions = {}
+    _fake_programs(monkeypatch, versions, dialect="cute")
+    _publish_on_compile(monkeypatch, changed={"w4-v2"})
+
+    def fake_measure(self, trials, *, champion=False, sample_observer=None, **kwargs):
+        latencies = tuple(float(table[trial.call.invoke()]) for trial in trials)
+        if sample_observer is not None:
+            for pos, latency in enumerate(latencies):
+                sample_observer(pos, 0, 1, (latency,))
+        return _measurement.RaceMeasurements(
+            latencies_us=latencies,
+            scoring_start_round=0,
+            overlapped_samples=0,
+        )
+        yield
+
+    monkeypatch.setattr(PreparationJob, "_measure", fake_measure)
+    base_tuning = contract(values=(1, 2, 4))
+    with session(tmp_path, race_batch=4) as engine:
+        first = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert first.selections["race"].config.width == 1
+
+    # Every candidate's CuTe program key changes (checkpoint is None); widths 1 & 2
+    # restore via _restore_after_publish(), while width 4 changes digest and is timed
+    # under 1.5x slowdown drift (raw A=15.0 vs C=21.0 -> normalized C=14.0, A=10.0).
+    versions.update({1: 2, 2: 2, 4: 2})
+    table.update({3: 15.0, 12: 21.0})
+    with session(tmp_path, race_batch=4) as engine:
+        second = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert second.selections["race"].config.width == 1
+        assert second.restored_candidates == 2
+        assert second.benchmarked_candidates == 1
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+    by_width = {c["config"]["width"]: c for c in record["candidates"]}
+    assert by_width[1]["latency_us"] == pytest.approx(10.0)
+    assert by_width[2]["latency_us"] == pytest.approx(12.0)
+    assert by_width[4]["latency_us"] == pytest.approx(14.0)
+
+    # A subsequent full restore must keep A (10.0) ahead of B (12.0) and C (14.0).
+    rekeyed = replace(base_tuning, candidate_contract_version=2)
+    with session(tmp_path, race_batch=4) as engine:
+        third = engine.prepare((_race_request([], tuning=rekeyed),))
+        assert third.benchmarked_candidates == 0
+        assert third.restored_candidates == 3
+        assert third.selections["race"].config.width == 1
+
+
+def test_race_cache_donors_accept_relative_cache_dir(tmp_path, monkeypatch):
+    """Relative cache_dir must not fail with ValueError when opening read-only donor DBs."""
+    from b12x.preparation._race_cache import RaceCache
+
+    monkeypatch.chdir(tmp_path)
+    rel_dir = Path("rel_cache")
+    rel_dir.mkdir()
+    donor_db = rel_dir / "donor.progress.sqlite3"
+    primary_db = rel_dir / "primary.progress.sqlite3"
+    donor = RaceCache(donor_db)
+    try:
+        donor.connection.execute(
+            "INSERT INTO restore_v1 (identity, config, programs, latency_us, ledger_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("ctx-1", "cfg-a", "cute:abc", 7.5, 1),
+        )
+    finally:
+        donor.close()
+    primary = RaceCache(primary_db, donor_paths=(donor_db,))
+    try:
+        restored = primary.restore_candidates("ctx-1")
+    finally:
+        primary.close()
+    assert restored == {"cfg-a": [("cute:abc", 7.5, -1)]}
+
+
+def test_artifact_digest_and_post_publish_restore_real_cute_object_sm120(
+    tmp_path, monkeypatch
+):
+    """Verify artifact_digest() and _restore_after_publish() on real dump_to_object .o files."""
+    import cutlass.cute as cute
+    from cutlass import Int32
+    from cutlass.cute.runtime import from_dlpack
+    import torch
+
+    from b12x.preparation import _measurement
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+
+    class _AddConstKernel:
+        def __init__(self, delta: int):
+            self.delta = delta
+
+        @cute.jit
+        def __call__(self, out_t):
+            self.kernel(out_t).launch(grid=(1, 1, 1), block=(32, 1, 1))
+
+        @cute.kernel
+        def kernel(self, out_t):
+            tid = Int32(cute.arch.thread_idx()[0])
+            out_t[tid] = tid + Int32(self.delta)
+
+    buf = torch.empty((32,), dtype=torch.int32, device=device)
+    buf_dl = from_dlpack(buf, assumed_align=16)
+    c1 = cute.compile(_AddConstKernel(1), buf_dl)
+    c2 = cute.compile(_AddConstKernel(2), buf_dl)
+    assert hasattr(c1, "dump_to_object")
+
+    key_a1 = "1" * 64
+    key_a2 = "2" * 64
+    key_b1 = "3" * 64
+    key_b2 = "4" * 64
+    key_c1 = "5" * 64
+    key_c2 = "6" * 64
+
+    obj_a1 = c1.dump_to_object(f"b12x_cute_{key_a1}")
+    obj_a2 = c1.dump_to_object(f"b12x_cute_{key_a2}")
+    obj_b1 = c2.dump_to_object(f"b12x_cute_{key_b1}")
+    obj_b2 = c2.dump_to_object(f"b12x_cute_{key_b2}")
+    # Width 4 changes kernel implementation (c1 -> c2) in Run 2.
+    obj_c1 = c1.dump_to_object(f"b12x_cute_{key_c1}")
+    obj_c2 = c2.dump_to_object(f"b12x_cute_{key_c2}")
+
+    da1 = _artifact.artifact_digest(obj_a1, key_a1)
+    da2 = _artifact.artifact_digest(obj_a2, key_a2)
+    db1 = _artifact.artifact_digest(obj_b1, key_b1)
+    assert da1 is not None and db1 is not None
+    assert da1 == da2
+    assert da1 != db1
+
+    obj_root = tmp_path / "cute_objs"
+    obj_root.mkdir()
+    monkeypatch.setattr(
+        session_module,
+        "_cache_object_path",
+        lambda key: _artifact.object_path(obj_root, key),
+    )
+    key_def = "7" * 64
+    obj_def = c1.dump_to_object(f"b12x_cute_{key_def}")
+    blobs = {
+        key_a1: obj_a1,
+        key_a2: obj_a2,
+        key_b1: obj_b1,
+        key_b2: obj_b2,
+        key_c1: obj_c1,
+        key_c2: obj_c2,
+        key_def: obj_def,
+    }
+    key_map = {1: key_a1, 2: key_b1, 4: key_c1, 7: key_def}
+    published = set()
+
+    def describe(job, obligation, config):
+        payload = job._payload(obligation, config)
+        programs = frozenset({ProgramKey("cute", key_map[config.width])})
+        obligation.programs[payload] = programs
+        return programs
+        yield
+
+    compile_ = PreparationJob._compile
+
+    def compile_and_write(job, obligation, config, *, required):
+        programs = yield from compile_(job, obligation, config, required=required)
+        for program in programs:
+            path = _artifact.object_path(obj_root, program.key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blobs[program.key])
+            published.add(program.key)
+        return programs
+
+    monkeypatch.setattr(PreparationJob, "_describe_programs", describe)
+    monkeypatch.setattr(PreparationJob, "_compile", compile_and_write)
+    monkeypatch.setattr(
+        PreparationJob,
+        "_programs_available",
+        lambda job, programs: {p.key for p in programs} <= published,
+    )
+
+    table = {3: 10.0, 6: 12.0, 12: 15.0}
+
+    def fake_measure(self, trials, *, champion=False, sample_observer=None, **kwargs):
+        latencies = tuple(float(table[trial.call.invoke()]) for trial in trials)
+        return _measurement.RaceMeasurements(
+            latencies_us=latencies, scoring_start_round=0, overlapped_samples=0
+        )
+        yield
+
+    monkeypatch.setattr(PreparationJob, "_measure", fake_measure)
+    base_tuning = contract(values=(1, 2, 4))
+    with session(tmp_path / "sess", race_batch=4) as engine:
+        first = engine.prepare((_race_request([], tuning=base_tuning),))
+        assert first.benchmarked_candidates == 3
+
+    # Rekey all three widths: widths 1 & 2 keep identical real .o cubins, width 4 changes cubin.
+    key_map.update({1: key_a2, 2: key_b2, 4: key_c2})
+    attempted = []
+    with session(tmp_path / "sess", race_batch=4) as engine:
+        second = engine.prepare((_race_request(attempted, tuning=base_tuning),))
+        assert second.restored_candidates == 2
+        assert second.benchmarked_candidates == 1
+        assert second.selections["race"].config.width == 1
+    assert attempted == [3, 12]

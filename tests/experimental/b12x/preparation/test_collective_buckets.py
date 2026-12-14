@@ -1420,102 +1420,6 @@ def _dsv41_tp4_allreduce_request(rows, *, preferred, validated, has_addend=True)
     )
 
 
-def test_tp4_allreduce_dsv41_shapes_collapse_into_shared_bucket_family(
-    tmp_path, host_races
-):
-    from b12x.comm.pcie._collective_tuning import CollectiveConfig
-    from b12x.preparation import DetectedDevice, DeviceIdentity
-
-    preferred = CollectiveConfig(
-        implementation="remote_push_rsag", threads=256, blocks=64
-    )
-    # Crosses exact-ceil block counts, _efficient_plain_grid thresholds (R=52, 103, 205, 410),
-    # and twoshot _equivalence_key thresholds while sharing one bucket family.
-    rows_list = (1, 2, 3, 5, 10, 15, 25, 45, 55, 100, 115, 198, 224, 256, 448)
-    validated = []
-    items = [
-        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=validated)
-        for rows in rows_list
-    ]
-    with session(tmp_path, prime=False) as engine:
-        engine.device = DetectedDevice(
-            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
-        )
-        result = engine.prepare(items, coordinator=coordinate)
-    # Six bands across R=1..448 -> 7 full anchors (smallest + 1 per band); all others refined.
-    measured = {
-        rows: result.coverage[f"dsv41-r{rows}-add1"]["measured_count"]
-        for rows in rows_list
-    }
-    full = [rows for rows, count in measured.items() if count > 16]
-    refined_or_reused = [rows for rows, count in measured.items() if count <= 16]
-    assert len(full) <= 7
-    assert len(refined_or_reused) >= len(rows_list) - 7
-    for rows in rows_list:
-        assert result.selections[f"dsv41-r{rows}-add1"].config == preferred
-    # Warm reload restores every shape without re-measuring.
-    items_warm = [
-        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=[])
-        for rows in rows_list
-    ]
-    with session(tmp_path, prime=False) as engine:
-        engine.device = DetectedDevice(
-            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
-        )
-        warm = engine.prepare(items_warm, coordinator=coordinate)
-    assert warm.benchmarked_candidates == 0
-    for rows in rows_list:
-        assert warm.selections[f"dsv41-r{rows}-add1"].source == "cached"
-        assert warm.selections[f"dsv41-r{rows}-add1"].config == preferred
-
-
-def test_refined_and_reused_handle_equivalence_deduplicated_parent_winner(
-    tmp_path, host_races
-):
-    from b12x.comm.pcie._collective_tuning import CollectiveConfig
-    from b12x.preparation import DetectedDevice, DeviceIdentity
-
-    # (twoshot, 256, 64) is legal at every size but equivalence-deduplicated on
-    # smaller rows; refined (R=51, between anchors R=1 and R=102) reaches
-    # pair is None and reused (R=50, sharing upper_bytes with R=51) reaches
-    # match is None.
-    preferred = CollectiveConfig(implementation="twoshot", threads=256, blocks=64)
-    rows_list = (1, 50, 51, 102)
-    validated = []
-    items = [
-        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=validated)
-        for rows in rows_list
-    ]
-    with session(tmp_path, prime=False) as engine:
-        engine.device = DetectedDevice(
-            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
-        )
-        result = engine.prepare(items, coordinator=coordinate)
-    assert result.coverage["dsv41-r50-add1"]["measured_count"] == 0
-    assert 0 < result.coverage["dsv41-r51-add1"]["measured_count"] <= 16
-    assert (
-        result.selections["dsv41-r50-add1"].config
-        == result.selections["dsv41-r51-add1"].config
-        == preferred
-    )
-    items_warm = [
-        _dsv41_tp4_allreduce_request(rows, preferred=preferred, validated=[])
-        for rows in rows_list
-    ]
-    with session(tmp_path, prime=False) as engine:
-        engine.device = DetectedDevice(
-            None, DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
-        )
-        warm = engine.prepare(items_warm, coordinator=coordinate)
-    assert warm.benchmarked_candidates == 0
-    for rows in rows_list:
-        assert warm.selections[f"dsv41-r{rows}-add1"].source == "cached"
-        assert (
-            warm.selections[f"dsv41-r{rows}-add1"].config
-            == result.selections[f"dsv41-r{rows}-add1"].config
-        )
-
-
 def test_refined_and_reused_efficiency_pruned_warm_reload(tmp_path, host_races):
     rows_list = (16, 20, 25, 27)
 
@@ -1593,3 +1497,109 @@ def test_collective_tuning_rejects_unvalidated_query_default(forged):
     query = replace(base, default=bad_default)
     with pytest.raises(ValueError):
         _validate_config(query, bad_default, None)
+
+
+def test_restricted_and_shape_alias_under_scratch_limit_admit_pruned_winners(
+    tmp_path, host_races
+):
+    """Restricted and shape_alias hits under scratch_limit admit legal pruned choices that fit."""
+    from b12x.preparation import MemoryRequirements, ScratchBufferSpec
+    import torch
+
+    rows_list = (16, 20, 25, 27)
+
+    def make_items(*, prune=True, oversize_nonwinner=False, oversize_winner=False):
+        base = grid_declarations(rows_list, [], limit=1)
+        tuning = base[0].plan.contract
+        original_parameters = tuning.parameters
+
+        def parameters(query, device):
+            space = original_parameters(query, device)
+            if not prune:
+                return space
+            # Prune parent winners (1, 1) on refined row 20 and (4, 2) on reused row 25.
+            if query.rows == 20:
+                excluded = ((1, 1), (4, 2))
+            elif query.rows == 25:
+                excluded = ((4, 2),)
+            else:
+                return space
+            return replace(
+                space,
+                efficiency_predicates=(
+                    lambda a, excluded=excluded: (a["width"], a["blocks"])
+                    not in excluded,
+                ),
+            )
+
+        def memory(config, device):
+            size = 256
+            if oversize_nonwinner and (config.width, config.blocks) == (1, 2):
+                size = 4096
+            elif oversize_winner and (config.width, config.blocks) in ((1, 1), (4, 2)):
+                size = 4096
+            return MemoryRequirements(
+                scratch=(
+                    ScratchBufferSpec(
+                        name="ws",
+                        shape=(size,),
+                        dtype=torch.uint8,
+                        device=torch.device("cpu"),
+                    ),
+                )
+            )
+
+        shared_contract = replace(tuning, parameters=parameters)
+        return [
+            replace(
+                item,
+                plan=replace(
+                    item.plan, contract=shared_contract, _memory_requirements=memory
+                ),
+            )
+            for item in base
+        ]
+
+    # 1. Cold run without scratch_limit saves shape_alias records for pruned rows 20 & 25.
+    with session(tmp_path / "alias") as engine:
+        cold = engine.prepare(make_items(prune=True), coordinator=coordinate)
+    assert cold.selections["rows-20"].config == LaunchConfig(1, 1)
+    assert cold.selections["rows-25"].config == LaunchConfig(4, 2)
+
+    # Single-shape row 20 replay under scratch_limit hits shape_alias even though (1, 1)
+    # is efficiency-pruned from obligation.candidates, and rejects it when oversize.
+    with session(tmp_path / "alias", cache_only=True) as engine:
+        engine.configure_scratch_limit(1024)
+        alias_hit = engine.prepare(
+            [make_items(prune=True, oversize_nonwinner=True)[1]],
+            coordinator=coordinate,
+        )
+    assert alias_hit.selections["rows-20"].source == "cached"
+    assert alias_hit.selections["rows-20"].config == LaunchConfig(1, 1)
+
+    with session(tmp_path / "alias", cache_only=True) as engine:
+        engine.configure_scratch_limit(1024)
+        with pytest.raises(LookupError):
+            engine.prepare(
+                [make_items(prune=True, oversize_winner=True)[1]],
+                coordinator=coordinate,
+            )
+
+    # 2. Restricted-key warm reload for refined (row 20) and reused (row 25) under scratch_limit.
+    with session(tmp_path / "restricted") as engine:
+        engine.configure_scratch_limit(1024)
+        cold_r = engine.prepare(
+            make_items(prune=False, oversize_nonwinner=True), coordinator=coordinate
+        )
+    with session(tmp_path / "restricted", cache_only=True) as engine:
+        engine.configure_scratch_limit(1024)
+        warm_r = engine.prepare(
+            make_items(prune=False, oversize_nonwinner=True), coordinator=coordinate
+        )
+    assert warm_r.benchmarked_candidates == 0
+    for row in rows_list:
+        assert warm_r.selections[f"rows-{row}"].source == "cached"
+        assert (
+            warm_r.selections[f"rows-{row}"].config
+            == cold_r.selections[f"rows-{row}"].config
+        )

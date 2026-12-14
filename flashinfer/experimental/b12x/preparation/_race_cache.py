@@ -198,12 +198,12 @@ class RaceCache:
                     continue
                 try:
                     conn = sqlite3.connect(
-                        donor_path.as_uri() + "?mode=ro",
+                        donor_path.resolve().as_uri() + "?mode=ro",
                         uri=True,
                         timeout=5,
                         isolation_level=None,
                     )
-                except sqlite3.Error:
+                except (sqlite3.Error, ValueError, OSError):
                     continue
                 connections.append(conn)
             self._donor_connections = tuple(connections)

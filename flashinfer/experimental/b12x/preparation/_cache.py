@@ -95,8 +95,6 @@ class SelectionCache:
             }
             file_namespace["checkpoint"] = selection_checkpoint
             self.identity = {**strict_identity, "namespace": file_namespace}
-            self.path = Path(root) / f"{digest(self.identity)}.json"
-            self.progress_path = strict_path.with_suffix(".progress.sqlite3")
         elif "checkpoint" in file_namespace and "workload_schema" in file_namespace:
             # Recipe flags are folded into the caller's opaque checkpoint digest
             # for forward caches and exported cores, while individual kernel
@@ -107,29 +105,31 @@ class SelectionCache:
             file_namespace.pop("checkpoint")
             self._shared_checkpoint = True
             self.identity = {**strict_identity, "namespace": file_namespace}
-            self.path = Path(root) / f"{digest(self.identity)}.json"
-            self.progress_path = self.path.with_suffix(".progress.sqlite3")
         else:
             self.identity = (
                 {**strict_identity, "namespace": file_namespace}
                 if "namespace" in strict_identity
                 else strict_identity
             )
-            self.path = strict_path
-            self.progress_path = self.path.with_suffix(".progress.sqlite3")
-        self._content_sha256 = None
-        self._records_len_at_digest = 0
+        self.path = Path(root) / f"{digest(self.identity)}.json"
+        self.progress_path = (
+            strict_path if selection_checkpoint is not None else self.path
+        ).with_suffix(".progress.sqlite3")
+        self._set_digest(None, 0)
         self._own_records = self._read()
         self._donor_records, self.donor_progress_paths = self._read_donors()
         if self._donor_records:
-            self._content_sha256 = None
-            self._records_len_at_digest = 0
+            self._set_digest(None, 0)
         self.records = {**self._donor_records, **self._own_records}
         self._agreed_records = None
         self._pending = {}
         # Deferred saves accumulate in memory and reach the file in one locked
         # merge per flush instead of one per record.
         self.deferred = False
+
+    def _set_digest(self, content_sha256, count):
+        self._content_sha256 = content_sha256
+        self._records_len_at_digest = count
 
     def _read(self):
         if not self.path.exists():
@@ -314,11 +314,9 @@ class SelectionCache:
                 self._own_records = records
                 self.records = {**self._donor_records, **records}
                 if self._donor_records:
-                    self._content_sha256 = None
-                    self._records_len_at_digest = 0
+                    self._set_digest(None, 0)
                 else:
-                    self._content_sha256 = content_sha256
-                    self._records_len_at_digest = len(records)
+                    self._set_digest(content_sha256, len(records))
         except BaseException:
             pending.update(self._pending)
             self._pending = pending

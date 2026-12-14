@@ -798,7 +798,15 @@ b12x autotuning selection keys include the actual compile keys of every eligible
 candidate, including previously losing candidates. Preparation describes their
 programs without lowering or launching kernels and reuses those descriptions for
 compilation. Changes to relevant source, specialization, compiler options, or
-toolchain require a fresh race. Unrelated kernels retain their saved selections.
+toolchain invalidate the selection key and require re-validation; during a
+race, candidates whose compiled host-ELF/embedded-cubin artifact digests
+(`artifacts_v1` / `restore_v1`) match a prior timing under the same timing
+context (`query_schema_version`, `config_schema_version`, `semantic_version`,
+`dependency_selections`, hardware, and measurement protocol) can restore their
+per-candidate baseline latencies (with clock-drift rescaling for newly measured
+candidates), while any change to compiled machine code, register/shared-memory
+metadata, schema versions, dependencies, or protocol forces fresh measurement.
+Unrelated kernels retain their saved selections.
 The tuning contract's schema versions and `B12X_TUNING_CACHE_VERSION` remain
 explicit controls for changes to tuning semantics and manual retuning.
 Every b12x `Plan._materialize()` callback must load its compiled executable
@@ -821,8 +829,12 @@ when affinity is partitioned within the host/`cpuset.cpus.effective` pool (set
 `taskset` mask or if each rank runs in its own per-rank cgroup).
 
 Every completed b12x tuning race appends a self-describing record to the
-`ledger_v1` table of the race-progress database beside the selection cache:
-component, encoded query, effort, coverage, measurement protocol (including
+`ledger_v1` table of the race-progress database beside the selection cache
+(alongside the `restore_v1`, `artifacts_v1`, and `restore_meta_v1` tables used
+for per-candidate timing restoration):
+component, encoded query, schema/semantic versions (`query_schema_version`,
+`config_schema_version`, `semantic_version`), `dependency_selections`,
+collective `members`, effort, coverage, measurement protocol (including
 `compile_workers`), and for every
 candidate its assignment, lowered config, program keys, the lowest
 autotune effort that admits it, and per-round timings, plus the batches raced,
@@ -831,7 +843,8 @@ retuning accumulates replications. `python -m b12x.tools.tuning_ledger
 [--root DIR] [--records] [--replications]` merges tensor-parallel shard records
 into runs and reports default regret, pruning regret (the default tier's best
 candidate against an audit winner), runner-up margins, round-to-round noise,
-and replication agreement.
+and replication agreement; `python -m b12x.tools.restore_replay` replays saved
+race-progress ledgers offline to verify per-candidate timing restore coverage.
 
 ### Dispatch Macros
 

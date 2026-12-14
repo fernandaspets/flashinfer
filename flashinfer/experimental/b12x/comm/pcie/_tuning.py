@@ -124,9 +124,13 @@ def _validate_query(query: PcieQuery, device, *, check_storage: bool = True) -> 
     if query.surface.endswith(".all_gather_varlen"):
         capacity, bank = query.call["capacity"], query.call["bank_bytes"]
         limit = (
-            query.setup["exchange_offset"]
-            if query.setup["exchange_chunks"]
-            else query.setup["slot_bytes"]
+            (
+                query.setup["exchange_offset"]
+                if query.setup["exchange_chunks"]
+                else query.setup["slot_bytes"]
+            )
+            if check_storage
+            else None
         )
         if (
             type(capacity) is not int
@@ -135,7 +139,7 @@ def _validate_query(query: PcieQuery, device, *, check_storage: bool = True) -> 
             or type(bank) is not int
             or bank <= 0
             or bank % (8 * 128 * 16)
-            or bank > limit
+            or (check_storage and bank > limit)
         ):
             raise ValueError(
                 "variable gather requires aligned rows and a complete CTA bank within staging"

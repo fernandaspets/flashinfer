@@ -318,31 +318,40 @@ def _hardware(device):
     )
 
 
+def _choices_fit_local(job, obligation, choices, admitted):
+    if job.session.scratch_limit is None:
+        return True
+    configuration = obligation.configuration
+    for choice in choices:
+        assignment = FrozenMapping(choice)
+        if assignment in admitted:
+            continue
+        # Equivalence/efficiency pruning can omit a legal choice from this
+        # size's catalog. Check its own allocation, not the allocation of its
+        # equivalent representative.
+        config = configuration.contract._lower(
+            configuration.query, configuration.device, assignment
+        )
+        try:
+            job.session._candidate_memory(obligation.memory_requests, config)
+        except CandidateResourceIneligibleError:
+            return False
+        admitted.add(assignment)
+    return True
+
+
 def _parents_fit(job, obligation, grid):
     if grid is None or not grid.parents or job.session.scratch_limit is None:
         return True
     admitted = {assignment for assignment, _ in obligation.candidates}
-    configuration = obligation.configuration
     for parent in grid.parents:
         if parent.selection.source == "default":
             continue
         choices = parent.coverage["bucket_choices"]
         if grid.role == "reused":
             choices = choices[:1]
-        for choice in choices:
-            assignment = FrozenMapping(choice)
-            if assignment not in admitted:
-                # Equivalence/efficiency pruning can omit a legal parent choice
-                # from this size's catalog. Check its own allocation, not the
-                # allocation of its equivalent representative.
-                config = configuration.contract._lower(
-                    configuration.query, configuration.device, assignment
-                )
-                try:
-                    job.session._candidate_memory(obligation.memory_requests, config)
-                except CandidateResourceIneligibleError:
-                    return False
-                admitted.add(assignment)
+        if not _choices_fit_local(job, obligation, choices, admitted):
+            return False
     return True
 
 
@@ -519,18 +528,25 @@ def select(job, obligation, selections):
         else None
     )
 
-    def _admitted_record(candidate_record, source_kind):
-        if candidate_record is None:
-            return False
-        if not any_scratch_limit or (
-            source_kind in ("exact", "legacy") and grid_choices is not None
-        ):
-            return True
-        choices = (
+    def _record_choices(candidate_record):
+        return (
             (candidate_record["assignment"],)
             if bucket is None
             else candidate_record["coverage"].get("bucket_choices")
         )
+
+    def _parent_grid_certified(source_kind):
+        return (
+            source_kind in ("exact", "legacy", "restricted")
+            and grid_choices is not None
+        )
+
+    def _admitted_record(candidate_record, source_kind):
+        if candidate_record is None:
+            return False
+        if not any_scratch_limit or _parent_grid_certified(source_kind):
+            return True
+        choices = _record_choices(candidate_record)
         if not isinstance(choices, (tuple, list)) or any(
             not isinstance(choice, Mapping) for choice in choices
         ):
@@ -540,7 +556,13 @@ def select(job, obligation, selections):
             bucket.identity["eligible"]
         ):
             return True
-        return all(choice in admitted_set for choice in wrapped)
+        missing = tuple(choice for choice in wrapped if choice not in admitted_set)
+        if not missing:
+            return True
+        # Pruned/deduplicated legal choices absent from obligation.candidates
+        # may still satisfy every rank's scratch limit; check locally here and
+        # verify across ranks after the cache exchange.
+        return _choices_fit_local(job, obligation, missing, set(admitted_set))
 
     record = None
     hit_kind = None
@@ -603,11 +625,7 @@ def select(job, obligation, selections):
     for source in ranked_records:
         candidate_record = source["record"]
         source_kind = source["hit_kind"]
-        choices = (
-            (candidate_record["assignment"],)
-            if bucket is None
-            else candidate_record["coverage"].get("bucket_choices")
-        )
+        choices = _record_choices(candidate_record)
         if bucket is not None:
             expected_parent_choices = (
                 grid_choices
@@ -620,11 +638,21 @@ def select(job, obligation, selections):
                 candidate_record["assignment"],
                 expected_parent_choices,
             )
-        if any_scratch_limit and not (
-            source_kind in ("exact", "legacy") and grid_choices is not None
-        ):
-            if any(FrozenMapping(choice) not in admitted_set for choice in choices):
-                continue
+        if any_scratch_limit and not _parent_grid_certified(source_kind):
+            missing = tuple(
+                FrozenMapping(choice)
+                for choice in choices
+                if FrozenMapping(choice) not in admitted_set
+            )
+            if missing:
+                local_fits = _choices_fit_local(
+                    job, obligation, missing, set(admitted_set)
+                )
+                fit_peers = yield from exchange(
+                    requirement, "cache_fit", fits=local_fits
+                )
+                if not all(peer["fits"] for peer in fit_peers):
+                    continue
         record = candidate_record
         matched_kind = source_kind
         break

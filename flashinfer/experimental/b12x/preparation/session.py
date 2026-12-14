@@ -842,8 +842,11 @@ class PreparationSession:
         )
         self.race_batch, self.race_budget = race_batch, race_budget
         namespace = dict(namespace or {})
-        # Optional narrower checkpoint for completed op choices only. Never
-        # expose it to callers keying forwards on the session namespace.
+        # Optional narrower checkpoint for completed op choices only (external
+        # callers such as recipe runners may pass ``b12x_selection_checkpoint``
+        # alongside ``checkpoint`` when a recipe edit alters forward-cache keys
+        # without changing individual kernel choice contracts). Never expose it
+        # to callers keying forwards on the session namespace.
         self._selection_checkpoint = namespace.pop("b12x_selection_checkpoint", None)
         if self._selection_checkpoint is not None and (
             not isinstance(self._selection_checkpoint, str)
@@ -3421,6 +3424,7 @@ class PreparationJob:
                 obligation, cache, [index for index, _ in remaining]
             )
             if late:
+                normalize_to_baseline = True
                 measurements.update(late)
                 best_index = best_restored(measurements)
                 synthesized = True
@@ -4061,7 +4065,7 @@ class PreparationJob:
                 else:
                     snapshots = yield TuningCacheRequirement(
                         self.session._tuning_ranks,
-                        cache.identity,
+                        cache.agreement_identity,
                         cache.records,
                     )
                     if snapshots:

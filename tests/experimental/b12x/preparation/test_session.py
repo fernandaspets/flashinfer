@@ -3457,6 +3457,73 @@ def test_tuning_cache_digest_sync_skips_full_records_on_match_and_falls_back_on_
             engine.close()
 
 
+@pytest.mark.parametrize(
+    ("namespace", "selection_checkpoint"),
+    [
+        ({"checkpoint": "ckpt-a", "workload_schema": "v1"}, None),
+        ({"checkpoint": "ckpt-a"}, "sel-a"),
+    ],
+)
+def test_divergent_cache_sync_with_shared_and_selection_checkpoint(
+    tmp_path, monkeypatch, namespace, selection_checkpoint
+):
+    """Fallback full-record sync must exchange agreement_identity when identity differs."""
+    _deterministic_timer(monkeypatch)
+    tuning = contract(values=(1, 2))
+
+    def _make_engine(cache_root):
+        eng = session(cache_root)
+        eng._cache = SelectionCache(
+            cache_root,
+            {"schema_version": 23, "tuning_cache_version": 1, "namespace": namespace},
+            selection_checkpoint=selection_checkpoint,
+        )
+        return eng
+
+    with _make_engine(tmp_path / "rank-0") as warmup:
+        warmup.prepare(
+            (
+                request(
+                    name="op",
+                    tuning=tuning,
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+    engines = [_make_engine(tmp_path / f"rank-{rank}") for rank in range(2)]
+    try:
+        jobs = []
+        for rank, engine in enumerate(engines):
+            engine.configure_tuning_shard(rank, (0, 1))
+            req = request(
+                name="op",
+                tuning=tuning,
+                benchmark=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+            )
+            jobs.append(engine.begin((req,)))
+        p1 = [job.advance() for job in jobs]
+        digest_snaps = tuple(state.ready_cache for state in p1)
+        assert digest_snaps[0].digest != digest_snaps[1].digest
+
+        p2 = [job.advance(cache=digest_snaps) for job in jobs]
+        full_snaps = tuple(state.ready_cache for state in p2)
+        assert all(snap is not None and snap.digest is None for snap in full_snaps)
+        assert full_snaps[0].identity.to_dict() == engines[0]._cache.agreement_identity
+        assert full_snaps[0].identity.to_dict() != engines[0]._cache.identity
+
+        p3 = [job.advance(cache=full_snaps) for job in jobs]
+        assert all(state.ready_cache is None for state in p3)
+        assert all(engine._tuning_cache_synchronized for engine in engines)
+        assert engines[1]._cache.get(next(iter(full_snaps[0].records))) is not None
+    finally:
+        for engine in engines:
+            engine.close()
+
+
 def test_effective_collective_rounds_consistent_across_measurement_collective_ledger_and_session(
     tmp_path, monkeypatch
 ):
