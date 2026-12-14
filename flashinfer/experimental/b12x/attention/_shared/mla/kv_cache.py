@@ -1561,111 +1561,16 @@ def page_nbytes(
     contiguous token records: SWA is 512 E4M3 bytes + 16 UE8M0 bytes, indexed
     is 256 packed E2M1 bytes + 32 E4M3 scale bytes.
     """
-    if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0:
-        raise ValueError("page_size must be a positive integer")
-    if cache_kind not in ("swa", "indexed"):
-        raise ValueError("cache_kind must be 'swa' or 'indexed'")
-    if cache_format == "deepseek_v4":
-        from .compressed_reference import compressed_sparse_mla_page_nbytes
+    from .traits import mla_page_nbytes
 
-        return compressed_sparse_mla_page_nbytes(page_size)
-    if cache_format != "deepseek_v41":
-        raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
-    from .compressed_reference import deepseek_v41_record_nbytes
-
-    return page_size * deepseek_v41_record_nbytes(cache_kind)
+    return mla_page_nbytes(
+        page_size,
+        cache_format=cache_format,
+        cache_kind=cache_kind,
+    )
 
 
-_DEFAULT_GLM_RECORD_BYTES = 656
-
-
-def cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
-    """Return a 1-D zero-copy byte base view preserving non-zero storage_offset.
-
-    Contiguous caches use ``reshape(-1)``. Non-contiguous strided views (such as
-    interleaved multi-plane KV slabs) must NOT be reshaped (which would allocate
-    a packed copy and invalidate the explicit ``stride(0)`` byte stride); instead
-    we expose a 1-D ``as_strided`` span anchored at the original ``storage_offset``.
-    """
-    if not all(cache.shape):
-        return torch.as_strided(cache, size=(0,), stride=(1,))
-    if cache.is_contiguous():
-        return cache.reshape(-1)
-    if cache.ndim < 2:
-        return cache
-    span = 1
-    for size, stride in zip(cache.shape, cache.stride(), strict=True):
-        span += (int(size) - 1) * int(stride)
-    return torch.as_strided(cache, size=(span,), stride=(1,))
-
-
-def cache_block_stride_bytes(
-    cache: torch.Tensor,
-    *,
-    page_size: int,
-    model_type: int | None = None,
-    is_glm: bool | None = None,
-    record_bytes: int | None = None,
-    cache_kind: str | None = None,
-    stride_error_prefix: str = "SM120 sparse MLA cache block stride",
-) -> int:
-    """Resolve and validate the physical per-page byte stride for SM120 MLA caches.
-
-    Shared across decode (``kernel.py``), single-wave prefill (``prefill.py``),
-    and multi-group prefill (``prefill_mg.py``) so DSV4.1 ``cache_kind``
-    validation, logical page-width checking, and physical stride bounds stay in
-    sync across all three entry points.
-    """
-    from .compressed_reference import COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    from .traits import ModelType, is_glm_model_type
-
-    if model_type is None and is_glm is None:
-        raise ValueError("cache_block_stride_bytes requires model_type or is_glm")
-
-    is_dsv41 = model_type == ModelType.DSV41
-    use_glm = bool(is_glm) if is_glm is not None else is_glm_model_type(model_type)
-    if is_dsv41:
-        if record_bytes is not None:
-            expected = int(page_size) * int(record_bytes)
-        else:
-            if cache_kind is None:
-                raise ValueError(
-                    "DSV41 cache block stride requires explicit cache_kind "
-                    "('swa' or 'indexed') when record_bytes is omitted"
-                )
-            expected = page_nbytes(
-                int(page_size),
-                cache_format="deepseek_v41",
-                cache_kind=cache_kind,
-            )
-        if cache.ndim >= 2:
-            page_width_bytes = math.prod(int(dim) for dim in cache.shape[1:]) * int(
-                cache.element_size()
-            )
-            if page_width_bytes != expected:
-                raise ValueError(
-                    f"SM120 DSV41 {cache_kind or 'custom'} cache page width "
-                    f"{page_width_bytes} does not match expected page payload "
-                    f"{expected}"
-                )
-    elif use_glm:
-        rec = (
-            int(record_bytes) if record_bytes is not None else _DEFAULT_GLM_RECORD_BYTES
-        )
-        expected = int(page_size) * rec
-    else:
-        expected = int(page_size) * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    if use_glm and not is_dsv41 and cache.is_contiguous():
-        return expected
-    if cache.ndim >= 2:
-        stride = int(cache.stride(0)) * int(cache.element_size())
-        if stride < expected:
-            raise ValueError(
-                f"{stride_error_prefix} {stride} is smaller than "
-                f"page payload {expected}"
-            )
-        return stride
-    return expected
+from .cache_layout import cache_base_tensor, cache_block_stride_bytes  # noqa: E402, F401
 
 
 @lru_cache(maxsize=None)

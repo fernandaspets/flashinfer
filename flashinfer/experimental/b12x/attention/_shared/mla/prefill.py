@@ -42,8 +42,6 @@ from .traits import (
 _DSV4_HEAD_DIM = 512
 # GLM_NSA uncompressed contract head dim (q_nope 512 + q_rope 64).
 _GLM_HEAD_DIM = 576
-# GLM per-token packed cache record (reference.pack_mla_kv_cache_reference).
-_GLM_KV_GMEM_STRIDE = 656
 
 
 def _cache_block_stride_bytes(
@@ -54,7 +52,7 @@ def _cache_block_stride_bytes(
     record_bytes: int | None = None,
     cache_kind: str | None = None,
 ) -> int:
-    from b12x.attention._shared.mla.kv_cache import cache_block_stride_bytes
+    from b12x.attention._shared.mla.cache_layout import cache_block_stride_bytes
 
     return cache_block_stride_bytes(
         cache,

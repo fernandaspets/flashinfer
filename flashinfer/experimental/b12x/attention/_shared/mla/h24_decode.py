@@ -568,7 +568,7 @@ def _normalize_angles(
 
 
 def _cache_flat_view(cache: torch.Tensor) -> torch.Tensor:
-    from .kv_cache import cache_base_tensor
+    from .cache_layout import cache_base_tensor
 
     return cache_base_tensor(cache)
 
@@ -7092,11 +7092,11 @@ def run_h24_decode(
 ):
     """High-level typed eager entrypoint for native SM120 24-head DSV4.1 BF16 MLA decode."""
     import math
-    from b12x.attention._shared.mla.kernel import (
-        _cache_base_tensor,
-        _cache_block_stride_bytes,
-        plan_unified_decode_splits,
+    from b12x.attention._shared.mla.cache_layout import (
+        cache_base_tensor as _cache_base_tensor,
+        cache_block_stride_bytes as _cache_block_stride_bytes,
     )
+    from b12x.attention._shared.mla.kernel import plan_unified_decode_splits
     from b12x.attention._shared.mla.merge import run_sparse_mla_split_decode_merge
     from b12x.attention._shared.mla.traits import ModelType
 

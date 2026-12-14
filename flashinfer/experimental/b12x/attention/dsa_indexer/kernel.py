@@ -2071,13 +2071,9 @@ def _build_dsa_schedule_multi_row_kernel(
 
 
 def _is_index_k_cache_16b_aligned(index_k_cache: torch.Tensor) -> bool:
-    from torch._subclasses.fake_tensor import FakeTensor
-
     if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) % 16 != 0:
         return False
-    if isinstance(index_k_cache, FakeTensor) or getattr(
-        index_k_cache, "is_meta", False
-    ):
+    if hasattr(index_k_cache, "fake_mode") or getattr(index_k_cache, "is_meta", False):
         return (
             int(index_k_cache.storage_offset()) * int(index_k_cache.element_size())
         ) % 16 == 0
@@ -2113,8 +2109,11 @@ def _validate_index_k_cache_non_overlapping(index_k_cache: torch.Tensor) -> None
 
 def _split_index_k_cache_runtime_views(
     index_k_cache: torch.Tensor,
+    *,
+    _validated: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _validate_index_k_cache_non_overlapping(index_k_cache)
+    if not _validated:
+        _validate_index_k_cache_non_overlapping(index_k_cache)
     num_pages = index_k_cache.shape[0]
     data_bytes = _PAGE_SIZE * _INDEX_HEAD_DIM
     k_quant_bytes = index_k_cache.narrow(1, 0, data_bytes).view(
@@ -2145,6 +2144,7 @@ def supports_paged_logits_kernel(
     real_page_table: torch.Tensor,
     seqlens_per_query: torch.Tensor,
     page_size: int,
+    _skip_k_cache_validation: bool = False,
 ) -> bool:
     if page_size != _PAGE_SIZE:
         return False
@@ -2180,14 +2180,15 @@ def supports_paged_logits_kernel(
         return False
     if index_k_cache.dtype != torch.uint8:
         return False
-    if index_k_cache.stride(-1) != 1:
-        return False
-    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
-        index_k_cache.shape[1]
-    ):
-        return False
-    if not _is_index_k_cache_16b_aligned(index_k_cache):
-        return False
+    if not _skip_k_cache_validation:
+        if index_k_cache.stride(-1) != 1:
+            return False
+        if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) < int(
+            index_k_cache.shape[1]
+        ):
+            return False
+        if not _is_index_k_cache_16b_aligned(index_k_cache):
+            return False
     if real_page_table.dtype != torch.int32 or seqlens_per_query.dtype != torch.int32:
         return False
     return True
@@ -2295,6 +2296,7 @@ def run_paged_logits_kernel(
         real_page_table=real_page_table,
         seqlens_per_query=seqlens_per_query,
         page_size=page_size,
+        _skip_k_cache_validation=True,
     ):
         raise ValueError(
             "DSA paged logits kernel only supports the exact CUDA page_size=64 FP8 contract"
@@ -2328,7 +2330,9 @@ def run_paged_logits_kernel(
                 f"active_width device {active_width.device} does not match q_fp8 device {q_fp8.device}"
             )
 
-    k_quant_bytes, k_scales = _split_index_k_cache_runtime_views(index_k_cache)
+    k_quant_bytes, k_scales = _split_index_k_cache_runtime_views(
+        index_k_cache, _validated=True
+    )
     use_scalar_k_load = _needs_paged_index_k_scalar_load(
         index_k_cache,
         k_quant_bytes,
@@ -2825,6 +2829,7 @@ def _run_paged_tiled_logits_kernel_common(
         real_page_table=real_page_table,
         seqlens_per_query=seqlens_per_query,
         page_size=page_size,
+        _skip_k_cache_validation=True,
     ):
         raise ValueError(
             "DSA paged tiled logits kernel only supports the exact CUDA page_size=64 FP8 contract"
@@ -2887,7 +2892,9 @@ def _run_paged_tiled_logits_kernel_common(
             f"tile_logits has {int(tile_logits.numel())} elements, expected at least {required_elements}"
         )
 
-    k_quant_bytes, k_scales = _split_index_k_cache_runtime_views(index_k_cache)
+    k_quant_bytes, k_scales = _split_index_k_cache_runtime_views(
+        index_k_cache, _validated=True
+    )
     use_scalar_k_load = _needs_paged_index_k_scalar_load(
         index_k_cache,
         k_quant_bytes,

@@ -2589,7 +2589,7 @@ def _to_cute(x, dtype, align=16, dynamic_layout=False):
 
 
 def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
-    from b12x.attention._shared.mla.kv_cache import cache_base_tensor
+    from b12x.attention._shared.mla.cache_layout import cache_base_tensor
 
     return cache_base_tensor(cache)
 
@@ -2602,7 +2602,7 @@ def _cache_block_stride_bytes(
     record_bytes: int | None = None,
     cache_kind: str | None = None,
 ) -> int:
-    from b12x.attention._shared.mla.kv_cache import cache_block_stride_bytes
+    from b12x.attention._shared.mla.cache_layout import cache_block_stride_bytes
 
     return cache_block_stride_bytes(
         cache,

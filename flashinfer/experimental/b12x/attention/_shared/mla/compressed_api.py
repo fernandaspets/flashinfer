@@ -16,7 +16,7 @@ from .api import (
 from .compressed_config import (
     compressed_sparse_mla_split_chunks_for_contract,
 )
-from .compressed_reference import (
+from .traits import (
     COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE,
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
@@ -834,7 +834,7 @@ def _validate_compressed_cache_layout(
     page_size = int(page_size)
     if page_size <= 0:
         raise ValueError(f"{name} page_size must be positive, got {page_size}")
-    from .kv_cache import page_nbytes as cache_page_nbytes
+    from .traits import mla_page_nbytes as cache_page_nbytes
 
     padded_page_nbytes = cache_page_nbytes(
         page_size, cache_format=cache_format, cache_kind=cache_kind

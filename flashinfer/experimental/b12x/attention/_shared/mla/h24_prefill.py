@@ -7911,9 +7911,9 @@ def run_h24_prefill(
 ):
     """High-level typed entrypoint for native SM120 24-head DSV4.1 BF16 MLA prefill."""
     from b12x._lib.compile_plan import compile_only_launches_enabled
-    from b12x.attention._shared.mla.kernel import (
-        _cache_base_tensor,
-        _cache_block_stride_bytes,
+    from b12x.attention._shared.mla.cache_layout import (
+        cache_base_tensor as _cache_base_tensor,
+        cache_block_stride_bytes as _cache_block_stride_bytes,
     )
     from b12x.attention._shared.mla.traits import ModelType
 

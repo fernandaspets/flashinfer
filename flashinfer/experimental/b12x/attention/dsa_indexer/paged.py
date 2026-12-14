@@ -637,6 +637,22 @@ def _prepare_shared_paged_supertile(
             "shared paged-index supertile gather requires non-overlapping pages "
             f"(stride(0) >= {expected_width}), got stride={tuple(index_k_cache.stride())}"
         )
+    if int(index_k_cache.shape[0]) > 0 and int(index_k_cache.stride(0)) % 16 != 0:
+        raise ValueError(
+            "shared paged-index supertile gather requires 16-byte-aligned page stride "
+            f"(stride(0) % 16 == 0), got stride={tuple(index_k_cache.stride())}"
+        )
+    if hasattr(index_k_cache, "fake_mode") or getattr(index_k_cache, "is_meta", False):
+        if (
+            int(index_k_cache.storage_offset()) * int(index_k_cache.element_size())
+        ) % 16 != 0:
+            raise ValueError(
+                "shared paged-index supertile gather requires 16-byte-aligned index_k_cache storage_offset"
+            )
+    elif int(index_k_cache.data_ptr()) % 16 != 0:
+        raise ValueError(
+            "shared paged-index supertile gather requires 16-byte-aligned index_k_cache data_ptr"
+        )
 
     k_quant_bytes, k_scale_bytes = scratch.get_indexer_gather_outputs(
         row_count=supertile_tokens,

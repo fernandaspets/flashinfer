@@ -14,10 +14,11 @@ if TYPE_CHECKING:
 from b12x.attention._shared.mla.compressed_config import (
     compressed_sparse_mla_split_config_for_contract,
 )
-from b12x.attention._shared.mla.compressed_reference import (
+from b12x.attention._shared.mla.traits import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
+    H24_BI,
+    resolve_h24_prefill_splits,
 )
-from b12x.attention._shared.mla.traits import H24_BI, resolve_h24_prefill_splits
 from b12x.attention._shared.workspace import (
     _split_output_buffer_from_tmp,
     _split_tmp_output_stride,

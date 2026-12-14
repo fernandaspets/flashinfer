@@ -676,6 +676,7 @@ def paged_decode_logits(
         real_page_table=metadata.real_page_table,
         seqlens_per_query=seqlens_valid,
         page_size=page_size,
+        _skip_k_cache_validation=True,
     ):
         raise NotImplementedError(
             "B12X DSA paged logits requires the production CUDA FP8 "

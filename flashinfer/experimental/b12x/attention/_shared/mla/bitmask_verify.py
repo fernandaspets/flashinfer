@@ -99,7 +99,11 @@ from b12x._lib.intrinsics.packed import (
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.attention._shared.cute.ops import LOG2_E
 
-from .kv_cache import cache_base_tensor, cache_block_stride_bytes
+from .cache_layout import (
+    cache_base_tensor,
+    cache_block_stride_bytes,
+    validate_cache_16b_alignment,
+)
 from .traits import (
     DEEPSEEK_V41_INDEXED_RECORD_BYTES,
     DEEPSEEK_V41_SWA_RECORD_BYTES,
@@ -2645,32 +2649,6 @@ def bitmask_union_verify_mla(
     if b == 0:
         return (out_ret, lse_ret) if return_lse else out_ret
 
-    from torch._subclasses.fake_tensor import FakeTensor
-
-    def _validate_bitmask_cache_alignment(
-        t: torch.Tensor, *, stride0: int, name: str
-    ) -> None:
-        if t.stride(-1) != 1:
-            raise ValueError(
-                f"{name} must have contiguous inner byte stride, got stride={tuple(t.stride())}"
-            )
-        if t.ndim == 3 and int(t.stride(1)) != int(t.shape[2]):
-            raise ValueError(
-                f"{name} 3D records must be inner-contiguous (stride(1) == {int(t.shape[2])}), "
-                f"got stride={tuple(t.stride())}"
-            )
-        if stride0 % 16 != 0:
-            raise ValueError(
-                f"{name} page/batch stride ({stride0} B) must be 16-byte aligned for TMA loads"
-            )
-        if isinstance(t, FakeTensor) or getattr(t, "is_meta", False):
-            if (int(t.storage_offset()) * int(t.element_size())) % 16 != 0:
-                raise ValueError(
-                    f"{name} storage_offset must be 16-byte aligned for TMA loads"
-                )
-        elif int(t.data_ptr()) % 16 != 0:
-            raise ValueError(f"{name} data_ptr must be 16-byte aligned for TMA loads")
-
     swa_u8_raw = swa_k_cache.view(torch.uint8)
     swa_per_group = False
     if swa_contiguous:
@@ -2699,7 +2677,7 @@ def bitmask_union_verify_mla(
                 )
         else:
             raise ValueError("contiguous swa_k_cache must be 2D or 3D uint8")
-        _validate_bitmask_cache_alignment(
+        validate_cache_16b_alignment(
             swa_u8_raw, stride0=stride_swa_block, name="contiguous swa_k_cache"
         )
         swa_flat = cache_base_tensor(swa_u8_raw)
@@ -2735,9 +2713,6 @@ def bitmask_union_verify_mla(
             page_size=int(swa_page_size),
             model_type=int(ModelType.DSV41),
             cache_kind="swa",
-        )
-        _validate_bitmask_cache_alignment(
-            swa_u8_raw, stride0=stride_swa_block, name="paged swa_k_cache"
         )
         swa_flat = cache_base_tensor(swa_u8_raw)
         has_swa_mask = True
@@ -2776,9 +2751,6 @@ def bitmask_union_verify_mla(
             page_size=int(indexed_page_size),
             model_type=int(ModelType.DSV41),
             cache_kind="indexed",
-        )
-        _validate_bitmask_cache_alignment(
-            idx_u8_raw, stride0=stride_idx_block, name="indexed_k_cache"
         )
         idx_num_pages = int(idx_u8_raw.shape[0])
         idx_flat = cache_base_tensor(idx_u8_raw)

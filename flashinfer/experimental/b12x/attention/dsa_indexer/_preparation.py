@@ -422,6 +422,29 @@ def _query(caps, invocation):
         raise ValueError(
             "DSA FP8 declarations require invocation_from_tensors metadata"
         )
+    if caps.cache_format != "mxfp4":
+        cache_desc = operands["index_k_cache"]
+        cache_shape = tuple(int(v) for v in cache_desc["shape"])
+        cache_strides = tuple(int(v) for v in cache_desc["strides"])
+        cache_align = int(cache_desc["alignment"])
+        if len(cache_shape) != 2 or len(cache_strides) != 2:
+            raise ValueError(
+                f"DSA FP8 index_k_cache descriptor must be 2D, got shape={cache_shape} strides={cache_strides}"
+            )
+        if (
+            cache_strides[1] != 1
+            or cache_strides[0] < cache_shape[1]
+            or cache_strides[0] % 16 != 0
+        ):
+            raise ValueError(
+                "DSA FP8 index_k_cache descriptor must have contiguous non-overlapping "
+                f"16-byte-aligned pages (stride(0) >= {cache_shape[1]}, stride(0) % 16 == 0, "
+                f"stride(1) == 1), got strides={cache_strides}"
+            )
+        if cache_align < 16:
+            raise ValueError(
+                f"DSA FP8 index_k_cache descriptor requires 16-byte alignment, got {cache_align}"
+            )
     active_sm_count = 0
     if caps.device.type == "cuda":
         active_sms = int(get_active_sm_count(caps.device))

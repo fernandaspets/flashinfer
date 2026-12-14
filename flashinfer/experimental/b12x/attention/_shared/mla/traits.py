@@ -12,11 +12,28 @@ are DROPPED per `.sm120port/scope_decisions.md`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 
-# Pure-Python DeepSeek-V4.1 record geometry constants (kept torch-free so
-# traits.py stays lightweight and does not pull compressed_reference.py into
-# MLA SourceDependencies compile fingerprints).
+# Pure-Python compressed-MLA / GLM / DeepSeek-V4.1 record geometry constants
+# (kept torch-free so traits.py stays lightweight and does not pull
+# compressed_reference.py into MLA SourceDependencies compile fingerprints).
+COMPRESSED_SPARSE_MLA_NOPE_DIM = 448
+COMPRESSED_SPARSE_MLA_ROPE_DIM = 64
+COMPRESSED_SPARSE_MLA_HEAD_DIM = (
+    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM
+)
+COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN = (
+    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM * 2
+)
+COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN = 8
+COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN = (
+    COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
+    + COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN
+)
+COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE = 256
+DEFAULT_GLM_RECORD_BYTES = 656
+
 DEEPSEEK_V41_HEAD_DIM = 512
 DEEPSEEK_V41_SWA_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM
 DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE = 32
@@ -44,6 +61,36 @@ def deepseek_v41_record_nbytes(cache_kind: str) -> int:
     if cache_kind == "indexed":
         return DEEPSEEK_V41_INDEXED_RECORD_BYTES
     raise ValueError("cache_kind must be 'swa' or 'indexed'")
+
+
+def compressed_sparse_mla_page_nbytes(page_size: int) -> int:
+    """Return the padded byte count per compressed-MLA KV page."""
+
+    if page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
+    unpadded = page_size * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+    return (
+        math.ceil(unpadded / COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN)
+        * COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
+    )
+
+
+def mla_page_nbytes(
+    page_size: int,
+    *,
+    cache_format: str = "deepseek_v4",
+    cache_kind: str = "swa",
+) -> int:
+    """Return the byte size of one physical KV page for the given cache format."""
+    if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+    if cache_kind not in ("swa", "indexed"):
+        raise ValueError("cache_kind must be 'swa' or 'indexed'")
+    if cache_format == "deepseek_v4":
+        return compressed_sparse_mla_page_nbytes(page_size)
+    if cache_format != "deepseek_v41":
+        raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
+    return page_size * deepseek_v41_record_nbytes(cache_kind)
 
 
 KV_FP8_ROPE_ENV = "KV_FP8_ROPE"

@@ -1924,6 +1924,167 @@ def test_traits_module_excludes_compressed_reference_from_source_closure() -> No
     assert not any("compressed_reference" in mod for mod in imported)
     assert not any(mod == "torch" or mod.startswith("torch.") for mod in imported)
 
+    # Every MLA kernel module and cache_layout.py must exclude compressed_reference.py
+    # from SourceDependencies.closure() and must not import kv_cache.py directly.
+    from b12x._lib.source_dependencies import SourceDependencies
+
+    b12x_root = Path(b12x.__file__).resolve().parent
+    mla_root = b12x_root / "attention" / "_shared" / "mla"
+    for mod_name in (
+        "cache_layout",
+        "bitmask_verify",
+        "kernel",
+        "prefill",
+        "prefill_mg",
+        "h24_decode",
+        "h24_prefill",
+    ):
+        mod_path = mla_root / f"{mod_name}.py"
+        mod_tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+        direct_imports = set()
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    direct_imports.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                direct_imports.add(node.module)
+        assert not any("kv_cache" in m for m in direct_imports), (
+            f"{mod_name}.py directly imports kv_cache: {direct_imports}"
+        )
+        assert not any("compressed_reference" in m for m in direct_imports), (
+            f"{mod_name}.py directly imports compressed_reference: {direct_imports}"
+        )
+        closure_paths = {
+            p.name
+            for _, p in SourceDependencies(b12x_root).closure(
+                f"b12x.attention._shared.mla.{mod_name}",
+                mod_path,
+            )
+        }
+        assert "compressed_reference.py" not in closure_paths, (
+            f"{mod_name}.py closure unexpectedly pulls in compressed_reference.py"
+        )
+
+
+def test_cache_block_stride_bytes_16b_alignment_and_kwarg_consistency() -> None:
+    """cache_block_stride_bytes enforces 16B stride/base alignment, FakeTensor safety, and kwarg checks."""
+    from b12x.attention._shared.mla.cache_layout import cache_block_stride_bytes
+    from b12x.attention._shared.mla.traits import ModelType
+
+    # 8-byte-aligned strided pitch (stride0 % 16 == 8) fails closed for DSV4.1 and DSV4.
+    raw_swa = torch.zeros((4, 128 * 528 + 8), dtype=torch.uint8)
+    bad_pitch_swa = raw_swa[:, : 128 * 528]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        cache_block_stride_bytes(
+            bad_pitch_swa,
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            cache_kind="swa",
+        )
+
+    # 8-byte-aligned base storage_offset fails closed on both real and meta tensors.
+    raw_off = torch.zeros((4, 128 * 528 + 32), dtype=torch.uint8)
+    bad_off = raw_off[:, 8 : 8 + 128 * 528]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        cache_block_stride_bytes(
+            bad_off,
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            cache_kind="swa",
+        )
+
+    meta_slab = torch.empty((4, 128 * 528 + 32), dtype=torch.uint8, device="meta")
+    assert (
+        cache_block_stride_bytes(
+            meta_slab[:, 16 : 16 + 128 * 528],
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            cache_kind="swa",
+        )
+        == 128 * 528 + 32
+    )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        cache_block_stride_bytes(
+            meta_slab[:, 8 : 8 + 128 * 528],
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            cache_kind="swa",
+        )
+
+    # Conflicting is_glm/model_type and record_bytes/cache_kind kwargs fail closed.
+    ok_swa = torch.zeros((2, 128 * 528), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="conflicting is_glm"):
+        cache_block_stride_bytes(
+            ok_swa,
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            is_glm=True,
+            cache_kind="swa",
+        )
+    with pytest.raises(ValueError, match="conflicting record_bytes"):
+        cache_block_stride_bytes(
+            ok_swa,
+            page_size=128,
+            model_type=int(ModelType.DSV41),
+            record_bytes=288,
+            cache_kind="swa",
+        )
+
+
+def test_fp8_dsa_plan_rejects_sub16b_alignment_on_packed_contiguous() -> None:
+    """dsa_indexer.plan() rejects sub-16B alignment and non-16B stride up front matching bind()."""
+    from b12x.attention import dsa_indexer
+
+    caps = dsa_indexer.Caps(
+        device=torch.device("cpu"),
+        mode="prefill",
+        num_q_heads=32,
+        max_q_rows=16,
+        max_page_table_width=4,
+        topk=32,
+        page_size=64,
+        cache_format="fp8",
+        route="packed_contiguous",
+    )
+    q_fp8 = torch.zeros((16, 32, 128), dtype=torch.float8_e4m3fn)
+    weights = torch.zeros((16, 32), dtype=torch.float32)
+    page_table = torch.zeros((1, 4), dtype=torch.int32)
+    cache_lengths = torch.full((16,), 64, dtype=torch.int32)
+    out_indices = torch.zeros((16, 32), dtype=torch.int32)
+    out_scores = torch.zeros((16, 32), dtype=torch.float32)
+
+    # Sub-16B alignment (offset=8 -> alignment=8) fails at plan() time.
+    raw_align = torch.zeros((4, _FP8_INDEX_PAGE_BYTES + 32), dtype=torch.uint8)
+    bad_align = raw_align[:, 8 : 8 + _FP8_INDEX_PAGE_BYTES]
+    inv_bad_align = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=bad_align,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        output_indices=out_indices,
+        output_scores=out_scores,
+    )
+    with pytest.raises(ValueError, match="16-byte alignment"):
+        dsa_indexer.plan(caps, invocation=inv_bad_align)
+
+    # Non-16B stride(0) fails at plan() time.
+    raw_stride = torch.zeros((4, _FP8_INDEX_PAGE_BYTES + 8), dtype=torch.uint8)
+    bad_stride = raw_stride[:, :_FP8_INDEX_PAGE_BYTES]
+    inv_bad_stride = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=bad_stride,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        output_indices=out_indices,
+        output_scores=out_scores,
+    )
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        dsa_indexer.plan(caps, invocation=inv_bad_stride)
+
 
 def test_fp8_dsa_16byte_alignment_contracts() -> None:
     """FP8 DSA stride and base alignment helpers reject unaligned stride(0) and data_ptr/storage_offset."""

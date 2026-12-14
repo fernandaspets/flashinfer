@@ -514,7 +514,7 @@ def _to_cute(x, dtype, align=16, dynamic_layout=False):
 
 
 def _cache_base_tensor(cache: torch.Tensor) -> torch.Tensor:
-    from b12x.attention._shared.mla.kv_cache import cache_base_tensor
+    from b12x.attention._shared.mla.cache_layout import cache_base_tensor
 
     return cache_base_tensor(cache)
 
@@ -528,7 +528,7 @@ def _cache_block_stride_bytes(
     record_bytes: int | None = None,
     cache_kind: str | None = None,
 ) -> int:
-    from b12x.attention._shared.mla.kv_cache import cache_block_stride_bytes
+    from b12x.attention._shared.mla.cache_layout import cache_block_stride_bytes
 
     return cache_block_stride_bytes(
         cache,
@@ -16641,7 +16641,6 @@ def run_unified_prefill_mg(
         stride_kv_block = _cache_block_stride_bytes(
             kv_cache,
             page_size=int(page_block_size),
-            is_glm=bool(is_glm),
             model_type=int(model_type),
             record_bytes=(
                 None if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
@@ -16685,7 +16684,6 @@ def run_unified_prefill_mg(
             stride_extra_kv_block = _cache_block_stride_bytes(
                 extra_kv_cache,
                 page_size=pbs_extra,
-                is_glm=False,
                 model_type=int(model_type),
                 cache_kind="indexed",
             )
