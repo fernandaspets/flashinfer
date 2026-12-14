@@ -482,7 +482,14 @@ def test_w4a8_m128_validation_and_heuristics():
 
 @pytest.mark.parametrize(
     ("N", "csf_inline"),
-    [(576, False), (576, True), (768, False), (1024, False)],
+    [
+        (576, False),
+        (576, True),
+        (768, False),
+        (1024, False),
+        (1152, True),
+        (2304, True),
+    ],
 )
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 @pytest.mark.parametrize("prequant", [True, False])

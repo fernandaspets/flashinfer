@@ -58,7 +58,10 @@ def test_nested_candidates_and_default_membership(device, experts, top_k):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("experts,top_k,tokens", ((384, 6, 1025), (128, 3, 683)))
 def test_inline_density_is_efficiency_only(device, experts, top_k, tokens):
-    q = query(tokens, experts, top_k, csf_inline_scales=True)
+    q = replace(
+        query(tokens, experts, top_k, csf_inline_scales=True),
+        intermediate_size=768,
+    )
     config = replace(
         TUNING.default_config(q, device),
         backend="dynamic",
@@ -81,7 +84,7 @@ def test_inline_density_is_efficiency_only(device, experts, top_k, tokens):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_audit_retains_residency_and_determinism_constraints(device):
-    q = query(autotune_effort="audit")
+    q = replace(query(autotune_effort="audit"), intermediate_size=768)
     config = replace(
         TUNING.default_config(q, device),
         backend="dynamic",

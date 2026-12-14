@@ -177,6 +177,7 @@ class _DirectW4A8CompactLaunch:
         use_pdl: bool = False,
         fc1_split_k: bool = True,
         sm_count: int | None = None,
+        n64_repacked: bool | None = None,
     ):
         if sm_count is None:
             if not torch.cuda.is_available():
@@ -241,6 +242,12 @@ class _DirectW4A8CompactLaunch:
         )
         self.split_k_partials_floats = max(1, partials_bytes // 4)
         self.split_k_arrive_len = max(1, max_base_tasks)
+        self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = (
+            (self.n64_tail or (self.n > 1024 and self.n % 128 == 0))
+            if n64_repacked is None
+            else bool(n64_repacked)
+        )
         if self.coalesced:
             max_pairs = self.capacity * self.topk
             if self.fc1_split_k:
@@ -276,6 +283,7 @@ class _DirectW4A8CompactLaunch:
                 max_split_base_tasks=max_split_base_tasks,
                 split_k_target_tasks=split_k_target_tasks,
                 split_k_max_base_tasks=split_k_max_base_tasks,
+                n64_repacked=self.n64_repacked,
             )
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
                 max_pairs,
@@ -293,6 +301,7 @@ class _DirectW4A8CompactLaunch:
                 max_pairs,
                 csf_inline=csf_inline_scales,
                 use_pdl=self.use_pdl,
+                n64_repacked=self.n64_repacked,
             )
             self.topk_sum = W4A8CompactTopkSumKernel(
                 k, num_topk, experts, use_pdl=self.use_pdl
@@ -307,14 +316,15 @@ class _DirectW4A8CompactLaunch:
                 max_copy_groups=fc1_max_copy_groups,
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
         else:
             self.projection = W4A8CompactMicroProjectionKernel(
@@ -325,14 +335,15 @@ class _DirectW4A8CompactLaunch:
                 csf_inline=csf_inline_scales,
                 max_copy_groups=fc1_max_copy_groups,
                 pipeline_stages=fc1_pipeline_stages,
+                n64_repacked=self.n64_repacked,
             )
             self.phase2 = W4A8MaterializedPhase2Kernel(
                 source_tile_m=1,
                 deterministic_output=True,
                 direct_routes=True,
                 fused_topk=num_topk,
-                n64_repacked=self.n % 128 == 64,
-                n64_tail=self.n % 128 == 64,
+                n64_repacked=self.n64_repacked,
+                n64_tail=self.n64_tail,
             )
 
         if not self.coalesced and self.capacity == 16:
@@ -574,6 +585,7 @@ def _compiled_direct_w4a8_compact_cached(
     use_pdl: bool,
     fc1_split_k: bool,
     sm_count: int,
+    n64_repacked: bool,
 ):
     use_pdl = bool(use_pdl)
     fc1_split_k = bool(fc1_split_k)
@@ -597,6 +609,7 @@ def _compiled_direct_w4a8_compact_cached(
         use_pdl=use_pdl,
         fc1_split_k=fc1_split_k,
         sm_count=sm_count,
+        n64_repacked=n64_repacked,
     )
     ids_type = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
 
@@ -627,6 +640,7 @@ def _compiled_direct_w4a8_compact_cached(
             use_pdl,
             bool(launch.fc1_split_k),
             sm_count,
+            bool(launch.n64_repacked),
         ),
     )
     return b12x_compile(
@@ -682,6 +696,17 @@ def _compiled_direct_w4a8_compact_cached(
     )
 
 
+def w4a8_compact_pdl_enabled(device) -> bool:
+    """Return whether SM120 PDL is enabled for compact W4A8 micro kernels."""
+    return bool(
+        sm120_consumer_pdl_enabled(
+            device,
+            env_var="B12X_W4A8_COMPACT_PDL",
+            default=(get_sm_version(device) >= 120),
+        )
+    )
+
+
 def _compiled_direct_w4a8_compact(
     device_index: int,
     max_tokens: int,
@@ -703,18 +728,18 @@ def _compiled_direct_w4a8_compact(
     use_pdl: bool | None = None,
     fc1_split_k: bool = True,
     sm_count: int | None = None,
+    n64_repacked: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(
-            device_index,
-            env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) >= 120),
-        )
-        if use_pdl is None
-        else bool(use_pdl)
+        w4a8_compact_pdl_enabled(device_index) if use_pdl is None else bool(use_pdl)
     )
     resolved_sms = (
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
+    )
+    resolved_n64_repacked = (
+        bool(n % 128 == 64 or (n > 1024 and n % 128 == 0))
+        if n64_repacked is None
+        else bool(n64_repacked)
     )
     return _compiled_direct_w4a8_compact_cached(
         device_index,
@@ -737,6 +762,7 @@ def _compiled_direct_w4a8_compact(
         resolved_pdl,
         bool(fc1_split_k),
         resolved_sms,
+        resolved_n64_repacked,
     )
 
 
@@ -788,6 +814,7 @@ def launch_w4a8_compact_micro(
     coalesced: bool | None = None,
     use_pdl: bool | None = None,
     fc1_split_k: bool = True,
+    n64_repacked: bool | None = None,
 ) -> torch.Tensor:
     """Run compact W4A8 projections and ordered route reduction into output."""
     if max_active_clusters is not None and max_active_clusters <= 0:
@@ -889,6 +916,7 @@ def launch_w4a8_compact_micro(
         coalesced,
         use_pdl,
         fc1_split_k,
+        n64_repacked=n64_repacked,
     )
     ids = topk_ids.reshape(-1)
     weights = topk_weights.reshape(-1)

@@ -730,6 +730,9 @@ class _Pair:
                 cur_slot = Int32(by)
                 task = Int32(block_id)
                 if task < Int32(self.first.tasks):
+                    # No sync_threads() needed across iterations: decode() uses
+                    # warp-private 512B SMEM slices with same-lane overwrite order
+                    # and intra-warp sync_warp().
                     while cur_slot < total_active:
                         expert = ballot_smem[cur_slot]
                         self.first.decode(first, expert, task, Int32(tid), shared)
@@ -1439,7 +1442,15 @@ class Nvfp4CsfDecoder:
         expert_map=None,
         plane_select=0,
         reuse_active=False,
+        route_divisor: int = 1,
     ):
+        if (
+            isinstance(route_divisor, bool)
+            or not isinstance(route_divisor, int)
+            or route_divisor < 1
+        ):
+            raise ValueError("route_divisor must be a positive integer")
+
         from b12x._lib.quant.csf_routing import mark_active_experts
 
         if plane_select not in (0, 1, 2):
@@ -1480,7 +1491,7 @@ class Nvfp4CsfDecoder:
             mode = 3
             expert_map = None
         elif ids.numel() >= 64 and not self.direct_routes:
-            route_count = ids.numel()
+            route_count = (ids.numel() + route_divisor - 1) // route_divisor
             if not reuse_active:
                 routing = (
                     self.routing_programs

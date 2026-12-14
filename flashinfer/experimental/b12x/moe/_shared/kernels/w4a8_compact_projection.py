@@ -330,6 +330,7 @@ class W4A8CompactMicroProjectionKernel:
         csf_inline: bool = False,
         max_copy_groups: int = 2,
         pipeline_stages: int = 2,
+        n64_repacked: bool | None = None,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -355,6 +356,9 @@ class W4A8CompactMicroProjectionKernel:
         self.num_topk = int(num_topk)
         self.csf_inline = bool(csf_inline)
         self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = (
+            self.n64_tail if n64_repacked is None else bool(n64_repacked)
+        )
         self.tile_n = tile_n
         self.num_warps = self.tile_n // 32
         self.threads_per_cta = self.num_warps * 32
@@ -677,7 +681,7 @@ class W4A8CompactMicroProjectionKernel:
                     )
         b_base = stage_base + Int32(self.b_offset)
         sfb_base = stage_base + Int32(self.sfb_offset)
-        if cutlass.const_expr(self.n64_tail):
+        if cutlass.const_expr(self.n64_repacked):
             projection = projection_tile // Int32(self.n_tiles)
             output_tile = projection_tile % Int32(self.n_tiles)
             self._stage_n64_b_k128(
@@ -1047,6 +1051,7 @@ class W4A8CompactMicroProjectionActivationKernel(W4A8CompactMicroProjectionKerne
         max_copy_groups: int = 2,
         fuse_input_quantization: bool = False,
         pipeline_stages: int = 2,
+        n64_repacked: bool | None = None,
     ):
         super().__init__(
             k,
@@ -1055,6 +1060,7 @@ class W4A8CompactMicroProjectionActivationKernel(W4A8CompactMicroProjectionKerne
             csf_inline=csf_inline,
             max_copy_groups=max_copy_groups,
             pipeline_stages=pipeline_stages,
+            n64_repacked=n64_repacked,
         )
         self.num_warps = 2
         self.threads_per_cta = self.num_warps * 32
@@ -1455,6 +1461,7 @@ class W4A8CompactCoalescedFC1Kernel:
         max_split_base_tasks: int = 0,
         split_k_target_tasks: int = 0,
         split_k_max_base_tasks: int = 0,
+        n64_repacked: bool | None = None,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -1493,6 +1500,9 @@ class W4A8CompactCoalescedFC1Kernel:
         self.fuse_input_quantization = bool(fuse_input_quantization)
         self.use_pdl = bool(use_pdl)
         self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = (
+            self.n64_tail if n64_repacked is None else bool(n64_repacked)
+        )
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
         self.n_padded = ((self.n + 127) // 128) * 128
         self.n_fragments = self.tile_n // (self.num_warps * 16)
@@ -1902,7 +1912,7 @@ class W4A8CompactCoalescedFC1Kernel:
         b_base = weight_stage
         sfb_base = weight_stage + Int32(self.b_payload_bytes)
         projection_tile = output_tile + group * Int32(self.n_tiles)
-        if cutlass.const_expr(self.n64_tail):
+        if cutlass.const_expr(self.n64_repacked):
             self._stage_n64_b_k128(
                 w13_rp,
                 b_base,
@@ -2684,6 +2694,7 @@ class W4A8CompactCoalescedFC2Kernel:
         *,
         csf_inline: bool = False,
         use_pdl: bool = False,
+        n64_repacked: bool | None = None,
     ):
         if k <= 0 or n < 64 or k % 256 or n % 64:
             raise ValueError(
@@ -2697,6 +2708,9 @@ class W4A8CompactCoalescedFC2Kernel:
         self.csf_inline = bool(csf_inline)
         self.use_pdl = bool(use_pdl)
         self.n64_tail = self.n % 128 == 64
+        self.n64_repacked = (
+            self.n64_tail if n64_repacked is None else bool(n64_repacked)
+        )
         self.intermediate_tiles = (self.n + 127) // 128
         self.output_tiles = self.k // 128
         self.packed_output_tiles = self.k // 256
@@ -2711,13 +2725,13 @@ class W4A8CompactCoalescedFC2Kernel:
         self.b_storage_bytes = self.stages * self.b_stage_bytes
         self.sfb_storage_offset = self.b_storage_offset + self.b_storage_bytes
         self.sfb_stage_bytes = (
-            COMPACT_1BIT_SLOT_BYTES if (self.csf_inline and self.n64_tail) else 512
+            COMPACT_1BIT_SLOT_BYTES if (self.csf_inline and self.n64_repacked) else 512
         )
         self.shared_bytes = self.sfb_storage_offset + self.stages * self.sfb_stage_bytes
         self.csf_bounds_offset = ((self.shared_bytes + 255) // 256) * 256
         self.csf_bounds_bytes = (
             (((self.intermediate_tiles * 8 + 8 + 255) // 256) * 256)
-            if (self.csf_inline and self.n64_tail)
+            if (self.csf_inline and self.n64_repacked)
             else 0
         )
         self.shared_words = (self.shared_bytes + 3) // 4
@@ -2936,7 +2950,7 @@ class W4A8CompactCoalescedFC2Kernel:
             + Int32(self.sfb_storage_offset)
             + stage * Int32(self.sfb_stage_bytes)
         )
-        if cutlass.const_expr(self.n64_tail):
+        if cutlass.const_expr(self.n64_repacked):
             self._stage_n64_b(
                 down_rp,
                 b_base,
@@ -3084,7 +3098,7 @@ class W4A8CompactCoalescedFC2Kernel:
                 first_expert = coalesce_meta[Int64(1) + Int64(first_group)]
                 csf_bounds = (
                     smem_base + Int32(self.csf_bounds_offset)
-                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
+                    if cutlass.const_expr(self.csf_inline and self.n64_repacked)
                     else None
                 )
                 self._stage_slice_weights(
@@ -3180,7 +3194,7 @@ class W4A8CompactCoalescedFC2Kernel:
 
         csf_bounds = (
             smem_base + Int32(self.csf_bounds_offset)
-            if cutlass.const_expr(self.csf_inline and self.n64_tail)
+            if cutlass.const_expr(self.csf_inline and self.n64_repacked)
             else None
         )
         if cutlass.const_expr(self.use_pdl):
@@ -3231,7 +3245,7 @@ class W4A8CompactCoalescedFC2Kernel:
         cute.arch.cp_async_commit_group()
 
         csf_bases_packed = None
-        if cutlass.const_expr(self.csf_inline and self.n64_tail):
+        if cutlass.const_expr(self.csf_inline and self.n64_repacked):
             csf_bases_packed = self.csf_reader.load_lane_bases_packed(
                 down_sfb_rp.iterator,
                 expert_idx,
@@ -3284,7 +3298,7 @@ class W4A8CompactCoalescedFC2Kernel:
             cute.arch.sync_threads()
 
             asc = ld_shared_u32(sfa_base + (q_in << Int32(2)))
-            if cutlass.const_expr(self.csf_inline and self.n64_tail):
+            if cutlass.const_expr(self.csf_inline and self.n64_repacked):
                 self.csf_reader.decode_compact_1bit_words(
                     down_sfb_rp.iterator,
                     sfb_base,

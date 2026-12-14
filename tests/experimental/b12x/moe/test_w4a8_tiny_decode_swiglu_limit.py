@@ -51,13 +51,14 @@ from .test_cute_migration_moe_standard_corpus import (
 _LIMIT = 10.0
 
 # (n, expected route) for DeepSeek-V4-style hidden 5120 / top-6 / 384 experts.
-# n % 128 == 64 shards take the compact micro kernel, which clamps on its own.
+# n % 128 == 64 and SiLU n > 1024 (n % 128 == 0) shards take the compact micro
+# kernel, which clamps on its own.
 _WIDTHS = [
     (352, "tiny"),  # GLM 2048/TP6-style tail shard (n % 128 == 96)
     (576, "compact"),  # n % 128 == 64
     (768, "tiny"),  # 2304 / TP3
-    (1152, "tiny"),  # 2304 / TP2
-    (2304, "tiny"),  # 2304 / TP1
+    (1152, "compact"),  # 2304 / TP2 (N64-repacked compact micro)
+    (2304, "compact"),  # 2304 / TP1 (N64-repacked compact micro)
 ]
 
 
@@ -200,7 +201,7 @@ def test_model_shard_selection(monkeypatch, k, n, experts, family):
             routed_rows=tokens * 6,
         )
         assert _impl._heuristic_moe_decode_config(query, device).backend == "micro"
-        assert (n % 128 == 64) == (family == "compact")
+        assert _impl._uses_w4a8_n64_repack(n, "silu") == (family == "compact")
     # The tiny kill switch leaves the compact family (which clamps) in place.
     monkeypatch.setenv("B12X_W4A8_TINY_DECODE", "0")
     query = _query(
@@ -630,13 +631,18 @@ def _spy_compact_launches(monkeypatch):
 
 
 @pytest.mark.parametrize("m", [1, 4])
-def test_dsv41_tp4_shard_uses_clamping_compact_micro(monkeypatch, m):
-    """DeepSeek-V4.1 TP4 (n=576): compact micro is selected and clamps.
-
-    Passes on an unpatched tree too; it backs the "TP4 is not affected" claim.
-    """
+@pytest.mark.parametrize(
+    "experts,k,n,topk,label",
+    [
+        pytest.param(384, 5120, 576, 6, "dsv41-tp4", id="dsv41-tp4"),
+        pytest.param(384, 5120, 1152, 6, "dsv41-tp2", id="dsv41-tp2"),
+    ],
+)
+def test_dsv41_tp4_shard_uses_clamping_compact_micro(
+    monkeypatch, m, experts, k, n, topk, label
+):
+    """Compact-micro shards (n % 128 == 64 and wide SiLU n > 1024) select compact micro and clamp."""
     device = require_b12x()
-    experts, k, n, topk = 384, 5120, 576, 6
     weights = _make_weights(device, seed=431, experts=experts, k=k, n=n)
     make = dict(experts=experts, k=k, topk=topk, projection_rms=_CLAMPING_RMS)
     inputs = _make_scaled_inputs(device, m=m, seed=432, route_shift=0, **make)
@@ -662,11 +668,11 @@ def test_dsv41_tp4_shard_uses_clamping_compact_micro(monkeypatch, m):
     from b12x.moe.fused_moe._preparation import _compact_launches
 
     compact = _compact_launches(case.scratch_plan.launch_plan, case.scratch_plan.caps)
-    assert compact is not None, "n % 128 == 64 shard did not plan compact micro"
+    assert compact is not None, f"{label} shard did not plan compact micro"
     binding = replace(case.binding, compact_launches=compact)
     _impl.b12x_moe_fp4(binding=binding)
     torch.cuda.synchronize()
-    context = f"dsv41-tp4-compact-m{m}-k{k}-n{n}"
+    context = f"{label}-compact-m{m}-k{k}-n{n}"
     print(
         f"{context}: selected implementation={binding.implementation} "
         f"compact_launches={len(compact_calls)} limit={compact_calls[:1]} "
