@@ -273,6 +273,27 @@ def _query_request_aligned(query) -> bool:
     return num_requests > 0 and num_requests < query.max_q_rows <= num_requests * 6
 
 
+def _query_multiquery_num_groups(query, q_tile: int) -> int | None:
+    """Estimate launched CTA group count for mode-2 request-aligned and warp-scan grids."""
+    operands = getattr(query, "operands", None) or {}
+    qsl = operands.get("query_start_loc")
+    if qsl is None:
+        return None
+    num_requests = max(0, int(qsl["shape"][0]) - 1)
+    rows = int(query.max_q_rows)
+    if (
+        q_tile <= 6
+        and num_requests > 0
+        and num_requests < rows <= num_requests * q_tile
+    ):
+        return num_requests
+    if num_requests > 1 and rows > num_requests:
+        r_pos = max(rows, 0)
+        k_max = min(num_requests + 2, r_pos)
+        return (r_pos + k_max * (q_tile - 1)) // q_tile
+    return None
+
+
 def _query_shared_page_table_compile_eligible(query) -> bool:
     """Return True when page_table is guaranteed single-row (stride=0) and request_mode != 1."""
     operands = getattr(query, "operands", None) or {}
@@ -346,7 +367,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
             width,
             sms,
             q_tile,
-            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            num_groups=_query_multiquery_num_groups(query, q_tile),
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -405,7 +426,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             sms,
             q_tile,
             hierarchical=True,
-            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            num_groups=_query_multiquery_num_groups(query, q_tile),
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -442,10 +463,16 @@ def _multiquery_dispatch_plan(
     width = query.max_page_table_width * query.page_size
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
+    req_aligned_for_tile = (
+        req_aligned
+        and q_tile <= 6
+        and num_requests > 0
+        and num_requests < query.max_q_rows <= num_requests * q_tile
+    )
     weighted_split = False
     eff_ctas = int(base_ctas)
     launch_ctas = 0
-    if req_aligned and q_tile <= 6 and num_requests >= 2:
+    if req_aligned_for_tile and num_requests >= 2:
         weighted_split, eff_ctas, launch_ctas = weighted_multiquery_grid(
             query.max_q_rows,
             width,
@@ -461,7 +488,7 @@ def _multiquery_dispatch_plan(
     if hierarchical:
         num_groups = (
             num_requests
-            if (req_aligned and q_tile <= 6 and num_requests > 0)
+            if req_aligned_for_tile
             else (query.max_q_rows + q_tile - 1) // q_tile
         )
         req_p1 = (

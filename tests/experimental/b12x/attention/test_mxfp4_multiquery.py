@@ -1959,7 +1959,7 @@ def test_multiquery_qstart_multi_warp_chunk_requests(hierarchical: bool):
         int(active_width.item()),
         page_size,
         width=width,
-        tree_reduce=hierarchical,
+        tree_reduce=True,
     )
     _assert_topk512_exact(out_i, out_v, ref)
     assert torch.all(out_i[:3] == -1)
