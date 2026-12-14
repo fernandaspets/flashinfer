@@ -43,13 +43,17 @@ def _sm120_required():
 
 
 @pytest.mark.parametrize("hidden", [4096, 5120, 7168])
-@pytest.mark.parametrize("tokens", [1, 4, 7, 8, 13, 16, 32, 64, 65, 127, 128])
+@pytest.mark.parametrize(
+    "tokens", [1, 4, 7, 8, 13, 16, 32, 64, 65, 127, 128, 512, 4096]
+)
 @pytest.mark.parametrize("pre_only", [False, True])
 @pytest.mark.parametrize("norm_dtype", [torch.bfloat16, torch.float32])
 def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
     hidden: int, tokens: int, pre_only: bool, norm_dtype: torch.dtype
 ):
     _sm120_required()
+    if tokens > 128 and (hidden != 5120 or norm_dtype != torch.bfloat16):
+        pytest.skip("high-token parity covered on H=5120 BF16")
     if hidden != 5120 and (
         tokens not in (1, 8, 64, 128) or norm_dtype == torch.float32
     ):

@@ -434,7 +434,7 @@ def _make_mhc_tensors(
 
 @pytest.mark.parametrize("hidden", [4096, 5120])
 @pytest.mark.parametrize(
-    "tokens", [1, 2, 4, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+    "tokens", [1, 2, 4, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 4096]
 )
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.parametrize("has_addend", [False, True])
@@ -442,6 +442,8 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     hidden: int, tokens: int, world_size: int, has_addend: bool
 ):
     _sm120_required()
+    if tokens > 256 and (hidden != 5120 or world_size != 4 or has_addend):
+        pytest.skip("high-token parity covered on H=5120 TP4")
     # Keep full matrix on DeepSeek-V4.1 (H=5120, TP4) and representative coverage on H=4096 / TP2 / TP8.
     if hidden == 4096 and (
         tokens not in (1, 4, 8, 16, 32, 64, 128, 256) or world_size == 8
@@ -780,7 +782,7 @@ def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch)
             dev, 48, 5120, torch.bfloat16, ws, cluster_size=4
         )
 
-    # Default sizing fits 1..256 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
+    # Default sizing fits 1..4096 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
     for sms in (188, 170):
         sm_holder["count"] = sms
         for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128, 192, 256, 512, 2048, 4096):
@@ -789,6 +791,28 @@ def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch)
             )
         assert not supports_cluster_allreduce_post_y_norm(
             dev, 4097, 5120, torch.bfloat16, 4
+        )
+        # Explicit eager_buffer_bytes / shard_packs checks fail closed past default 8 MiB channel.
+        default_8mib = 8 * 1024 * 1024
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 512, 5120, torch.bfloat16, 4, eager_buffer_bytes=default_8mib
+        )
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 4096, 5120, torch.bfloat16, 4, eager_buffer_bytes=default_8mib
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            dev,
+            4096,
+            5120,
+            torch.bfloat16,
+            4,
+            eager_buffer_bytes=4096 * 5120 * 2,
+        )
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 4096, 5120, torch.bfloat16, 4, shard_packs=4096 * (5120 // 8) - 1
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 4096, 5120, torch.bfloat16, 4, shard_packs=4096 * (5120 // 8)
         )
 
     # Under a 120-SM partition: M=32 cs=4 (128 > 120) and M>=128 cs=1 (128 > 120) are rejected.

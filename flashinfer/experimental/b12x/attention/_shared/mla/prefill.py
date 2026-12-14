@@ -24,10 +24,12 @@ DSV4 + GLM DECODE kernels are untouched and stay byte-identical.
 from __future__ import annotations
 
 import os
+from contextlib import suppress
 from dataclasses import replace
 
 import torch
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.utils.device import get_active_sm_count
 
 from .traits import (
     ComputeMode,
@@ -181,6 +183,7 @@ def run_unified_prefill(
     h24_mid_lse: torch.Tensor | None = None,
     h24_split_arrive: torch.Tensor | None = None,
     planned_q_rows: int | None = None,
+    sm_count: int | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -361,30 +364,19 @@ def run_unified_prefill(
                 # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
                 # one 16-head group per CTA.
                 use_single_hg = True
-            elif (
-                heads >= 2 * hpb
-                and heads % hpb == 0
-                and (
-                    mxfp8_wo_out is None
-                    or mxfp8_heads_per_group is None
-                    or (
-                        int(mxfp8_heads_per_group) > 0
-                        and hpb % int(mxfp8_heads_per_group) == 0
-                    )
-                )
-            ):
-                # Single-wave SM occupancy law on SM120: when 16-head CTAs
-                # (mg_n_hg=1) fit in one wave (rows * (heads // hpb) <= sm_count),
+            elif not swa32_pipe and heads >= 2 * hpb and heads % hpb == 0:
+                # Single-wave SM occupancy law: when 16-head CTAs (mg_n_hg=1)
+                # fit in one wave (effective_rows * (heads // hpb) <= sm_count),
                 # each CTA computes half as many heads in the same 1-wave
-                # latency (~1.53-1.61x faster at 0-ULP vs mg_n_hg=2).
-                from b12x._lib.utils.device import get_num_sm
-
+                # latency at 0-ULP parity vs mg_n_hg=2. Keep swa32_pipe=True
+                # on mg_n_hg=2 where its 32-row pipelined schedule applies.
                 effective_rows = (
                     num_tokens if planned_q_rows is None else int(planned_q_rows)
                 )
-                use_single_hg = effective_rows > 0 and effective_rows * (
-                    heads // hpb
-                ) <= get_num_sm(device)
+                active_sms = get_active_sm_count(device, available_sms=sm_count)
+                use_single_hg = (
+                    effective_rows > 0 and effective_rows * (heads // hpb) <= active_sms
+                )
         if use_single_hg:
             prefix_heads = heads - heads % hpb
             partitions = ((1, prefix_heads, 0),) if prefix_heads else ()
@@ -394,10 +386,19 @@ def run_unified_prefill(
             raise ValueError(
                 f"SM120 sparse MLA prefill requires heads divisible by {hpb // 2}, got {heads}"
             )
+        prepared_tuple = None
+        if prepared is not None:
+            prepared_tuple = prepared if isinstance(prepared, tuple) else (prepared,)
+            if len(prepared_tuple) != len(partitions):
+                raise ValueError(
+                    f"SM120 sparse MLA prepared prefill partition count ({len(prepared_tuple)}) "
+                    f"does not match resolved partitions ({len(partitions)}: {partitions})"
+                )
         launches = []
         for partition_index, (mg_n_hg, active_heads, head_offset) in enumerate(
             partitions
         ):
+            expected_sig = (int(mg_n_hg), int(active_heads), int(head_offset))
             kwargs = dict(
                 q=q,
                 kv_cache=kv_cache,
@@ -423,12 +424,15 @@ def run_unified_prefill(
                 mxfp8_heads_per_group=mxfp8_heads_per_group,
                 swa32_pipe=swa32_pipe,
             )
-            if prepared is not None:
-                kwargs["prepared"] = (
-                    prepared[partition_index]
-                    if isinstance(prepared, tuple)
-                    else prepared
-                )
+            if prepared_tuple is not None:
+                part_launch = prepared_tuple[partition_index]
+                actual_sig = getattr(part_launch, "_b12x_prefill_mg_partition", None)
+                if actual_sig is not None and actual_sig != expected_sig:
+                    raise ValueError(
+                        f"SM120 sparse MLA prepared prefill partition {partition_index} "
+                        f"signature {actual_sig} does not match resolved {expected_sig}"
+                    )
+                kwargs["prepared"] = part_launch
             if extra_kv_cache is not None:
                 kwargs.update(
                     extra_kv_cache=extra_kv_cache,
@@ -449,6 +453,9 @@ def run_unified_prefill(
                 kwargs.update(active_heads=active_heads, head_offset=head_offset)
             launch = run_unified_prefill_mg(**kwargs)
             if launch is not None:
+                if compile_only_launches_enabled():
+                    with suppress(Exception):
+                        setattr(launch, "_b12x_prefill_mg_partition", expected_sig)
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)

@@ -295,6 +295,8 @@ class _SparseMlaState:
                     latent_scale_per_token=self.caps.latent_scale_per_token,
                     traits_override=self.caps.cache_traits,
                     mg_enabled=self.query.prefill_mg_enabled,
+                    planned_q_rows=self.caps.max_q_rows,
+                    sm_count=self.sm_count,
                 )
         if not planning() and not compile_only_launches_enabled():
             load_programs(prepared)
@@ -347,6 +349,8 @@ class _SparseMlaState:
             traits_override=self.caps.cache_traits,
             prepared=self.prepared,
             mg_enabled=self.query.prefill_mg_enabled,
+            planned_q_rows=self.caps.max_q_rows,
+            sm_count=self.sm_count,
         )
 
 

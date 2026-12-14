@@ -9,7 +9,7 @@ Splitting mHC into two stages separates the critical path from the coefficient p
 1. ``ClusterMhcPostYNorm`` (main stream): SM120 cluster-parallel (or single-CTA for wide
    batches) post-update, lagged contraction, and RMSNorm, with optional bit-exact MXFP8
    quantization matching ``quantize_mxfp8_rows_cute``.
-2. ``ReadOnlyFnPartialM8`` (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= 128) followed by
+2. ``ReadOnlyFnPartialM8`` (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= 4096) followed by
    ``_SplitFinalize`` (auxiliary stream): reads the finalized residual stream and computes
    ``fn @ residual_out`` plus Sinkhorn normalization concurrently with the sublayer's
    tensor-parallel AllReduce.
@@ -1298,7 +1298,7 @@ class ReadOnlyFnPartialM8:
 
 
 class ReadOnlyFnPartial:
-    """Read-only ``residual_out @ fn.T`` partial projection for M <= 128 (tile_m=32, 6 TF32 warps).
+    """Read-only ``residual_out @ fn.T`` partial projection for M <= 4096 (tile_m=32, 6 TF32 warps).
 
     Uses a 2D ``(ceil(tokens / 32), num_partials, 1)`` grid with 20.6 KiB SMEM per CTA
     (``a[32, 128]`` BF16 + ``b[24, 128]`` FP32, stride 132) and compensated TF32
@@ -3176,6 +3176,8 @@ def supports_cluster_allreduce_post_y_norm(
     compiled_kernel=None,
     available_sms: int | None = None,
     stream=None,
+    eager_buffer_bytes: int | None = None,
+    shard_packs: int | None = None,
 ) -> bool:
     """Return True when fused Lamport-sentinel AllReduce + ClusterMhcPostYNorm is supported.
 
@@ -3188,6 +3190,12 @@ def supports_cluster_allreduce_post_y_norm(
     ``cuOccupancyMaxActiveClusters`` / ``cuOccupancyMaxActiveBlocksPerMultiprocessor``;
     without a compiled kernel, a conservative 1-CTA/SM static bound
     (``cs * rows <= sm_count``) is enforced.
+
+    Callers running ``max_tokens`` whose BF16 payload exceeds ``PCIeOneshotAllReduce``'s
+    default 8 MiB eager buffer (``max_tokens > 585`` at ``H=7168``, ``> 819`` at
+    ``H=5120``, ``> 1024`` at ``H=4096``) must size the channel's ``eager_buffer_bytes >=
+    max_tokens * hidden_size * 2``; pass ``eager_buffer_bytes`` or ``shard_packs`` here
+    to fail closed before launch.
     """
     max_tokens_i = int(max_tokens)
     hidden_i = int(hidden_size)
@@ -3197,6 +3205,11 @@ def supports_cluster_allreduce_post_y_norm(
         and max_tokens_i <= CLUSTER_AR_MHC_MAX_TOKENS
         and world_i in CLUSTER_AR_MHC_WORLD_SIZES
     ):
+        return False
+    required_packs = max_tokens_i * (hidden_i // 8)
+    if eager_buffer_bytes is not None and int(eager_buffer_bytes) < required_packs * 16:
+        return False
+    if shard_packs is not None and int(shard_packs) < required_packs:
         return False
     regimes = _cluster_allreduce_required_regimes(max_tokens_i, cluster_size)
     threads_by_cs: dict[int, int] = {}
@@ -4095,8 +4108,8 @@ def compile_cluster_allreduce_post_y_norm(
             )
     specs: list[tuple[int, str]] = []
     # Compile exactly the reachable (cluster_size, transport) pairs across
-    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..256 (cs=1,
-    # looping up to two rows per CTA across 128 row blocks when M > 128).
+    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..4096 (cs=1,
+    # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
     # never compiles unreachable cs=8 cubins.

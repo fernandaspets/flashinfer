@@ -213,7 +213,7 @@ def test_mhc_split_lagged_preserves_fused_m18_and_cluster_ar_pdl():
     device = require_sm120()
     # Verify commit 4095e8ff9 features are preserved alongside Wave 31.5 ro_k_steps=2 & posty_early_pdl.
     assert split_lagged.MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 is True
-    assert split_lagged.CLUSTER_AR_MHC_MAX_TOKENS == 256
+    assert split_lagged.CLUSTER_AR_MHC_MAX_TOKENS == 4096
     assert hasattr(split_lagged, "ReadOnlyFnFusedM18")
     assert hasattr(split_lagged, "ClusterMhcAllReducePostYNorm")
 
