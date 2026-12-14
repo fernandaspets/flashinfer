@@ -20,9 +20,10 @@ Provides ``PCIeEpAllToAll`` (exported as ``b12x.comm.pcie.EpAllToAll``):
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import RLock
 from typing import Optional
+import weakref
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -69,6 +70,7 @@ from .pcie_oneshot import (
     _coordinated_close_channels,
     _cuda_device_index,
     _finish_collective_runtime_setup,
+    _finish_collective_unowned_runtime_setup,
     _is_current_stream_capturing,
     _normalize_device,
     _OwnedSharedBuffer,
@@ -257,7 +259,11 @@ class EpDispatchResult:
     ``EpDispatchResult`` before initiating the next round on the same runtime,
     its alias owner, or any sibling alias; if the alias and owner have
     different ``topk`` values, ``topk_ids`` and ``topk_weights`` are reshaped
-    flat views whose row strides do not align with the owner's rows.
+    flat views whose row strides do not align with the owner's rows. Only the
+    first ``live_local_tokens`` rows of ``send_peer_slot`` (``[:n_live]``) are
+    written by the route planner; trailing rows ``[n_live:m_loc]`` may retain
+    prior-round or owner indices when ``alias_scratch=True`` (``combine_wait``
+    reads only ``[:n_live]``).
     """
 
     values: torch.Tensor
@@ -280,6 +286,7 @@ class _AliasRoundGuard:
     owner: Optional["PCIeEpAllToAll"] = None
     open_rounds: int = 0
     dispatch_pending_combine: int = 0
+    members: weakref.WeakSet["PCIeEpAllToAll"] = field(default_factory=weakref.WeakSet)
 
 
 class PCIeEpAllToAll:
@@ -299,11 +306,14 @@ class PCIeEpAllToAll:
     aliased runtime inherits the owner's bank stride and flag offsets so
     strictly serialized interleaved rounds (e.g., main + speculative draft EP
     collectives) advance through the same flag ring with zero payload/flag
-    overlap or epoch collision. Starting a round or calling ``reset_state()`` on
-    an owner or sibling alias while another member of the alias group has an
-    open round (between ``dispatch_start``/``combine_start`` and
-    ``combine_wait``) fails closed with ``RuntimeError``. When
-    ``alias_scratch=True``, ``EpDispatchResult`` tensors are views into the
+    overlap or epoch collision. On eager and graph-capture host calls, starting
+    an overlapping round on the same instance or on an owner/sibling alias (or
+    calling ``reset_state()`` on a non-holder while another member of the alias
+    group has an open round between ``dispatch_start``/``combine_start`` and
+    ``combine_wait``) fails closed with ``RuntimeError``. Because this guard
+    lives on the host in Python, serializing CUDA graph replays across an owner
+    and its aliases (and across ranks) is an unenforced caller precondition.
+    When ``alias_scratch=True``, ``EpDispatchResult`` tensors are views into the
     owner's scratch storage and must be consumed before the next owner or
     sibling-alias round begins.
     """
@@ -431,18 +441,33 @@ class PCIeEpAllToAll:
         with _cuda_device_context(self.device):
             if alias_owner is not None:
                 self._shared_slab = alias_owner._shared_slab
+                local_error: BaseException | None = None
                 try:
                     self._init_runtime_tensors(
                         alias_owner=alias_owner, alias_scratch=bool(alias_scratch)
                     )
-                except Exception:
-                    self._shared_slab = None
-                    self._local_slab_ptr_int = 0
-                    self._alias_owner = None
-                    self._owned_zero_tensors.clear()
-                    self._closed = True
-                    self._coordinated_close_complete = True
-                    raise
+                except Exception as exc:
+                    local_error = exc
+
+                def _detach_alias_local() -> None:
+                    try:
+                        self._destroy_sync_events()
+                    finally:
+                        self._round_guard.members.discard(self)
+                        self._shared_slab = None
+                        self._local_slab_ptr_int = 0
+                        self._alias_owner = None
+                        self._owned_zero_tensors.clear()
+                        self._closed = True
+                        self._coordinated_close_complete = True
+
+                _finish_collective_unowned_runtime_setup(
+                    owner="PCIe EP all-to-all",
+                    exchange_group=group,
+                    local_error=local_error,
+                    local_cleanup=_detach_alias_local,
+                )
+                self._round_guard.members.add(self)
                 return
 
             self._shared_slab = PCIeOneshotAllReduce._allocate_shared_buffer(
@@ -452,7 +477,7 @@ class PCIeEpAllToAll:
                 ipc=self._ipc,
             )
             self._owned_buffers = [self._shared_slab]
-            local_error: BaseException | None = None
+            local_error = None
             try:
                 self._init_runtime_tensors()
             except Exception as exc:
@@ -460,6 +485,7 @@ class PCIeEpAllToAll:
 
             def _detach_shared_ownership() -> None:
                 self._destroy_sync_events()
+                self._round_guard.members.discard(self)
                 self._owned_buffers.clear()
                 self._shared_slab = None
                 self._local_slab_ptr_int = 0
@@ -473,6 +499,7 @@ class PCIeEpAllToAll:
                 local_error=local_error,
                 detach_shared_ownership=_detach_shared_ownership,
             )
+            self._round_guard.members.add(self)
 
     def _init_runtime_tensors(
         self,
@@ -668,12 +695,19 @@ class PCIeEpAllToAll:
         device = getattr(self, "device", torch.device("cpu"))
         self._dispatch_start_stream_int = None
         self._combine_start_stream_int = None
+        first_err: Exception | None = None
         with _cuda_device_context(device):
             for attr in ("_dispatch_start_event", "_combine_start_event"):
                 ev = getattr(self, attr, None)
                 if ev is not None:
                     setattr(self, attr, None)
-                    _destroy_cuda_event(ev)
+                    try:
+                        _destroy_cuda_event(ev)
+                    except Exception as exc:
+                        if first_err is None:
+                            first_err = exc
+        if first_err is not None:
+            raise first_err
 
     @property
     def is_aliased(self) -> bool:
@@ -710,6 +744,21 @@ class PCIeEpAllToAll:
                 f"{holder._describe_runtime()} sharing the same aliased IPC slab; "
                 "complete the active round on that holder with combine_wait() or "
                 "recover it with reset_state() first"
+            )
+        if (
+            holder is self
+            and guard.open_rounds >= 1
+            and (
+                op_name == "dispatch_start"
+                or (op_name == "combine_start" and guard.dispatch_pending_combine == 0)
+            )
+        ):
+            raise RuntimeError(
+                f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                f"overlap with {guard.open_rounds} in-flight round(s) on the same "
+                "instance because routing scratch (_send_counts, _send_peer_slot, "
+                "_send_route_meta) is single-buffered; complete the active round "
+                "with combine_wait() or recover it with reset_state() first"
             )
 
     def _acquire_round_owner(self, *, is_dispatch: bool) -> None:
@@ -797,25 +846,58 @@ class PCIeEpAllToAll:
 
             self._epoch_state.fill_(1)
             self._arrived.zero_()
-            self._send_counts.zero_()
-            self._send_peer_slot.fill_(-1)
-            self._send_route_meta.zero_()
-            self._recv_counts.zero_()
-            self._recv_offsets.zero_()
-            self._ep_valid_tokens.zero_()
-            if hasattr(self, "_ep_overflow"):
-                self._ep_overflow.zero_()
-            self._ep_topk_ids.fill_(-1)
-            self._ep_topk_weights.zero_()
-            self._last_dispatch_m_loc = None
-            self._dispatch_start_stream_int = None
-            self._combine_start_stream_int = None
+            guard = getattr(self, "_round_guard", None)
+            members: list[PCIeEpAllToAll] = []
+            seen_ids: set[int] = set()
+            for candidate in (
+                *(list(guard.members) if guard is not None else ()),
+                self,
+                getattr(self, "_alias_owner", None),
+            ):
+                if candidate is None or id(candidate) in seen_ids:
+                    continue
+                if candidate is not self and candidate._is_closed():
+                    continue
+                seen_ids.add(id(candidate))
+                members.append(candidate)
+            # Reset the owner first so full-capacity shared buffers are cleared
+            # before any smaller aliased views, and also clear every member's
+            # private non-aliased scratch and host memo fields.
+            members.sort(
+                key=lambda m: (
+                    1 if m.is_aliased else 0,
+                    -getattr(getattr(m, "layout", None), "max_local_tokens", 0),
+                )
+            )
+            reset_ranges: list[tuple[int, int]] = []
+            for member in members:
+                for attr, fill_val in (
+                    ("_send_counts", 0),
+                    ("_send_peer_slot", -1),
+                    ("_send_route_meta", 0),
+                    ("_recv_counts", 0),
+                    ("_recv_offsets", 0),
+                    ("_ep_valid_tokens", 0),
+                    ("_ep_overflow", 0),
+                    ("_ep_topk_ids", -1),
+                    ("_ep_topk_weights", 0),
+                ):
+                    t = getattr(member, attr, None)
+                    if t is None:
+                        continue
+                    ptr = int(t.data_ptr())
+                    nbytes = int(t.numel() * t.element_size())
+                    if any(p == ptr and sz >= nbytes for (p, sz) in reset_ranges):
+                        continue
+                    reset_ranges.append((ptr, nbytes))
+                    if fill_val == 0:
+                        t.zero_()
+                    else:
+                        t.fill_(fill_val)
+                member._last_dispatch_m_loc = None
+                member._dispatch_start_stream_int = None
+                member._combine_start_stream_int = None
             self._clear_round_owner()
-            alias_owner = getattr(self, "_alias_owner", None)
-            if alias_owner is not None:
-                alias_owner._last_dispatch_m_loc = None
-                alias_owner._dispatch_start_stream_int = None
-                alias_owner._combine_start_stream_int = None
             if self._ipc is not None and self._shared_slab is not None:
                 self._ipc.cudaMemset(
                     self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
@@ -1706,6 +1788,9 @@ class PCIeEpAllToAll:
             # Borrowed IPC slab: detach locally without unmapping or freeing
             # the owner's IPC handles or perturbing live owner traffic.
             self._clear_round_owner()
+            guard = getattr(self, "_round_guard", None)
+            if guard is not None:
+                guard.members.discard(self)
             self._closed = True
             self._ipc_imports_closed = True
             self._ipc_exports_freed = True
@@ -1717,6 +1802,9 @@ class PCIeEpAllToAll:
                 self._owned_zero_tensors = []
             self._destroy_sync_events()
             return
+        guard = getattr(self, "_round_guard", None)
+        if guard is not None:
+            guard.members.discard(self)
         exchange_group = getattr(self, "group", None)
         if (
             exchange_group is None

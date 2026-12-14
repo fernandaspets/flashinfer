@@ -2564,13 +2564,66 @@ def test_ep_a2a_cross_stream_event_sync_and_same_stream_skip(monkeypatch):
     assert ("record", "EV_DISP", 0x2220) in trace
     assert ("record", "EV_COMB", 0x2220) in trace
 
-    # 4. Event cleanup on destroy is idempotent.
+    # 4. Event cleanup on destroy is idempotent and destroys all events even if the first raises.
     trace.clear()
     ep._destroy_sync_events()
     ep._destroy_sync_events()
     assert trace == [("destroy", "EV_DISP"), ("destroy", "EV_COMB")]
     assert ep._dispatch_start_event is None
     assert ep._combine_start_event is None
+
+    ep._dispatch_start_event = "EV_FAIL"
+    ep._combine_start_event = "EV_STILL_CLEANED"
+    destroyed_on_err: list[object] = []
+
+    def _fail_first_destroy(ev):
+        destroyed_on_err.append(ev)
+        if ev == "EV_FAIL":
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(mod, "_destroy_cuda_event", _fail_first_destroy)
+    with pytest.raises(RuntimeError, match="boom"):
+        ep._destroy_sync_events()
+    assert destroyed_on_err == ["EV_FAIL", "EV_STILL_CLEANED"]
+    assert ep._dispatch_start_event is None
+    assert ep._combine_start_event is None
+
+    # 5. Alias init cleans up already-created CUDA sync events if a later event creation fails.
+    _patch_cpu_ep_runtime_init(monkeypatch, world_size=4, rank=0)
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: True)
+    fake_group = object()
+    owner = mod.PCIeEpAllToAll(
+        fake_group,
+        torch.device("cuda", 0),
+        max_local_tokens=32,
+        hidden_size=256,
+        local_experts=8,
+        topk=4,
+    )
+    created_alias_events: list[str] = []
+    destroyed_alias_events: list[str] = []
+
+    def _create_second_fails():
+        if not created_alias_events:
+            created_alias_events.append("ALIAS_EV_0")
+            return "ALIAS_EV_0"
+        raise RuntimeError("cuEventCreate failed")
+
+    monkeypatch.setattr(mod, "_create_cuda_event", _create_second_fails)
+    monkeypatch.setattr(
+        mod, "_destroy_cuda_event", lambda ev: destroyed_alias_events.append(ev)
+    )
+    with pytest.raises(RuntimeError, match="cuEventCreate failed"):
+        mod.PCIeEpAllToAll(
+            fake_group,
+            torch.device("cuda", 0),
+            max_local_tokens=16,
+            hidden_size=256,
+            local_experts=8,
+            topk=4,
+            alias_from=owner,
+        )
+    assert destroyed_alias_events == ["ALIAS_EV_0"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -3856,6 +3909,11 @@ def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 
             detach_shared_ownership()
             raise local_error
 
+    def _fake_finish_unowned(*, owner, exchange_group, local_error, local_cleanup):
+        if local_error is not None:
+            local_cleanup()
+            raise local_error
+
     orig_tensor = torch.tensor
     orig_zeros = torch.zeros
     orig_ones = torch.ones
@@ -3881,6 +3939,9 @@ def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 
     monkeypatch.setattr(mod, "get_visible_sm_count", lambda _dev: 128)
     monkeypatch.setattr(mod, "_require_collective_contract", _fake_contract)
     monkeypatch.setattr(mod, "_finish_collective_runtime_setup", _fake_finish)
+    monkeypatch.setattr(
+        mod, "_finish_collective_unowned_runtime_setup", _fake_finish_unowned
+    )
     monkeypatch.setattr(
         mod.PCIeOneshotAllReduce,
         "_allocate_shared_buffer",
@@ -4441,17 +4502,14 @@ def test_pcie_ep_a2a_alias_concurrent_round_guard_and_scratch_view_lifetime(
     with pytest.raises(RuntimeError, match=re.escape(main_holder_tag)):
         draft_a.dispatch_start(x_draft, ids_draft, w_draft)
 
-    # Depth-tracked guard: pipelining a second dispatch_start before combine_wait keeps the
-    # guard held across the first combine_wait until the second combine_wait finishes.
-    main.dispatch_start(x_main, ids_main, w_main)
+    # Same-instance overlapping dispatch_start must fail closed before combine_wait
+    # because single-buffered routing scratch would be overwritten in place.
+    with pytest.raises(RuntimeError, match="same instance"):
+        main.dispatch_start(x_main, ids_main, w_main)
     main.combine_start(ep_main)
-    main.combine_wait(ep_main, out=out_main)
-    with pytest.raises(
-        RuntimeError,
-        match=rf"1 in-flight round\(s\) held by {re.escape(main_holder_tag)}",
-    ):
-        draft_a.dispatch_start(x_draft, ids_draft, w_draft)
-    main.combine_start(ep_main)
+    # A second combine_start before combine_wait also fails closed on the same instance.
+    with pytest.raises(RuntimeError, match="same instance"):
+        main.combine_start(ep_main)
     main.combine_wait(ep_main, out=out_main)
 
     # After main finishes, draft_a can start; main and sibling draft_b fail closed naming draft_a.
@@ -5005,6 +5063,8 @@ def _gpu_interleaved_alias_worker(rank: int, world: int, port: int, q) -> None:
     )
     main = None
     draft = None
+    worker_ok = False
+    rb = _SafeGpuReadback(device)
     try:
         main = PCIeEpAllToAll(
             dist.group.WORLD,
@@ -5105,21 +5165,35 @@ def _gpu_interleaved_alias_worker(rank: int, world: int, port: int, q) -> None:
             got = rt.combine(ep_out, addend=add)
             torch.cuda.synchronize(device)
             expected = ref_outs[rank].to(device)
-            assert torch.allclose(
-                got.float(), expected.float(), atol=5e-2, rtol=5e-2
-            ), (
-                f"step={step} rank={rank} max_diff={(got.float() - expected.float()).abs().max().item()}"
+            close_ok, max_diff_bits = rb.read_i64(
+                torch.stack(
+                    [
+                        torch.isclose(
+                            got.float(), expected.float(), atol=5e-2, rtol=5e-2
+                        )
+                        .all()
+                        .to(torch.int64),
+                        (got.float() - expected.float())
+                        .abs()
+                        .max()
+                        .to(torch.float32)
+                        .view(torch.int32)
+                        .to(torch.int64),
+                    ]
+                )
+            )
+            assert close_ok != 0, (
+                f"step={step} rank={rank} max_diff={_i32_bits_to_f32(max_diff_bits)}"
             )
 
         # Shared monotonic epoch counter must reflect all 6 interleaved rounds (1 + 6 = 7).
-        assert torch.equal(
-            main._epoch_state.cpu(), torch.full((4,), 7, dtype=torch.uint32)
-        )
+        assert rb.read_i64(main._epoch_state) == [7, 7, 7, 7]
+        worker_ok = True
         q.put((rank, "ok"))
     finally:
         if draft is not None:
             draft.close()
-        if main is not None:
+        if main is not None and worker_ok:
             main.close()
         dist.destroy_process_group()
 
@@ -5133,6 +5207,11 @@ def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
     import multiprocessing as mp
     import socket
 
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("SM120 required")
+    if not torch.cuda.can_device_access_peer(0, 1):
+        pytest.skip("PCIe P2P peer access required")
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -5143,10 +5222,208 @@ def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
         ctx.Process(target=_gpu_interleaved_alias_worker, args=(rank, 2, port, q))
         for rank in range(2)
     ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120)
-        assert p.exitcode == 0
-    results = sorted(q.get(timeout=5) for _ in range(2))
-    assert results == [(0, "ok"), (1, "ok")]
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=120)
+            assert p.exitcode == 0
+        results = sorted(q.get(timeout=5) for _ in range(2))
+        assert results == [(0, "ok"), (1, "ok")]
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=10)
+
+
+def test_pcie_ep_a2a_alias_init_collective_failure_rollback(monkeypatch):
+    """Asymmetric single-rank failure during alias _init_runtime_tensors fails and cleans up all ranks."""
+    from b12x.comm.pcie import pcie_ep_a2a as mod
+    from b12x.comm.pcie import pcie_oneshot
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
+
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=2, rank=0)
+    group = object()
+    dev = torch.device("cuda", 0)
+    main = PCIeEpAllToAll(
+        group,
+        dev,
+        max_local_tokens=64,
+        hidden_size=256,
+        local_experts=8,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        ipc=fake_ipc,
+    )
+    assert main in main._round_guard.members
+
+    # Use real _finish_collective_unowned_runtime_setup with simulated 2-rank all_gather_object:
+    # Case A: local rank succeeds in _init_runtime_tensors, remote peer rank 1 fails -> local rank
+    # must still raise, destroy both created CUDA sync events, detach, and leave main untouched.
+    monkeypatch.setattr(
+        mod,
+        "_finish_collective_unowned_runtime_setup",
+        pcie_oneshot._finish_collective_unowned_runtime_setup,
+    )
+    created_events: list[object] = []
+    destroyed_events: list[object] = []
+
+    def _track_create():
+        ev = object()
+        created_events.append(ev)
+        return ev
+
+    monkeypatch.setattr(mod, "_create_cuda_event", _track_create)
+    monkeypatch.setattr(mod, "_destroy_cuda_event", destroyed_events.append)
+
+    call_idx = [0]
+
+    def _peer_failed_gather(obj, _group):
+        call_idx[0] += 1
+        # First call is init status exchange (rank 1 failed); second call is rollback status (both ok).
+        if call_idx[0] == 1:
+            return [obj, ("RuntimeError: peer rank 1 OOM",)]
+        return [obj, ()]
+
+    monkeypatch.setattr(pcie_oneshot, "_broadcast_gather_object", _peer_failed_gather)
+
+    with pytest.raises(RuntimeError, match="peer rank 1 OOM"):
+        PCIeEpAllToAll(
+            group,
+            dev,
+            max_local_tokens=32,
+            hidden_size=256,
+            local_experts=4,
+            topk=2,
+            dispatch_codec="mxfp8",
+            combine_codec="mxfp8",
+            num_banks=2,
+            alias_from=main,
+        )
+    assert len(created_events) == 2
+    assert set(map(id, destroyed_events)) == set(map(id, created_events))
+    assert list(main._round_guard.members) == [main]
+    assert not main._is_closed()
+
+    # Case B: local rank fails on creating the 2nd CUDA event -> 1st event must be destroyed
+    # during coordinated rollback without leaking.
+    created_events.clear()
+    destroyed_events.clear()
+
+    def _fail_second_event():
+        if len(created_events) == 1:
+            raise RuntimeError("cuEventCreate failed on second event")
+        ev = object()
+        created_events.append(ev)
+        return ev
+
+    def _local_failed_gather(obj, _group):
+        return [obj, ()]
+
+    monkeypatch.setattr(mod, "_create_cuda_event", _fail_second_event)
+    monkeypatch.setattr(pcie_oneshot, "_broadcast_gather_object", _local_failed_gather)
+
+    with pytest.raises(RuntimeError, match="cuEventCreate failed on second event"):
+        PCIeEpAllToAll(
+            group,
+            dev,
+            max_local_tokens=32,
+            hidden_size=256,
+            local_experts=4,
+            topk=2,
+            dispatch_codec="mxfp8",
+            combine_codec="mxfp8",
+            num_banks=2,
+            alias_from=main,
+        )
+    assert len(created_events) == 1
+    assert destroyed_events == created_events
+    assert list(main._round_guard.members) == [main]
+
+
+def test_pcie_ep_a2a_alias_reset_state_clears_group_memos_and_scratch(monkeypatch):
+    """reset_state() on owner or any alias clears memos, owner trailing rows, and private alias scratch."""
+    from b12x.comm.pcie.pcie_ep_a2a import PCIeEpAllToAll
+
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=2, rank=0)
+    group = object()
+    dev = torch.device("cuda", 0)
+    main = PCIeEpAllToAll(
+        group,
+        dev,
+        max_local_tokens=32,
+        hidden_size=256,
+        local_experts=8,
+        topk=4,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        ipc=fake_ipc,
+    )
+    draft_shared = PCIeEpAllToAll(
+        group,
+        dev,
+        max_local_tokens=8,
+        hidden_size=256,
+        local_experts=4,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        alias_from=main,
+        alias_scratch=True,
+    )
+    draft_private = PCIeEpAllToAll(
+        group,
+        dev,
+        max_local_tokens=8,
+        hidden_size=256,
+        local_experts=4,
+        topk=2,
+        dispatch_codec="mxfp8",
+        combine_codec="mxfp8",
+        num_banks=2,
+        alias_from=main,
+        alias_scratch=False,
+    )
+    for rt in (main, draft_shared, draft_private):
+        rt.device = torch.device("cpu")
+
+    # Dirty all memos, owner tail rows, and private alias scratch, then reset via owner.
+    for rt, memo in ((main, 24), (draft_shared, 6), (draft_private, 4)):
+        rt._last_dispatch_m_loc = memo
+        rt._dispatch_start_stream_int = 100 + memo
+        rt._combine_start_stream_int = 200 + memo
+    main._send_peer_slot.fill_(5)
+    main._ep_topk_ids.fill_(9)
+    draft_private._send_peer_slot.fill_(7)
+    draft_private._ep_topk_ids.fill_(11)
+    draft_private._send_counts.fill_(3)
+
+    main.reset_state()
+    for rt in (main, draft_shared, draft_private):
+        assert rt._last_dispatch_m_loc is None
+        assert rt._dispatch_start_stream_int is None
+        assert rt._combine_start_stream_int is None
+    assert (main._send_peer_slot == -1).all()
+    assert (main._ep_topk_ids == -1).all()
+    assert (draft_private._send_peer_slot == -1).all()
+    assert (draft_private._ep_topk_ids == -1).all()
+    assert (draft_private._send_counts == 0).all()
+
+    # Now dirty owner trailing rows [8:32] and sibling draft_private, then reset via draft_shared.
+    main._send_peer_slot[12:, :].fill_(4)
+    main._ep_topk_ids[20:, :].fill_(6)
+    draft_private._last_dispatch_m_loc = 5
+    draft_private._ep_topk_ids.fill_(13)
+    main._last_dispatch_m_loc = 20
+
+    draft_shared.reset_state()
+    assert main._last_dispatch_m_loc is None
+    assert draft_private._last_dispatch_m_loc is None
+    assert (main._send_peer_slot == -1).all()
+    assert (main._ep_topk_ids == -1).all()
+    assert (draft_private._ep_topk_ids == -1).all()
