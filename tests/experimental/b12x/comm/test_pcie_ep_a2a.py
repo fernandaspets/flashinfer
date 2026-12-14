@@ -3150,6 +3150,169 @@ def _multigpu_ep_a2a_make_inputs(
     return xs, adds, ids_list, w_list
 
 
+def _gpu_readback_checksum_cpu(seq: int, vals: list[int]) -> int:
+    acc = (seq * 1664525 + 1013904223) & 0x7FFFFFFF
+    for v in vals:
+        acc = (acc * 1664525 + (int(v) & 0xFFFFFFFF) + 1013904223) & 0x7FFFFFFF
+    return acc
+
+
+def _i32_bits_to_f32(bits: int) -> float:
+    import struct
+
+    return struct.unpack("<f", struct.pack("<I", int(bits) & 0xFFFFFFFF))[0]
+
+
+class _SafeGpuReadback:
+    """Relaxed-ordering-safe D2H readback for multi-GPU test verdicts.
+
+    On PCIe hosts with relaxed ordering enabled, Copy Engine D2H writes into
+    reused pageable bounce buffers (``.cpu()``) or PyTorch's reused 4-byte
+    scalar slot (``.item()``, ``.all()``, ``torch.equal``, ``torch.allclose``)
+    can reach host RAM after ``cudaStreamSynchronize`` returns, exposing stale
+    bytes from an earlier transfer.
+
+    This helper computes verdicts on GPU, frames ``[seq, *vals, checksum]`` as
+    contiguous ``int64`` on device, copies into fresh sentinel-filled pinned
+    host buffers, and validates the monotonic sequence tag, GPU-computed
+    checksum, and a second independent pinned read (retrying briefly if a
+    relaxed-ordered DMA write is still draining to host RAM).
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._seq = 0x5A00_0001
+
+    def _next_seq(self) -> int:
+        seq = self._seq
+        self._seq = 1 if seq >= 0x7FFF_FFFE else seq + 1
+        return seq
+
+    def read_i64(self, gpu_vals: torch.Tensor, *, max_attempts: int = 64) -> list[int]:
+        import time
+
+        vals_1d = gpu_vals.reshape(-1).to(dtype=torch.int64, device=self._device)
+        n = int(vals_1d.numel())
+        seq = self._next_seq()
+        sentinel = seq ^ 0x3C3C_3C3C
+
+        acc = torch.full(
+            (1,),
+            (seq * 1664525 + 1013904223) & 0x7FFFFFFF,
+            dtype=torch.int64,
+            device=self._device,
+        )
+        for i in range(n):
+            acc = (
+                acc * 1664525 + (vals_1d[i : i + 1] & 0xFFFFFFFF) + 1013904223
+            ) & 0x7FFFFFFF
+        seq_t = torch.tensor([seq], dtype=torch.int64, device=self._device)
+        framed = torch.cat([seq_t, vals_1d, acc], dim=0).contiguous()
+
+        use_cuda = self._device.type == "cuda"
+        host_a = torch.empty((n + 2,), dtype=torch.int64, pin_memory=use_cuda)
+        host_b = torch.empty((n + 2,), dtype=torch.int64, pin_memory=use_cuda)
+
+        last_a: list[int] = []
+        last_b: list[int] = []
+        for attempt in range(max_attempts):
+            host_a.fill_(sentinel)
+            host_b.fill_(sentinel)
+            if use_cuda:
+                torch.cuda.synchronize(self._device)
+            host_a.copy_(framed, non_blocking=False)
+            if use_cuda:
+                torch.cuda.synchronize(self._device)
+            host_b.copy_(framed, non_blocking=False)
+            if use_cuda:
+                torch.cuda.synchronize(self._device)
+            la = host_a.tolist()
+            lb = host_b.tolist()
+            last_a, last_b = la, lb
+            if la == lb and la[0] == seq:
+                payload = la[1:-1]
+                if la[-1] == _gpu_readback_checksum_cpu(seq, payload):
+                    return payload
+            time.sleep(0.0005 * (attempt + 1))
+
+        raise RuntimeError(
+            f"_SafeGpuReadback failed validation after {max_attempts} attempts "
+            f"(seq={seq:#x}, host_a={last_a}, host_b={last_b})"
+        )
+
+    def read_bool(self, cond: torch.Tensor) -> bool:
+        return self.read_i64(cond.to(torch.int64).reshape(1))[0] != 0
+
+    def read_f32_scalar(self, val: torch.Tensor) -> float:
+        bits = self.read_i64(val.reshape(1).to(torch.float32).view(torch.int32))[0]
+        return _i32_bits_to_f32(bits)
+
+
+def test_safe_gpu_readback_checksum_and_retry(monkeypatch):
+    """Verify _SafeGpuReadback validates framing/checksum and retries transient stale copies."""
+    rb = _SafeGpuReadback(torch.device("cpu"))
+    vals = torch.tensor([0, 16, -1, 0x3F7F_EB36], dtype=torch.int64)
+    assert rb.read_i64(vals) == [0, 16, -1, 0x3F7F_EB36]
+    assert rb.read_bool(torch.tensor(True)) is True
+    assert rb.read_bool(torch.tensor(False)) is False
+    assert (
+        abs(rb.read_f32_scalar(torch.tensor(0.99968, dtype=torch.float32)) - 0.99968)
+        < 1e-6
+    )
+
+    orig_copy = torch.Tensor.copy_
+    copy_calls = {"n": 0}
+
+    def _flaky_copy(self_t, src, non_blocking=False):
+        copy_calls["n"] += 1
+        out = orig_copy(self_t, src, non_blocking=non_blocking)
+        if copy_calls["n"] == 1:
+            self_t[1] ^= 0x1234
+        elif copy_calls["n"] == 3:
+            self_t[0] ^= 0xFFFF
+        return out
+
+    monkeypatch.setattr(torch.Tensor, "copy_", _flaky_copy)
+    assert rb.read_i64(vals, max_attempts=8) == [0, 16, -1, 0x3F7F_EB36]
+    assert copy_calls["n"] == 6
+
+    def _always_corrupt(self_t, src, non_blocking=False):
+        out = orig_copy(self_t, src, non_blocking=non_blocking)
+        self_t[1] ^= 0xDEAD
+        return out
+
+    monkeypatch.setattr(torch.Tensor, "copy_", _always_corrupt)
+    with pytest.raises(RuntimeError, match="_SafeGpuReadback failed validation"):
+        rb.read_i64(vals, max_attempts=2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_safe_gpu_readback_cuda_pinned_sm120():
+    """Verify _SafeGpuReadback on real CUDA pinned buffers."""
+    dev = torch.device("cuda:0")
+    rb = _SafeGpuReadback(dev)
+    t_i32 = torch.tensor([0, 16, -1, 128], dtype=torch.int32, device=dev)
+    t_u32 = torch.tensor([7, 7, 7, 7], dtype=torch.uint32, device=dev)
+    t_f32 = torch.tensor(0.99975, dtype=torch.float32, device=dev)
+    assert rb.read_i64(t_i32) == [0, 16, -1, 128]
+    assert rb.read_i64(t_u32) == [7, 7, 7, 7]
+    assert abs(rb.read_f32_scalar(t_f32) - 0.99975) < 1e-6
+    assert rb.read_bool((t_u32 == 7).all()) is True
+    assert rb.read_bool((t_u32 == 8).all()) is False
+    # Guard Phase-3 tail-mask broadcast when _ep_topk_ids capacity (512) exceeds max_ep_g (128).
+    topk_cap = torch.full((512, 6), -1, dtype=torch.int32, device=dev)
+    topk_cap[:50] = 3
+    topk_cap[200] = 5  # outside [:max_ep_g], must be ignored
+    row_idx_g = torch.arange(128, device=dev, dtype=torch.int32)
+    n_valid_g = torch.tensor([50], dtype=torch.int32, device=dev)
+    tail_mask_g = row_idx_g >= n_valid_g[0]
+    bad_tail = ((topk_cap[:128] != -1) & tail_mask_g.unsqueeze(1)).sum()
+    assert rb.read_i64(bad_tail) == [0]
+    topk_cap[100, 2] = 7
+    bad_tail_err = ((topk_cap[:128] != -1) & tail_mask_g.unsqueeze(1)).sum()
+    assert rb.read_i64(bad_tail_err) == [1]
+
+
 def _multigpu_ep_a2a_worker(
     rank: int,
     world_size: int,
@@ -3174,6 +3337,8 @@ def _multigpu_ep_a2a_worker(
         timeout=timedelta(seconds=120),
     )
     ep = None
+    worker_ok = False
+    rb = _SafeGpuReadback(device)
     try:
         m_cap = 128
         hidden = 5120
@@ -3261,18 +3426,61 @@ def _multigpu_ep_a2a_worker(
             out = ep.combine_wait(ep_out, addend=add_r)
             torch.cuda.synchronize(device)
 
+            def _phase1_diag() -> str:
+                out_f = out.float()
+                ep_f = ep_out.float()
+                ov_d, out_fin, out_nz, ep_fin = rb.read_i64(
+                    torch.stack(
+                        [
+                            res.overflow_tokens.reshape(()).to(torch.int64),
+                            torch.isfinite(out_f).all().to(torch.int64),
+                            (out_f != 0).sum().to(torch.int64),
+                            torch.isfinite(ep_f).all().to(torch.int64),
+                        ]
+                    )
+                )
+                return (
+                    f"step={step} rank={rank} codecs={dispatch_codec}/{combine_codec} "
+                    f"ov={ov_d} "
+                    f"recv_counts={rb.read_i64(res.recv_counts)} "
+                    f"recv_offsets={rb.read_i64(res.recv_offsets)} "
+                    f"send_counts={rb.read_i64(res.send_counts)} "
+                    f"epoch_state={rb.read_i64(ep._epoch_state)} "
+                    f"out_finite={bool(out_fin)} "
+                    f"out_absmax={rb.read_f32_scalar(out_f.abs().max()):.4g} "
+                    f"out_nz={out_nz} "
+                    f"ep_out_finite={bool(ep_fin)} "
+                    f"ep_out_absmax={rb.read_f32_scalar(ep_f.abs().max()):.4g}"
+                )
+
             assert out.shape == (m_small, hidden)
-            assert int(res.overflow_tokens.item()) == 0
-            assert int(res.recv_counts[rank].item()) == m_small
             ref_r = refs[rank].to(device)
-            cos = torch.nn.functional.cosine_similarity(
+            cos_t = torch.nn.functional.cosine_similarity(
                 out.float().reshape(-1), ref_r.float().reshape(-1), dim=0
-            ).item()
+            )
+            allclose_t = (
+                torch.isclose(out, ref_r, atol=1e-2, rtol=1e-2).all().to(torch.int64)
+                if (dispatch_codec == "bf16" and combine_codec == "bf16")
+                else torch.ones((), dtype=torch.int64, device=device)
+            )
+            ov_v, rc_v, cos_bits, allclose_v = rb.read_i64(
+                torch.stack(
+                    [
+                        res.overflow_tokens.reshape(()).to(torch.int64),
+                        res.recv_counts[rank].to(torch.int64),
+                        cos_t.to(torch.float32).view(torch.int32).to(torch.int64),
+                        allclose_t,
+                    ]
+                )
+            )
+            cos = _i32_bits_to_f32(cos_bits)
+            assert ov_v == 0, _phase1_diag()
+            assert rc_v == m_small, _phase1_diag()
             assert cos >= min_cos, (
-                f"multigpu eager step={step} rank={rank} cos={cos:.6f}"
+                f"multigpu eager step={step} rank={rank} cos={cos:.6f} ({_phase1_diag()})"
             )
             if dispatch_codec == "bf16" and combine_codec == "bf16":
-                assert torch.allclose(out, ref_r, atol=1e-2, rtol=1e-2)
+                assert allclose_v != 0, _phase1_diag()
 
         # Phase 2: Coordinated reset_state() under deliberate rank skew + post-reset gen=1 round.
         if rank == 0:
@@ -3282,10 +3490,19 @@ def _multigpu_ep_a2a_worker(
         ep_out_post = _apply_local_moe(res_post, world_size * m_small)
         out_post = ep.combine(ep_out_post, addend=add_r)
         torch.cuda.synchronize(device)
-        assert int(res_post.overflow_tokens.item()) == 0
-        cos_post = torch.nn.functional.cosine_similarity(
+        cos_post_t = torch.nn.functional.cosine_similarity(
             out_post.float().reshape(-1), ref_r.float().reshape(-1), dim=0
-        ).item()
+        )
+        ov_post, cos_post_bits = rb.read_i64(
+            torch.stack(
+                [
+                    res_post.overflow_tokens.reshape(()).to(torch.int64),
+                    cos_post_t.to(torch.float32).view(torch.int32).to(torch.int64),
+                ]
+            )
+        )
+        cos_post = _i32_bits_to_f32(cos_post_bits)
+        assert ov_post == 0
         assert cos_post >= min_cos, f"post-reset rank={rank} cos={cos_post:.6f}"
 
         # Phase 3: Multi-GPU CUDA Graph capture & 4x replay across bank reuse with dynamic live counts
@@ -3380,21 +3597,69 @@ def _multigpu_ep_a2a_worker(
             graph.replay()
             torch.cuda.synchronize(device)
 
-            assert int(ep._ep_overflow.item()) == 0
-            n_valid = int(ep._ep_valid_tokens.item())
-            assert (ep._ep_topk_ids[n_valid:max_ep_g] == -1).all()
+            row_idx_g = torch.arange(max_ep_g, device=device, dtype=torch.int32)
+            tail_mask_g = row_idx_g >= ep._ep_valid_tokens[0]
+            bad_tail_t = (
+                (ep._ep_topk_ids[:max_ep_g] != -1) & tail_mask_g.unsqueeze(1)
+            ).sum()
             c = lives[rank]
-            if c < m_graph:
-                assert (g_out_0[c:m_graph] == 0).all()
-                assert (g_out_1[c:m_graph] == 0).all()
+            pad0_t = (
+                (g_out_0[c:m_graph] == 0).all().to(torch.int64)
+                if c < m_graph
+                else torch.ones((), dtype=torch.int64, device=device)
+            )
+            pad1_t = (
+                (g_out_1[c:m_graph] == 0).all().to(torch.int64)
+                if c < m_graph
+                else torch.ones((), dtype=torch.int64, device=device)
+            )
             if c > 0:
                 ref_r = refs[rank].to(device)
-                for label, out_t in (("bank0", g_out_0), ("bank1", g_out_1)):
-                    cos = torch.nn.functional.cosine_similarity(
-                        out_t[:c].float().reshape(-1), ref_r.float().reshape(-1), dim=0
-                    ).item()
+                cos0_t = torch.nn.functional.cosine_similarity(
+                    g_out_0[:c].float().reshape(-1), ref_r.float().reshape(-1), dim=0
+                )
+                cos1_t = torch.nn.functional.cosine_similarity(
+                    g_out_1[:c].float().reshape(-1), ref_r.float().reshape(-1), dim=0
+                )
+            else:
+                cos0_t = torch.ones((), dtype=torch.float32, device=device)
+                cos1_t = torch.ones((), dtype=torch.float32, device=device)
+
+            ov_g, nv_g, bad_tail_g, pad0_ok, pad1_ok, cos0_bits, cos1_bits = (
+                rb.read_i64(
+                    torch.stack(
+                        [
+                            ep._ep_overflow.reshape(()).to(torch.int64),
+                            ep._ep_valid_tokens.reshape(()).to(torch.int64),
+                            bad_tail_t.to(torch.int64),
+                            pad0_t,
+                            pad1_t,
+                            cos0_t.to(torch.float32).view(torch.int32).to(torch.int64),
+                            cos1_t.to(torch.float32).view(torch.int32).to(torch.int64),
+                        ]
+                    )
+                )
+            )
+
+            def _phase3_diag() -> str:
+                return (
+                    f"replay={r_idx} rank={rank} lives={lives} "
+                    f"ov={ov_g} n_valid={nv_g} bad_tail={bad_tail_g} "
+                    f"recv_counts={rb.read_i64(ep._recv_counts)} "
+                    f"recv_offsets={rb.read_i64(ep._recv_offsets)} "
+                    f"epoch_state={rb.read_i64(ep._epoch_state)}"
+                )
+
+            assert ov_g == 0, _phase3_diag()
+            assert bad_tail_g == 0, _phase3_diag()
+            if c < m_graph:
+                assert pad0_ok != 0, _phase3_diag()
+                assert pad1_ok != 0, _phase3_diag()
+            if c > 0:
+                for label, cos_bits in (("bank0", cos0_bits), ("bank1", cos1_bits)):
+                    cos = _i32_bits_to_f32(cos_bits)
                     assert cos >= min_cos, (
-                        f"multigpu graph replay={r_idx} {label} rank={rank} cos={cos:.6f}"
+                        f"multigpu graph replay={r_idx} {label} rank={rank} cos={cos:.6f} ({_phase3_diag()})"
                     )
 
         # Phase 4: Intentional peer truncation must surface overflow_tokens > 0 and never
@@ -3432,8 +3697,16 @@ def _multigpu_ep_a2a_worker(
             ep_out_zero, max_local_tokens=m_small, max_ep_tokens=m_small
         )
         torch.cuda.synchronize(device)
-        assert int(res_trunc.overflow_tokens.item()) > 0
-        assert torch.equal(out_trunc, torch.zeros_like(out_trunc))
+        ov_trunc, eq_zero = rb.read_i64(
+            torch.stack(
+                [
+                    res_trunc.overflow_tokens.reshape(()).to(torch.int64),
+                    (out_trunc == 0).all().to(torch.int64),
+                ]
+            )
+        )
+        assert ov_trunc > 0
+        assert eq_zero != 0
 
         # Phase 4b: Local-token truncation (max_ep_tokens < m_small: 8 and 0) on rank 0
         # while peers run full max_ep and return remote partials (1.0), verifying zero OOB
@@ -3456,11 +3729,18 @@ def _multigpu_ep_a2a_worker(
             )
             if rank == 0:
                 assert res_lt.values.shape == (trunc_ep, hidden)
-                assert int(res_lt.num_valid_tokens.item()) == trunc_ep
-                assert int(res_lt.recv_counts[0].item()) == trunc_ep
-                assert (
-                    int(res_lt.overflow_tokens.item()) == (m_small - trunc_ep) + m_small
+                lt_nv, lt_rc0, lt_ov = rb.read_i64(
+                    torch.stack(
+                        [
+                            res_lt.num_valid_tokens.reshape(()).to(torch.int64),
+                            res_lt.recv_counts[0].to(torch.int64),
+                            res_lt.overflow_tokens.reshape(()).to(torch.int64),
+                        ]
+                    )
                 )
+                assert lt_nv == trunc_ep
+                assert lt_rc0 == trunc_ep
+                assert lt_ov == (m_small - trunc_ep) + m_small
                 ep_out_lt = torch.full(
                     (trunc_ep, hidden), 2.0, dtype=torch.bfloat16, device=device
                 )
@@ -3482,41 +3762,16 @@ def _multigpu_ep_a2a_worker(
             assert out_lt.shape == (m_small, hidden)
             if rank == 0:
                 if trunc_ep > 0:
-                    assert torch.equal(
-                        out_lt[:trunc_ep],
-                        torch.full(
-                            (trunc_ep, hidden),
-                            3.25,
-                            dtype=torch.bfloat16,
-                            device=device,
-                        ),
-                    )
-                assert torch.equal(
-                    out_lt[trunc_ep:],
-                    torch.full(
-                        (m_small - trunc_ep, hidden),
-                        1.25,
-                        dtype=torch.bfloat16,
-                        device=device,
-                    ),
-                )
+                    assert rb.read_bool((out_lt[:trunc_ep] == 3.25).all())
+                assert rb.read_bool((out_lt[trunc_ep:] == 1.25).all())
             elif rank == world_size - 1:
                 # Routed to rank 0 which truncated all remote tokens (cnt_r == 0).
-                assert torch.equal(
-                    out_lt,
-                    torch.full(
-                        (m_small, hidden), 1.25, dtype=torch.bfloat16, device=device
-                    ),
-                )
+                assert rb.read_bool((out_lt == 1.25).all())
             else:
-                assert torch.equal(
-                    out_lt,
-                    torch.full(
-                        (m_small, hidden), 2.25, dtype=torch.bfloat16, device=device
-                    ),
-                )
+                assert rb.read_bool((out_lt == 2.25).all())
+        worker_ok = True
     finally:
-        if ep is not None:
+        if ep is not None and worker_ok:
             ep.close()
         dist.destroy_process_group()
 
