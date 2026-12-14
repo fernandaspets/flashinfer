@@ -229,6 +229,38 @@ def test_dsv41_prepared_partition_mismatch_and_missing_max_total_q_fail_closed(
         prepared=(p_mg1,),
     ) == [(1, 64, 0)]
 
+    # Untagged prepared partition on DSV4.1 must fail closed (cannot silently bypass signature check).
+    p_untagged = SimpleNamespace()
+    with pytest.raises(ValueError, match="signature"):
+        _run_meta_dispatch(
+            monkeypatch,
+            num_tokens=16,
+            planned_q_rows=16,
+            heads=64,
+            sm_count=188,
+            prepared=(p_untagged,),
+        )
+
+    # resolve_active_sm_count safely handles None, missing identity, missing ordinal, and green contexts.
+    assert prefill_mod.resolve_active_sm_count(None) is None
+    monkeypatch.setattr(prefill_mod.torch.cuda, "is_available", lambda: False)
+    assert prefill_mod.resolve_active_sm_count(SimpleNamespace(ordinal=0)) is None
+    assert (
+        prefill_mod.resolve_active_sm_count(
+            SimpleNamespace(identity=SimpleNamespace(sm_count=188), ordinal=None)
+        )
+        == 188
+    )
+    monkeypatch.setattr(prefill_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(prefill_mod, "get_active_sm_count", lambda _dev: 96)
+    assert prefill_mod.resolve_active_sm_count(SimpleNamespace(ordinal=0)) == 96
+    assert (
+        prefill_mod.resolve_active_sm_count(
+            SimpleNamespace(identity=SimpleNamespace(sm_count=188), ordinal=0)
+        )
+        == 96
+    )
+
     # compressed_api fails closed when prepared is supplied without workspace.max_total_q.
     ws_no_max = SimpleNamespace(
         execution_config=SimpleNamespace(v41_compute_mode="bf16", swa32_pipe=False),

@@ -442,8 +442,11 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     hidden: int, tokens: int, world_size: int, has_addend: bool
 ):
     _sm120_required()
-    if tokens > 256 and (hidden != 5120 or world_size != 4 or has_addend):
-        pytest.skip("high-token parity covered on H=5120 TP4")
+    if tokens > 256 and not (
+        (hidden == 5120 and world_size == 4 and (not has_addend or tokens == 512))
+        or (hidden == 7168 and world_size == 4 and tokens == 512 and not has_addend)
+    ):
+        pytest.skip("high-token parity covered on H=5120/7168 TP4")
     # Keep full matrix on DeepSeek-V4.1 (H=5120, TP4) and representative coverage on H=4096 / TP2 / TP8.
     if hidden == 4096 and (
         tokens not in (1, 4, 8, 16, 32, 64, 128, 256) or world_size == 8
@@ -467,19 +470,35 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
         * cluster_allreduce_cluster_size(tokens),
     )
     visible_sms = _split_lagged_mod._available_sm_count(device)
+    req_bytes = max(8 * 1024 * 1024, tokens * hidden * 2)
     if visible_sms is not None and visible_sms < required_sms:
         assert not supports_cluster_allreduce_post_y_norm(
-            device, tokens, hidden, torch.bfloat16, world_size
+            device,
+            tokens,
+            hidden,
+            torch.bfloat16,
+            world_size,
+            eager_buffer_bytes=req_bytes,
         )
         pytest.skip(
             f"requires >= {required_sms} SMs for full-grid Lamport co-residency, "
             f"device has {visible_sms}"
         )
     assert supports_cluster_allreduce_post_y_norm(
-        device, tokens, hidden, torch.bfloat16, world_size
+        device,
+        tokens,
+        hidden,
+        torch.bfloat16,
+        world_size,
+        eager_buffer_bytes=req_bytes,
     )
     assert not supports_cluster_allreduce_post_y_norm(
-        device, CLUSTER_AR_MHC_MAX_TOKENS + 1, hidden, torch.bfloat16, world_size
+        device,
+        CLUSTER_AR_MHC_MAX_TOKENS + 1,
+        hidden,
+        torch.bfloat16,
+        world_size,
+        eager_buffer_bytes=(CLUSTER_AR_MHC_MAX_TOKENS + 1) * hidden * 2,
     )
 
     transport = cluster_allreduce_transport(tokens, world_size)
@@ -782,17 +801,38 @@ def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch)
             dev, 48, 5120, torch.bfloat16, ws, cluster_size=4
         )
 
-    # Default sizing fits 1..4096 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
+    # Default 5-arg call fails closed at PCIeOneshotAllReduce's default 8 MiB eager buffer
+    # (585 at H=7168, 819 at H=5120, 1024 at H=4096); explicit eager_buffer_bytes / shard_packs
+    # unlocks up to 4096 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
     for sms in (188, 170):
         sm_holder["count"] = sms
-        for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128, 192, 256, 512, 2048, 4096):
+        for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128, 192, 256, 512, 819):
             assert supports_cluster_allreduce_post_y_norm(
                 dev, m, 5120, torch.bfloat16, 4
             )
+        for m in (820, 2048, 4096):
+            assert not supports_cluster_allreduce_post_y_norm(
+                dev, m, 5120, torch.bfloat16, 4
+            )
+        assert supports_cluster_allreduce_post_y_norm(dev, 585, 7168, torch.bfloat16, 4)
         assert not supports_cluster_allreduce_post_y_norm(
-            dev, 4097, 5120, torch.bfloat16, 4
+            dev, 586, 7168, torch.bfloat16, 4
         )
-        # Explicit eager_buffer_bytes / shard_packs checks fail closed past default 8 MiB channel.
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 1024, 4096, torch.bfloat16, 4
+        )
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 1025, 4096, torch.bfloat16, 4
+        )
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev,
+            4097,
+            5120,
+            torch.bfloat16,
+            4,
+            eager_buffer_bytes=4097 * 5120 * 2,
+        )
+        # Explicit eager_buffer_bytes / shard_packs checks fail closed past declared capacity.
         default_8mib = 8 * 1024 * 1024
         assert supports_cluster_allreduce_post_y_norm(
             dev, 512, 5120, torch.bfloat16, 4, eager_buffer_bytes=default_8mib

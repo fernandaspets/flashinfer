@@ -35,8 +35,8 @@ def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
-def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
-    del caps, prefill_mg_enabled
+def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
+    del caps, prefill_mg_enabled, _extra
     return (
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
@@ -49,9 +49,10 @@ def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
 
 
 @program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
+def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from b12x.attention._shared.mla.prefill import resolve_active_sm_count
     from ._scratch import (
         B12XSparseMLABinding,
         _materialize_sparse_mla_scratch,
@@ -101,6 +102,14 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
             latent_scale_per_token=caps.latent_scale_per_token,
             kv_cache=cache,
         )
+        resolved_sms = (
+            int(sm_count)
+            if sm_count is not None
+            else (
+                resolve_active_sm_count(device)
+                or torch.cuda.get_device_properties(device).multi_processor_count
+            )
+        )
         state = _SparseMlaState(
             caps,
             type(
@@ -111,7 +120,7 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
             _query_from_caps(
                 caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
             ),
-            torch.cuda.get_device_properties(device).multi_processor_count,
+            resolved_sms,
         )
         state.prime(
             binding,
@@ -369,11 +378,34 @@ def plan(
     layout = plan_sparse_mla_scratch(caps)
 
     def materialize(selection, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         del selection
-        compiled = compile_sparse_mla(caps, device.ordinal, query.prefill_mg_enabled)
+        sm_count = resolve_active_sm_count(device)
+        compiled = compile_sparse_mla(
+            caps, device.ordinal, query.prefill_mg_enabled, sm_count
+        )
         load_programs(compiled)
         return _SparseMlaState(
-            caps, layout, query, device.identity.sm_count, _compiled=compiled
+            caps,
+            layout,
+            query,
+            sm_count if sm_count is not None else device.identity.sm_count,
+            _compiled=compiled,
+        )
+
+    def compile_jobs(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
+        del config
+        return (
+            CompileJob.create(
+                "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
+                caps,
+                CompileJob.DEVICE_ORDINAL,
+                query.prefill_mg_enabled,
+                resolve_active_sm_count(device),
+            ),
         )
 
     return Plan(
@@ -381,14 +413,7 @@ def plan(
         query=query,
         invocation=invocation,
         override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
-                caps,
-                CompileJob.DEVICE_ORDINAL,
-                query.prefill_mg_enabled,
-            ),
-        ),
+        _compile_jobs=compile_jobs,
         _memory_requirements=lambda config, device: MemoryRequirements(
             scratch=layout.scratch_specs()
         ),

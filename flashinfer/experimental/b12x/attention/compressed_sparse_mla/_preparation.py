@@ -876,7 +876,11 @@ def compile_compressed_sparse_mla(
 
         device_identity = detect_device(torch.device("cuda", ordinal)).identity
         TUNING.validate_config(query, config, device_identity)
-    launch = _lower_launch(query, config, ordinal, sm_count=sm_count)
+    launch = (
+        _lower_launch(query, config, ordinal)
+        if sm_count is None
+        else _lower_launch(query, config, ordinal, sm_count=sm_count)
+    )
     mapper = _lower_indexed_mapper(query, config, ordinal)
     programs = _CompressedSparseMlaPrograms(launch, mapper)
     if not programs.__b12x_programs__:
@@ -1280,17 +1284,9 @@ def plan(
             execution_config=config,
         )
 
-    def resolved_sm_count(device) -> int:
-        from b12x._lib.utils.device import get_active_sm_count
-
-        phys = int(device.identity.sm_count)
-        if torch.cuda.is_available():
-            active = int(get_active_sm_count(torch.device("cuda", device.ordinal)))
-            if active > 0:
-                return min(active, phys)
-        return phys
-
     def compile_jobs(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
@@ -1299,7 +1295,7 @@ def plan(
                 payload,
                 contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
-                resolved_sm_count(device),
+                resolve_active_sm_count(device),
             ),
         )
 
@@ -1307,12 +1303,14 @@ def plan(
         return MemoryRequirements(scratch=scratch_plan(config, device).scratch_specs())
 
     def materialize(selection, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
-        sm_count = resolved_sm_count(device)
+        sm_count = resolve_active_sm_count(device)
         programs = compile_compressed_sparse_mla(
             payload,
             contract.encode_config(selection.config),

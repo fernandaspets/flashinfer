@@ -277,7 +277,9 @@ def test_compile_compressed_sparse_mla_resolves_device_for_bf16_single_pass(
         v41_heads_per_block=16,
     )
     fake_launch = (SimpleNamespace(__b12x_programs__=("fake",)),)
-    monkeypatch.setattr(prep_mod, "_lower_launch", lambda q, c, o: fake_launch)
+    monkeypatch.setattr(
+        prep_mod, "_lower_launch", lambda q, c, o, **_kwargs: fake_launch
+    )
     monkeypatch.setattr(prep_mod, "_lower_indexed_mapper", lambda q, c, o: None)
 
     monkeypatch.setattr(

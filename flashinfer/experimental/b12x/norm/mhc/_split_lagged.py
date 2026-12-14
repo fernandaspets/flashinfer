@@ -3191,11 +3191,11 @@ def supports_cluster_allreduce_post_y_norm(
     without a compiled kernel, a conservative 1-CTA/SM static bound
     (``cs * rows <= sm_count``) is enforced.
 
-    Callers running ``max_tokens`` whose BF16 payload exceeds ``PCIeOneshotAllReduce``'s
-    default 8 MiB eager buffer (``max_tokens > 585`` at ``H=7168``, ``> 819`` at
-    ``H=5120``, ``> 1024`` at ``H=4096``) must size the channel's ``eager_buffer_bytes >=
-    max_tokens * hidden_size * 2``; pass ``eager_buffer_bytes`` or ``shard_packs`` here
-    to fail closed before launch.
+    Callers using ``PCIeOneshotAllReduce``'s default 8 MiB eager buffer fail closed
+    automatically when ``eager_buffer_bytes`` and ``shard_packs`` are omitted
+    (admitting up to ``max_tokens <= 585`` at ``H=7168``, ``<= 819`` at ``H=5120``,
+    ``<= 1024`` at ``H=4096``). Callers that explicitly size a larger channel pass
+    ``eager_buffer_bytes`` or ``shard_packs`` to unlock up to ``4096`` tokens.
     """
     max_tokens_i = int(max_tokens)
     hidden_i = int(hidden_size)
@@ -3207,6 +3207,10 @@ def supports_cluster_allreduce_post_y_norm(
     ):
         return False
     required_packs = max_tokens_i * (hidden_i // 8)
+    if eager_buffer_bytes is None and shard_packs is None:
+        from b12x.comm.pcie.pcie_oneshot import DEFAULT_MAX_SIZE
+
+        eager_buffer_bytes = DEFAULT_MAX_SIZE
     if eager_buffer_bytes is not None and int(eager_buffer_bytes) < required_packs * 16:
         return False
     if shard_packs is not None and int(shard_packs) < required_packs:

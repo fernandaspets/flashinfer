@@ -184,7 +184,7 @@ def test_compressed_mla_materialization_shares_launches_not_scratch_plans(
         lambda: None, ProgramKey("cute", "5" * 64)
     )
 
-    def lower(*_args):
+    def lower(*_args, **_kwargs):
         built.append(1)
         return SimpleNamespace(
             grid_programs=(program,), merge_program=None, lse_program=None

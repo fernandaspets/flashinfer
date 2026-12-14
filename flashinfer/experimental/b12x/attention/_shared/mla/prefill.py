@@ -48,6 +48,31 @@ _GLM_HEAD_DIM = 576
 _GLM_KV_GMEM_STRIDE = 656
 
 
+def resolve_active_sm_count(device) -> int | None:
+    """Resolve effective active SM count across DetectedDevice, torch.device, or stubs."""
+    if device is None:
+        return None
+    if isinstance(device, torch.device):
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        return int(get_active_sm_count(device))
+    identity = getattr(device, "identity", None)
+    phys = (
+        int(identity.sm_count)
+        if identity is not None and getattr(identity, "sm_count", None) is not None
+        else None
+    )
+    ordinal = getattr(device, "ordinal", None)
+    active: int | None = None
+    if ordinal is not None and torch.cuda.is_available():
+        active = int(get_active_sm_count(torch.device("cuda", int(ordinal))))
+    if phys is not None and active is not None and active > 0:
+        return min(active, phys)
+    if phys is not None:
+        return phys
+    return active if active is not None and active > 0 else None
+
+
 def _cache_block_stride_bytes(
     cache: torch.Tensor,
     *,
@@ -427,7 +452,13 @@ def run_unified_prefill(
             if prepared_tuple is not None:
                 part_launch = prepared_tuple[partition_index]
                 actual_sig = getattr(part_launch, "_b12x_prefill_mg_partition", None)
-                if actual_sig is not None and actual_sig != expected_sig:
+                if model_type == ModelType.DSV41:
+                    if actual_sig != expected_sig:
+                        raise ValueError(
+                            f"SM120 sparse MLA prepared prefill partition {partition_index} "
+                            f"signature {actual_sig} does not match resolved {expected_sig}"
+                        )
+                elif actual_sig is not None and actual_sig != expected_sig:
                     raise ValueError(
                         f"SM120 sparse MLA prepared prefill partition {partition_index} "
                         f"signature {actual_sig} does not match resolved {expected_sig}"
@@ -454,8 +485,7 @@ def run_unified_prefill(
             launch = run_unified_prefill_mg(**kwargs)
             if launch is not None:
                 if compile_only_launches_enabled():
-                    with suppress(Exception):
-                        setattr(launch, "_b12x_prefill_mg_partition", expected_sig)
+                    setattr(launch, "_b12x_prefill_mg_partition", expected_sig)
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)
