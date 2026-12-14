@@ -1990,5 +1990,13 @@ def test_tp3_all_gather_1hop_auto_selection_and_scratch_release_parity(
 
     calls.clear()
     rt._last_ag_scratch_1hop = False
+    rt._ring_ag_scratch_pending = True
     rt._release_prepared_all_gather_scratch(state=state)
     assert calls == ["ring_done"]
+    assert rt._ring_ag_scratch_pending is False
+
+    # Duplicate ring release without an active all_gather_to_scratch must fail closed.
+    calls.clear()
+    with pytest.raises(RuntimeError, match="without an active ring"):
+        rt._release_prepared_all_gather_scratch(state=state)
+    assert calls == []

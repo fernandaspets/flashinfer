@@ -1616,7 +1616,6 @@ class DmaLaunchers:
     wait_flag: Callable
     add: tuple[Callable, ...]
     wait_add: tuple[Callable, ...]
-    wait_prev_flag: Callable | None = None
     add3: tuple[Callable, ...] = ()
     sm_copy: Callable | None = None
     quant: Callable | None = None
@@ -1624,13 +1623,13 @@ class DmaLaunchers:
     dequant_accum: Callable | None = None
     dequant_add_quant_false: Callable | None = None
     dequant_add_quant_true: Callable | None = None
+    wait_prev_flag: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
         return (
             self.set_flag,
             self.wait_flag,
-            self.wait_prev_flag,
             self.add,
             self.wait_add,
             self.add3,
@@ -1640,6 +1639,7 @@ class DmaLaunchers:
             self.dequant_accum,
             self.dequant_add_quant_false,
             self.dequant_add_quant_true,
+            self.wait_prev_flag,
         )
 
     @property

@@ -855,3 +855,184 @@ def test_4x4_deferred_done_wait_cpu_dag(monkeypatch) -> None:
                     assert (
                         int(channels[r]._wait_counters[slot].item()) == expected_rounds
                     )
+
+
+def test_dma_launchers_appends_wait_prev_flag_preserving_positional_fields() -> None:
+    """Appending wait_prev_flag at the end preserves pre-existing positional fields."""
+    from dataclasses import fields
+
+    from b12x.comm.pcie._dma_kernels import DmaLaunchers
+
+    names = [f.name for f in fields(DmaLaunchers)]
+    assert names == [
+        "set_flag",
+        "wait_flag",
+        "add",
+        "wait_add",
+        "add3",
+        "sm_copy",
+        "quant",
+        "dequant_store",
+        "dequant_accum",
+        "dequant_add_quant_false",
+        "dequant_add_quant_true",
+        "wait_prev_flag",
+    ]
+
+
+def test_ring_ag_scratch_pending_state_guard_and_capture_abort(monkeypatch) -> None:
+    """Missing/duplicate release_all_gather_scratch fails closed and capture abort restores state."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie._dma_preparation import _DmaExecutionState
+    from b12x.comm.pcie.pcie_dma import (
+        FLAG_SLOTS,
+        FLAG_STRIDE,
+        MAX_PIECES,
+        PCIeDmaAllReduce,
+    )
+
+    world = 3
+    shard_elems = 128
+    shard_capacity = 256
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    slab = torch.zeros(
+        flags_bytes + 2 * (world - 1) * shard_capacity, dtype=torch.uint8
+    )
+
+    ch = PCIeDmaAllReduce.__new__(PCIeDmaAllReduce)
+    ch.rank, ch.world_size = 0, world
+    ch.device = torch.device("cpu")
+    ch.max_bytes = world * shard_capacity
+    ch.shard_capacity = shard_capacity
+    ch.min_bytes = 0
+    ch.all_reduce_capable = True
+    ch.half_slot_all_reduce = False
+    ch._scratch_slots = 2 * (world - 1)
+    ch._fp8 = ""
+    ch._fp8_stage = None
+    ch._fp8_stage_stride = 0
+    ch._use_memop_sync = False
+    ch._use_ag_1hop = None
+    ch._use_rs_1hop = False
+    ch._last_ag_scratch_1hop = None
+    ch._ring_ag_scratch_pending = False
+    ch._use_sym_ag_fast = 0
+    ch._use_ag_phase_lock = False
+    ch._use_a2a_dma_copy = False
+    ch._use_rs_p2p_done = False
+    ch._use_halfslot_direct_dst = False
+    ch._pieces_override = 1
+    ch._a2a_chunks_override = 0
+    ch._closed = False
+    ch._capture_context_depth = 0
+    ch._eager_replays = {}
+    ch._flags_base = [slab.data_ptr()] * world
+    ch._scratch_base = [slab.data_ptr() + flags_bytes] * world
+    ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    ch._send_counters_base = ch._send_counters.data_ptr()
+    ch._wait_counters_base = ch._wait_counters.data_ptr()
+    ch._wait_done_base = ch._wait_done.data_ptr()
+    ch._scratch_raw = slab[flags_bytes:]
+    ch._const_one = torch.ones(1, dtype=torch.int32)
+
+    class _NoopEvent:
+        def record(self, _s):
+            pass
+
+    class _NoopStream:
+        def wait_event(self, _ev):
+            pass
+
+        def wait_stream(self, _s):
+            pass
+
+    ch._copy_stream = _NoopStream()
+    ch._flag_stream = _NoopStream()
+    ch._ag_copy_stream = _NoopStream()
+    ch._input_ready = _NoopEvent()
+    ch._piece_events = [_NoopEvent() for _ in range(MAX_PIECES)]
+    ch._copied_events = [_NoopEvent() for _ in range(MAX_PIECES)]
+    ch._sent_events = [_NoopEvent() for _ in range(MAX_PIECES)]
+
+    calls: list[str] = []
+    ch._kernels = SimpleNamespace(
+        dma_wait_prev_flag=lambda *_a: calls.append("wait_prev_flag"),
+        dma_set_flag=lambda *_a: calls.append("set_flag"),
+        dma_wait_flag=lambda *_a: calls.append("wait_flag"),
+        dma_copy=lambda *_a: calls.append("copy"),
+        dma_sm_copy=lambda *_a: calls.append("sm_copy"),
+        dma_add=lambda *_a, **_kw: calls.append("add"),
+    )
+    st = _DmaExecutionState(
+        query=SimpleNamespace(rank=0, world_size=world), runtime=ch, launchers=None
+    )
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: _NoopStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        ch,
+        "_scratch_tensor_view",
+        lambda step, shape, dtype: torch.zeros(shape, dtype=dtype),
+    )
+
+    shard = torch.zeros(1, shard_elems, dtype=torch.bfloat16)
+    full = torch.zeros(world, shard_elems, dtype=torch.bfloat16)
+
+    # 1. Spurious release before any all_gather_to_scratch fails closed with 0 launches.
+    with pytest.raises(RuntimeError, match="without an active ring"):
+        st.release_all_gather_scratch()
+    assert calls == []
+
+    # 2. Ring all_gather_to_scratch marks pending=True; all subsequent collectives fail closed.
+    st.run_all_gather_to_scratch(shard)
+    assert ch._ring_ag_scratch_pending is True
+    assert ch._last_ag_scratch_1hop is False
+    assert "wait_prev_flag" in calls
+    calls.clear()
+
+    # Subsequent all_reduce / all_gather / reduce_scatter / all_to_all all fail closed.
+    with pytest.raises(RuntimeError, match="release_all_gather_scratch"):
+        st.run(full, out=torch.zeros_like(full))
+    with pytest.raises(RuntimeError, match="release_all_gather_scratch"):
+        st.run_all_gather(
+            shard, out=torch.zeros((world, *shard.shape), dtype=torch.bfloat16)
+        )
+    with pytest.raises(RuntimeError, match="release_all_gather_scratch"):
+        st.run_reduce_scatter(full, out=torch.zeros_like(shard))
+    with pytest.raises(RuntimeError, match="release_all_gather_scratch"):
+        st.run_all_to_all(full, out=torch.zeros_like(full))
+    # Even a TP3 asymmetric 1-hop all_gather_to_scratch must not overwrite _last_ag_scratch_1hop.
+    with pytest.raises(RuntimeError, match="release_all_gather_scratch"):
+        st.run_all_gather_to_scratch(
+            shard, shard_bytes_per_rank=(shard_capacity, 0, shard_capacity)
+        )
+    assert calls == []
+    assert ch._last_ag_scratch_1hop is False
+    assert ch._ring_ag_scratch_pending is True
+
+    # 3. Single matching release succeeds and clears pending; duplicate release fails closed.
+    st.release_all_gather_scratch()
+    assert ch._ring_ag_scratch_pending is False
+    assert calls == ["set_flag"]
+    calls.clear()
+
+    with pytest.raises(RuntimeError, match="without an active ring"):
+        st.release_all_gather_scratch()
+    assert calls == []
+
+    # 4. Aborting capture() restores pre-capture pending and _last_ag_scratch_1hop state.
+    ch._last_ag_scratch_1hop = None
+    with pytest.raises(ValueError, match="boom"):
+        with ch.capture():
+            st.run_all_gather_to_scratch(shard)
+            assert ch._ring_ag_scratch_pending is True
+            assert ch._last_ag_scratch_1hop is False
+            raise ValueError("boom")
+    assert ch._ring_ag_scratch_pending is False
+    assert ch._last_ag_scratch_1hop is None

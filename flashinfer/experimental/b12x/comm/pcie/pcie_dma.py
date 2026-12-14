@@ -698,6 +698,7 @@ class PCIeDmaAllReduce:
             None if use_rs_1hop is None else bool(use_rs_1hop)
         )
         self._last_ag_scratch_1hop: Optional[bool] = None
+        self._ring_ag_scratch_pending: bool = False
         if sym_ag_fast_mode not in (0, 1, 2, 3):
             raise ValueError(
                 f"sym_ag_fast_mode must be 0, 1, 2, or 3, got {sym_ag_fast_mode!r}"
@@ -820,6 +821,14 @@ class PCIeDmaAllReduce:
         )
         pev.record(main)
         copy_stream.wait_event(pev)
+
+    def _check_no_pending_ring_ag_scratch(self, op_name: str) -> None:
+        if getattr(self, "_ring_ag_scratch_pending", False):
+            raise RuntimeError(
+                f"cannot start PCIe DMA {op_name} while a prior ring "
+                "all_gather_to_scratch/all_gather_segments_to_scratch has not "
+                "been released via release_all_gather_scratch()"
+            )
 
     def _begin_done_barrier(self, *, use_memop: bool) -> None:
         """Complete the deferred done-flag wait from the prior ring collective.
@@ -1243,6 +1252,10 @@ class PCIeDmaAllReduce:
         Returns rank-indexed views ``(r0, ..., r{W-1})`` where remote peers have
         shape ``tuple(shard_shape)`` and ``dtype`` and ``views[self.rank]`` is
         ``local_view`` when provided (else ``segments[0]``).
+
+        The caller MUST invoke :meth:`release_all_gather_scratch` on the same
+        stream after its consumer kernel finishes reading the returned views,
+        before issuing any subsequent collective on this channel.
         """
         state = require_prepared(plan, "comm.pcie", self.device)
         if not hasattr(state, "require_runtime") or not hasattr(
@@ -1414,9 +1427,15 @@ class PCIeDmaAllReduce:
             raise ValueError(
                 "PCIe DMA capture stream must belong to the channel device"
             )
+        prev_ring_ag_scratch_pending = getattr(self, "_ring_ag_scratch_pending", False)
+        prev_last_ag_scratch_1hop = getattr(self, "_last_ag_scratch_1hop", None)
         self._capture_context_depth = 1
         try:
             yield self
+        except BaseException:
+            self._ring_ag_scratch_pending = prev_ring_ag_scratch_pending
+            self._last_ag_scratch_1hop = prev_last_ag_scratch_1hop
+            raise
         finally:
             self._capture_context_depth = 0
 
@@ -1449,6 +1468,7 @@ class PCIeDmaAllReduce:
             raise ValueError(
                 "output must match input shape/dtype/device and be contiguous"
             )
+        self._check_no_pending_ring_ag_scratch("all_reduce")
         replays = self._eager_replays.get(inp.dtype)
         if replays is not None and not torch.cuda.is_current_stream_capturing():
             elements = inp.numel()
@@ -1489,6 +1509,7 @@ class PCIeDmaAllReduce:
         return self._run_prepared_ring(inp, out)
 
     def _run_prepared_ring(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        self._check_no_pending_ring_ag_scratch("all_reduce")
         kernels = self._kernels
         world = self.world_size
         rank = self.rank
@@ -1890,6 +1911,7 @@ class PCIeDmaAllReduce:
         sym_ce_copy = is_sym_tp3 and sym_ag_mode in (2, 3)
         eff_zero_sm_copy = bool(zero_sm_copy or sym_ce_copy)
         local_copy = kernels.dma_copy if eff_zero_sm_copy else kernels.dma_sm_copy
+        self._check_no_pending_ring_ag_scratch("all_gather")
         if not use_1hop:
             self._begin_done_barrier(use_memop=use_memop)
         self._input_ready.record(main)
@@ -2305,9 +2327,11 @@ class PCIeDmaAllReduce:
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = self._resolve_ag_1hop(active_bytes)
-        self._last_ag_scratch_1hop = use_1hop
+        self._check_no_pending_ring_ag_scratch("all_gather_to_scratch")
         if not use_1hop:
             self._begin_done_barrier(use_memop=use_memop)
+            self._ring_ag_scratch_pending = True
+        self._last_ag_scratch_1hop = use_1hop
         self._input_ready.record(main)
 
         if use_1hop:
@@ -2573,7 +2597,13 @@ class PCIeDmaAllReduce:
                         self._wait_counter_ptr(dslot),
                     )
             return
+        if not getattr(self, "_ring_ag_scratch_pending", False):
+            raise RuntimeError(
+                "release_all_gather_scratch() called without an active ring "
+                "all_gather_to_scratch/all_gather_segments_to_scratch"
+            )
         self._finish_done_barrier(main, use_memop=use_memop)
+        self._ring_ag_scratch_pending = False
 
     def _run_prepared_reduce_scatter(
         self,
@@ -2672,6 +2702,7 @@ class PCIeDmaAllReduce:
                 f"{2 * world - 3} scratch slots (got {self._scratch_slots}); "
                 "enable use_rs_1hop=True or allocate with all_reduce_capable=True"
             )
+        self._check_no_pending_ring_ag_scratch("reduce_scatter")
         if not use_1hop:
             self._begin_done_barrier(use_memop=use_memop)
         self._input_ready.record(main)
@@ -2991,6 +3022,7 @@ class PCIeDmaAllReduce:
             raise ValueError(
                 "DMA all_to_all requires disjoint or identical input and output storage"
             )
+        self._check_no_pending_ring_ag_scratch("all_to_all")
 
         kernels = self._kernels
         world = self.world_size
