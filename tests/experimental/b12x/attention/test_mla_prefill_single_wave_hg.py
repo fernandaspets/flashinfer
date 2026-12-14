@@ -287,6 +287,8 @@ def test_dsv41_prepared_partition_mismatch_and_missing_max_total_q_fail_closed(
     ws_no_max = SimpleNamespace(
         execution_config=SimpleNamespace(v41_compute_mode="bf16", swa32_pipe=False),
         cache_format="deepseek_v41",
+        max_swa_width=128,
+        max_indexed_width=0,
         final_lse=torch.empty((16, 64), dtype=torch.float32, device="meta"),
     )
     with pytest.raises(ValueError, match="max_total_q"):
