@@ -286,7 +286,10 @@ class _AliasRoundGuard:
     owner: Optional["PCIeEpAllToAll"] = None
     open_rounds: int = 0
     dispatch_pending_combine: int = 0
+    needs_reset: bool = False
+    aborted_holder: Optional[str] = None
     members: weakref.WeakSet["PCIeEpAllToAll"] = field(default_factory=weakref.WeakSet)
+    lock: RLock = field(default_factory=RLock, repr=False, compare=False)
 
 
 class PCIeEpAllToAll:
@@ -310,9 +313,15 @@ class PCIeEpAllToAll:
     an overlapping round on the same instance or on an owner/sibling alias (or
     calling ``reset_state()`` on a non-holder while another member of the alias
     group has an open round between ``dispatch_start``/``combine_start`` and
-    ``combine_wait``) fails closed with ``RuntimeError``. Because this guard
-    lives on the host in Python, serializing CUDA graph replays across an owner
-    and its aliases (and across ranks) is an unenforced caller precondition.
+    ``combine_wait``) fails closed with ``RuntimeError``. Closing an alias
+    mid-round detaches it cleanly without masking unwinding exceptions, while
+    marking the shared ring as needing collective ``reset_state()`` before the
+    owner or any sibling alias may start another round. Host calls on an alias
+    group are expected to be serialized (single-threaded host driver; guard
+    transitions are also synchronized with an internal ``RLock``). Because this
+    guard lives on the host in Python, serializing CUDA graph replays across an
+    owner and its aliases (and across ranks) is an unenforced caller
+    precondition.
     When ``alias_scratch=True``, ``EpDispatchResult`` tensors are views into the
     owner's scratch storage and must be consumed before the next owner or
     sibling-alias round begins.
@@ -453,7 +462,8 @@ class PCIeEpAllToAll:
                     try:
                         self._destroy_sync_events()
                     finally:
-                        self._round_guard.members.discard(self)
+                        with self._round_guard.lock:
+                            self._round_guard.members.discard(self)
                         self._shared_slab = None
                         self._local_slab_ptr_int = 0
                         self._alias_owner = None
@@ -467,7 +477,8 @@ class PCIeEpAllToAll:
                     local_error=local_error,
                     local_cleanup=_detach_alias_local,
                 )
-                self._round_guard.members.add(self)
+                with self._round_guard.lock:
+                    self._round_guard.members.add(self)
                 return
 
             self._shared_slab = PCIeOneshotAllReduce._allocate_shared_buffer(
@@ -485,7 +496,8 @@ class PCIeEpAllToAll:
 
             def _detach_shared_ownership() -> None:
                 self._destroy_sync_events()
-                self._round_guard.members.discard(self)
+                with self._round_guard.lock:
+                    self._round_guard.members.discard(self)
                 self._owned_buffers.clear()
                 self._shared_slab = None
                 self._local_slab_ptr_int = 0
@@ -499,7 +511,8 @@ class PCIeEpAllToAll:
                 local_error=local_error,
                 detach_shared_ownership=_detach_shared_ownership,
             )
-            self._round_guard.members.add(self)
+            with self._round_guard.lock:
+                self._round_guard.members.add(self)
 
     def _init_runtime_tensors(
         self,
@@ -736,61 +749,84 @@ class PCIeEpAllToAll:
         guard = getattr(self, "_round_guard", None)
         if guard is None:
             return
-        holder = guard.owner
-        if holder is not None and holder is not self:
-            raise RuntimeError(
-                f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
-                f"overlap with {guard.open_rounds} in-flight round(s) held by "
-                f"{holder._describe_runtime()} sharing the same aliased IPC slab; "
-                "complete the active round on that holder with combine_wait() or "
-                "recover it with reset_state() first"
-            )
-        if (
-            holder is self
-            and guard.open_rounds >= 1
-            and (
-                op_name == "dispatch_start"
-                or (op_name == "combine_start" and guard.dispatch_pending_combine == 0)
-            )
-        ):
-            raise RuntimeError(
-                f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
-                f"overlap with {guard.open_rounds} in-flight round(s) on the same "
-                "instance because routing scratch (_send_counts, _send_peer_slot, "
-                "_send_route_meta) is single-buffered; complete the active round "
-                "with combine_wait() or recover it with reset_state() first"
-            )
+        with guard.lock:
+            if guard.needs_reset and op_name != "reset_state":
+                aborted = guard.aborted_holder or "a closed alias"
+                raise RuntimeError(
+                    f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                    f"proceed because {aborted} was closed mid-round, leaving the "
+                    "shared IPC slab and _epoch_state potentially skewed; call "
+                    "collective reset_state() on the owner or a live sibling alias "
+                    "before issuing further rounds"
+                )
+            holder = guard.owner
+            if holder is not None and holder is not self:
+                raise RuntimeError(
+                    f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                    f"overlap with {guard.open_rounds} in-flight round(s) held by "
+                    f"{holder._describe_runtime()} sharing the same aliased IPC slab; "
+                    "complete the active round on that holder with combine_wait() or "
+                    "recover it with reset_state() first"
+                )
+            if (
+                holder is self
+                and guard.open_rounds >= 1
+                and (
+                    op_name == "dispatch_start"
+                    or (
+                        op_name == "combine_start"
+                        and guard.dispatch_pending_combine == 0
+                    )
+                )
+            ):
+                raise RuntimeError(
+                    f"PCIeEpAllToAll.{op_name}() on {self._describe_runtime()} cannot "
+                    f"overlap with {guard.open_rounds} in-flight round(s) on the same "
+                    "instance because routing scratch (_send_counts, _send_peer_slot, "
+                    "_send_route_meta) is single-buffered; complete the active round "
+                    "with combine_wait() or recover it with reset_state() first"
+                )
 
     def _acquire_round_owner(self, *, is_dispatch: bool) -> None:
         guard = getattr(self, "_round_guard", None)
         if guard is None:
             return
-        guard.owner = self
-        if is_dispatch:
-            guard.open_rounds += 1
-            guard.dispatch_pending_combine += 1
-        elif guard.dispatch_pending_combine > 0:
-            guard.dispatch_pending_combine -= 1
-        else:
-            guard.open_rounds += 1
+        with guard.lock:
+            guard.owner = self
+            if is_dispatch:
+                guard.open_rounds += 1
+                guard.dispatch_pending_combine += 1
+            elif guard.dispatch_pending_combine > 0:
+                guard.dispatch_pending_combine -= 1
+            else:
+                guard.open_rounds += 1
 
     def _release_round_owner(self) -> None:
         guard = getattr(self, "_round_guard", None)
-        if guard is None or guard.owner is not self:
+        if guard is None:
             return
-        if guard.open_rounds > 1:
-            guard.open_rounds -= 1
-        else:
-            guard.owner = None
-            guard.open_rounds = 0
-            guard.dispatch_pending_combine = 0
+        with guard.lock:
+            if guard.owner is not self:
+                return
+            if guard.open_rounds > 1:
+                guard.open_rounds -= 1
+            else:
+                guard.owner = None
+                guard.open_rounds = 0
+                guard.dispatch_pending_combine = 0
 
-    def _clear_round_owner(self) -> None:
+    def _clear_round_owner(self, *, clear_needs_reset: bool = False) -> None:
         guard = getattr(self, "_round_guard", None)
-        if guard is not None and guard.owner is self:
-            guard.owner = None
-            guard.open_rounds = 0
-            guard.dispatch_pending_combine = 0
+        if guard is None:
+            return
+        with guard.lock:
+            if guard.owner is self:
+                guard.owner = None
+                guard.open_rounds = 0
+                guard.dispatch_pending_combine = 0
+            if clear_needs_reset:
+                guard.needs_reset = False
+                guard.aborted_holder = None
 
     @property
     def slab_bytes(self) -> int:
@@ -847,10 +883,15 @@ class PCIeEpAllToAll:
             self._epoch_state.fill_(1)
             self._arrived.zero_()
             guard = getattr(self, "_round_guard", None)
+            if guard is not None:
+                with guard.lock:
+                    guard_members = list(guard.members)
+            else:
+                guard_members = []
             members: list[PCIeEpAllToAll] = []
             seen_ids: set[int] = set()
             for candidate in (
-                *(list(guard.members) if guard is not None else ()),
+                *guard_members,
                 self,
                 getattr(self, "_alias_owner", None),
             ):
@@ -897,7 +938,6 @@ class PCIeEpAllToAll:
                 member._last_dispatch_m_loc = None
                 member._dispatch_start_stream_int = None
                 member._combine_start_stream_int = None
-            self._clear_round_owner()
             if self._ipc is not None and self._shared_slab is not None:
                 self._ipc.cudaMemset(
                     self._shared_slab.local_ptr, 0, self._shared_slab.nbytes
@@ -906,6 +946,7 @@ class PCIeEpAllToAll:
             if device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.synchronize(device)
             _barrier()
+            self._clear_round_owner(clear_needs_reset=True)
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges of zero-initialized disposable scratch."""
@@ -1786,11 +1827,20 @@ class PCIeEpAllToAll:
             return
         if getattr(self, "_alias_owner", None) is not None:
             # Borrowed IPC slab: detach locally without unmapping or freeing
-            # the owner's IPC handles or perturbing live owner traffic.
-            self._clear_round_owner()
+            # the owner's IPC handles or perturbing live owner traffic. If this
+            # alias held an open round, poison the shared guard so owner/siblings
+            # fail closed until collective reset_state() synchronizes the ring.
             guard = getattr(self, "_round_guard", None)
             if guard is not None:
-                guard.members.discard(self)
+                with guard.lock:
+                    if guard.owner is self:
+                        if guard.open_rounds > 0:
+                            guard.needs_reset = True
+                            guard.aborted_holder = self._describe_runtime()
+                        guard.owner = None
+                        guard.open_rounds = 0
+                        guard.dispatch_pending_combine = 0
+                    guard.members.discard(self)
             self._closed = True
             self._ipc_imports_closed = True
             self._ipc_exports_freed = True
@@ -1804,7 +1854,8 @@ class PCIeEpAllToAll:
             return
         guard = getattr(self, "_round_guard", None)
         if guard is not None:
-            guard.members.discard(self)
+            with guard.lock:
+                guard.members.discard(self)
         exchange_group = getattr(self, "group", None)
         if (
             exchange_group is None

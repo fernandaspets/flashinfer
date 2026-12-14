@@ -2589,7 +2589,7 @@ def test_ep_a2a_cross_stream_event_sync_and_same_stream_skip(monkeypatch):
     assert ep._combine_start_event is None
 
     # 5. Alias init cleans up already-created CUDA sync events if a later event creation fails.
-    _patch_cpu_ep_runtime_init(monkeypatch, world_size=4, rank=0)
+    fake_ipc, _, _, _ = _patch_cpu_ep_runtime_init(monkeypatch, world_size=4, rank=0)
     monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: True)
     fake_group = object()
     owner = mod.PCIeEpAllToAll(
@@ -2599,6 +2599,7 @@ def test_ep_a2a_cross_stream_event_sync_and_same_stream_skip(monkeypatch):
         hidden_size=256,
         local_experts=8,
         topk=4,
+        ipc=fake_ipc,
     )
     created_alias_events: list[str] = []
     destroyed_alias_events: list[str] = []
@@ -3932,6 +3933,7 @@ def _patch_cpu_ep_runtime_init(monkeypatch, *, world_size: int = 4, rank: int = 
         mod.dist, "barrier", lambda *, group=None, device_ids=None: None
     )
     monkeypatch.setattr(mod, "_cuda_device_context", lambda _dev: mod.nullcontext())
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(mod, "_create_cuda_event", lambda: object())
     monkeypatch.setattr(mod, "_record_cuda_event", lambda _ev, _s: None)
     monkeypatch.setattr(mod, "_wait_cuda_event", lambda _s, _ev: None)
@@ -4534,11 +4536,40 @@ def test_pcie_ep_a2a_alias_concurrent_round_guard_and_scratch_view_lifetime(
     # reset_state() on the active holder clears an interrupted round's guard cleanly.
     draft_a.reset_state()
 
-    # Closing an alias while it holds an active round releases the guard so main/siblings resume.
-    draft_a.dispatch_start(x_draft, ids_draft, w_draft)
-    with pytest.raises(RuntimeError, match=re.escape(draft_a_holder_tag)):
-        draft_b.dispatch_start(x_draft, ids_draft, w_draft)
-    draft_a.close()
+    # Closing an alias mid-round detaches it cleanly without masking unwinding exceptions,
+    # while poisoning the shared guard so main and sibling aliases fail closed until
+    # collective reset_state() synchronizes and resets _epoch_state / slab state.
+    with pytest.raises(ValueError, match="mid-round abort"):
+        with draft_a:
+            draft_a.dispatch_start(x_draft, ids_draft, w_draft)
+            with pytest.raises(RuntimeError, match=re.escape(draft_a_holder_tag)):
+                draft_b.dispatch_start(x_draft, ids_draft, w_draft)
+            raise ValueError("mid-round abort")
+    assert draft_a._is_closed()
+    assert main._round_guard.owner is None
+    assert main._round_guard.open_rounds == 0
+    assert main._round_guard.needs_reset is True
+    assert main._round_guard.aborted_holder is not None
+    assert draft_a_holder_tag in main._round_guard.aborted_holder
+
+    for blocked_call in (
+        lambda: main.dispatch_start(x_main, ids_main, w_main),
+        lambda: main.dispatch_wait(),
+        lambda: main.combine_start(ep_main),
+        lambda: main.combine_wait(ep_main, out=out_main),
+        lambda: draft_b.dispatch_start(x_draft, ids_draft, w_draft),
+        lambda: draft_b.dispatch_wait(),
+        lambda: draft_b.combine_start(ep_draft),
+        lambda: draft_b.combine_wait(ep_draft, out=out_draft),
+    ):
+        with pytest.raises(RuntimeError, match="closed mid-round.*reset_state"):
+            blocked_call()
+
+    # Collective reset_state() on the owner (or a live sibling alias) clears the
+    # poisoned guard and restores safe interleaved rounds.
+    main.reset_state()
+    assert main._round_guard.needs_reset is False
+    assert main._round_guard.aborted_holder is None
 
     main_disp.values.view(torch.uint8).fill_(0x55)
     main_disp.topk_ids.fill_(17)
@@ -5203,7 +5234,10 @@ def _gpu_interleaved_alias_worker(rank: int, world: int, port: int, q) -> None:
     reason="requires >= 2 CUDA GPUs",
 )
 def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
-    """2-GPU interleaved main/draft rounds sharing one IPC slab match exact reference."""
+    """Multi-GPU interleaved main/draft rounds sharing one IPC slab match exact reference.
+
+    Runs 4 ranks on hosts with >=4 GPUs and falls back to 2 ranks on 2-GPU hosts.
+    """
     import multiprocessing as mp
     import socket
 
@@ -5212,6 +5246,7 @@ def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip("PCIe P2P peer access required")
 
+    world_size = 4 if torch.cuda.device_count() >= 4 else 2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -5219,8 +5254,10 @@ def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_gpu_interleaved_alias_worker, args=(rank, 2, port, q))
-        for rank in range(2)
+        ctx.Process(
+            target=_gpu_interleaved_alias_worker, args=(rank, world_size, port, q)
+        )
+        for rank in range(world_size)
     ]
     try:
         for p in procs:
@@ -5228,8 +5265,8 @@ def test_pcie_ep_a2a_alias_from_interleaved_multigpu_roundtrip():
         for p in procs:
             p.join(timeout=120)
             assert p.exitcode == 0
-        results = sorted(q.get(timeout=5) for _ in range(2))
-        assert results == [(0, "ok"), (1, "ok")]
+        results = sorted(q.get(timeout=5) for _ in range(world_size))
+        assert results == [(r, "ok") for r in range(world_size)]
     finally:
         for p in procs:
             if p.is_alive():
