@@ -321,26 +321,61 @@ class SourceDependencyTests(unittest.TestCase):
         ):
             self.assertIn(provider, pcie_closure)
 
+    def test_compressed_sparse_mla_and_pcie_exclude_dsa_indexer_from_closures(self):
+        import ast
+
+        b12x_root = SOURCE.parents[1]
+        resolver = dependencies.SourceDependencies(b12x_root)
+
+        csm_closure = dict(
+            resolver.closure(
+                "b12x.attention.compressed_sparse_mla._preparation",
+                b12x_root / "attention" / "compressed_sparse_mla" / "_preparation.py",
+            )
+        )
+        self.assertFalse(any("dsa_indexer" in mod for mod in csm_closure))
+
+        pcie_closure = dict(
+            resolver.closure(
+                "b12x.comm.pcie._preparation",
+                b12x_root / "comm" / "pcie" / "_preparation.py",
+            )
+        )
+        self.assertFalse(any("dsa_indexer" in mod for mod in pcie_closure))
+        self.assertFalse((b12x_root / "comm" / "pcie" / "overlap_probe.py").exists())
+        self.assertTrue((b12x_root / "tools" / "pcie_overlap_probe.py").is_file())
+
+        # Guard that fused_indexer.py continues to re-export all moved scratch symbols.
+        scratch_tree = ast.parse(
+            (
+                b12x_root / "attention" / "_shared" / "fused_indexer_scratch.py"
+            ).read_text(encoding="utf-8")
+        )
+        expected_symbols = set()
+        for node in scratch_tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        expected_symbols.add(target.id)
+            elif isinstance(node, ast.FunctionDef):
+                expected_symbols.add(node.name)
+
+        fused_tree = ast.parse(
+            (b12x_root / "attention" / "dsa_indexer" / "fused_indexer.py").read_text(
+                encoding="utf-8"
+            )
+        )
+        reexported = set()
+        for node in fused_tree.body:
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "b12x.attention._shared.fused_indexer_scratch"
+            ):
+                for alias in node.names:
+                    reexported.add(alias.asname or alias.name)
+        self.assertTrue(expected_symbols, "expected scratch symbols to be non-empty")
+        self.assertEqual(reexported, expected_symbols)
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_compressed_sparse_mla_and_pcie_exclude_dsa_indexer_from_closures():
-    from pathlib import Path
-    import b12x
-    from b12x._lib.source_dependencies import SourceDependencies
-    from b12x.attention.compressed_sparse_mla import _preparation as csm_prep
-
-    root = Path(b12x.__file__).resolve().parent
-    deps = SourceDependencies(root)
-
-    csm_closure = dict(
-        deps.closure(
-            "b12x.attention.compressed_sparse_mla._preparation",
-            Path(csm_prep.__file__).resolve(),
-        )
-    )
-    assert not any("dsa_indexer" in mod for mod in csm_closure)
-    assert not (root / "comm" / "pcie" / "overlap_probe.py").exists()
-    assert (root / "tools" / "pcie_overlap_probe.py").is_file()

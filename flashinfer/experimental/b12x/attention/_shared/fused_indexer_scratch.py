@@ -14,7 +14,9 @@ FUSED_MAX_ROWS = 6
 _C4_B12X_FUSED_MAX_ROWS = 16
 _GLM32_FUSED_MAX_ROWS = 16
 
-# Cooperative merge state layout (kept in lock-step with fused_indexer.py).
+# Cooperative merge state layout (kept in lock-step with fused_indexer.py,
+# which cross-checks _FUSED_RADIX == tiled_topk._RADIX and
+# _FUSED_WIDE_RADIX == 4 * tiled_topk._THREADS_PER_CTA at import time).
 _FUSED_RADIX = 256
 _FUSED_WIDE_RADIX = 4096
 _FUSED_COARSE0 = 0
