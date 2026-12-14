@@ -27,20 +27,7 @@ from b12x.moe import fused_moe
 from b12x.moe._shared.kernels.prequant_route_cute import PrequantRoutePlanCute
 from b12x.moe.fused_moe._tuning import MoeDecodeConfig
 from b12x.preparation import PreparationSession, PreparedCall
-
-
-def _is_sm120_cuda() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(0)
-    return major == 12 and minor == 0
-
-
-def _requires_sm120():
-    return pytest.mark.skipif(
-        not _is_sm120_cuda(),
-        reason="requires an SM120 (RTX 5090 / RTX PRO 6000) CUDA device",
-    )
+from tests.experimental.b12x.conftest import require_b12x
 
 
 def _audit_ptx_entries(ptx: str, *, expect_pdl: bool) -> list[str]:
@@ -251,7 +238,6 @@ def _build_prepared_w4a8_moe(
     return sess, decl, state_holder["state"], experts, a, a_sc, ids, ws, scratch
 
 
-@_requires_sm120()
 @pytest.mark.parametrize(
     "E,K,N,M,topk,tile_m,route_planner,deterministic,live_seq",
     [
@@ -301,7 +287,7 @@ def test_prepared_moe_mxfp8_live_tokens_parity_tail_isolation_and_cuda_graph(
     live_seq: list[int],
 ):
     """CUDA Graph replay with varying live_tokens matches exact reference and leaves tail untouched."""
-    device = torch.device("cuda:0")
+    device = require_b12x()
     sess, decl, state, _experts, a, a_sc, ids_full, ws_full, scratch = (
         _build_prepared_w4a8_moe(
             device=device,
@@ -448,10 +434,9 @@ def test_prepared_moe_mxfp8_live_tokens_parity_tail_isolation_and_cuda_graph(
                 assert cos >= 0.9999, f"cosine={cos} at n_live={raw_n}"
 
 
-@_requires_sm120()
 def test_prepared_moe_mxfp8_live_out_torch_compile_fullgraph():
     """torch.compile(fullgraph=True) lowers prepared_moe_mxfp8_live_out cleanly."""
-    device = torch.device("cuda:0")
+    device = require_b12x()
     _sess, decl, _state, _experts, a, a_sc, ids, ws, scratch = _build_prepared_w4a8_moe(
         device=device,
         E=32,
@@ -494,3 +479,195 @@ def test_prepared_moe_mxfp8_live_out_torch_compile_fullgraph():
     comp_out = compiled_fn(a, a_sc, ws, ids, live_t)
     torch.cuda.synchronize()
     assert torch.equal(eager_out[:37], comp_out[:37])
+
+
+@pytest.mark.parametrize(
+    ("case", "backend", "tile_m", "route_planner", "input_format", "output_layout"),
+    [
+        ("micro", "micro", None, "internal", "mxfp8", "token"),
+        ("tile_m32_triton", "dynamic", 32, "triton", "mxfp8", "token"),
+        ("tile_m32_internal", "dynamic", 32, "internal", "mxfp8", "token"),
+        ("bf16_non_prequant", "dynamic", 64, "internal", "bf16", "token"),
+        ("raw_routes", "dynamic", 64, "internal", "mxfp8", "routes"),
+    ],
+)
+def test_live_tokens_rejects_unsupported_plans(
+    case, backend, tile_m, route_planner, input_format, output_layout
+):
+    """TPMoEScratchPlan.bind must fail closed when live_tokens is passed to an unsupported plan."""
+    device = require_b12x()
+    E, K, N, M, topk = (
+        16,
+        512,
+        (1024 if backend == "micro" or output_layout == "routes" else 256),
+        16,
+        2,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    w13 = torch.randint(
+        0, 256, (E, 2 * N, K // 2), generator=gen, dtype=torch.uint8
+    ).to(device)
+    w2 = torch.randint(0, 256, (E, K, N // 2), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    s13 = torch.full((E, 2 * N, K // 32), 127, dtype=torch.uint8, device=device)
+    s2 = torch.full((E, K, N // 32), 127, dtype=torch.uint8, device=device)
+    ones = torch.ones(E, dtype=torch.float32, device=device)
+    wplan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=None
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=E, hidden_size=K, intermediate_size=N
+        ),
+    )
+    experts = fused_moe.prepare_weights(
+        plan=wplan,
+        weights=fused_moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=ones,
+            w2_global_scales=ones.clone(),
+        ),
+    )
+    cfg = MoeDecodeConfig(
+        backend=backend,
+        route_planner=route_planner,
+        max_active_clusters=None,
+        micro_fc1_tile_n=128,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode="grouped" if backend == "dynamic" else None,
+    )
+    decl = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=M,
+            top_k=topk,
+            input_format=input_format,
+            output_layout=output_layout,
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=False),
+        override=cfg,
+    )
+    prequant = input_format == "mxfp8"
+    a = (torch.randn((M, K), generator=gen) * 0.25).to(
+        device=device, dtype=torch.float8_e4m3fn if prequant else torch.bfloat16
+    )
+    a_sc = (
+        torch.full((M, K // 32), 127, dtype=torch.uint8, device=device)
+        if prequant
+        else None
+    )
+    ids = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).to(device)
+    ws = torch.full((M, topk), 1.0 / topk, dtype=torch.float32, device=device)
+    out = torch.zeros(
+        (M, topk, K) if output_layout == "routes" else (M, K),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    live_t = torch.tensor([4], dtype=torch.int32, device=device)
+    state_box = {}
+
+    def prep_call(state):
+        state_box["state"] = state
+        sc = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        bind_kwargs = dict(
+            a=a,
+            topk_ids=ids,
+            topk_weights=ws,
+            output=out,
+            scratch=sc,
+            input_scales_static=True,
+        )
+        if prequant:
+            bind_kwargs["a_scales"] = a_sc
+        b = state.bind(**bind_kwargs)
+        state_box["sc"] = sc
+        return PreparedCall(run=lambda: state.run(b))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((decl.request(name=f"neg-{case}", prepare_call=prep_call),))
+        bind_kwargs = dict(
+            a=a,
+            topk_ids=ids,
+            topk_weights=ws,
+            output=out,
+            scratch=state_box["sc"],
+            input_scales_static=True,
+            live_tokens=live_t,
+        )
+        if prequant:
+            bind_kwargs["a_scales"] = a_sc
+        with pytest.raises(ValueError, match="live_tokens"):
+            state_box["state"].bind(**bind_kwargs)
+
+
+def test_internal_prequant_fast_route_enables_w4a8_pdl_on_m128(monkeypatch):
+    """Internal PrequantRoutePlanCute activates w4a8_pdl on M128 and matches non-PDL parity."""
+    from b12x.moe._shared.kernels.silu import MoEDynamicKernelSilu
+
+    device = require_b12x()
+    kernel = MoEDynamicKernelSilu(
+        sf_vec_size=32,
+        mma_tiler_mn=(128, 128),
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        materialize_intermediate=True,
+        share_input_across_experts=True,
+        prequantized_input=True,
+        external_route_plan=False,
+        w4a8_pdl=True,
+    )
+    assert kernel.internal_prequant_fast_route is True
+    assert kernel.w4a8_pdl is True
+    assert kernel.prequant_route_planner is not None
+    assert kernel.prequant_route_planner.use_pdl is True
+
+    outputs = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("B12X_W4A8_PDL", flag)
+        _sess, decl, _state, _experts, a, a_sc, ids, ws, scratch = (
+            _build_prepared_w4a8_moe(
+                device=device,
+                E=32,
+                K=512,
+                N=256,
+                M=256,
+                topk=3,
+                tile_m=128,
+                route_planner="internal",
+                deterministic=True,
+            )
+        )
+        out = torch.zeros((256, 512), dtype=torch.bfloat16, device=device)
+        live_t = torch.tensor([91], dtype=torch.int32, device=device)
+        fused_moe.prepared_moe_mxfp8_live_out(
+            a,
+            a_sc,
+            ws,
+            ids,
+            out,
+            scratch,
+            [],
+            [],
+            decl.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            None,
+            live_t,
+        )
+        torch.cuda.synchronize()
+        outputs[flag] = out[:91].clone()
+    assert torch.isfinite(outputs["1"]).all()
+    assert torch.equal(outputs["1"], outputs["0"])

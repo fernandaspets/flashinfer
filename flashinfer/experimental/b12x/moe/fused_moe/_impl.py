@@ -1137,6 +1137,14 @@ class TPMoEScratchPlan:
         ``a4_prefill=True`` selects prepared NVFP4 activation launches.
         False and None keep W4A16 regardless of token count. Unsupported
         calls and uncalibrated weights remain W4A16.
+
+        ``live_tokens``, when provided, must be a contiguous 1-element ``int32``
+        tensor on ``a.device`` bound to a split-materialized prequantized MXFP8
+        ``dynamic`` plan (``tile_m in {16, 64, 128}``, ``output_layout="token"``,
+        and without internal split-phase hooks). Only ``output[:live_tokens]``
+        holds valid outputs: non-deterministic runs leave ``output[live_tokens:]``
+        untouched, while deterministic runs reduce over full capacity so callers
+        must treat ``output[live_tokens:]`` as unspecified.
         """
         if not isinstance(experts, B12XFP4ExpertWeights):
             raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
@@ -1242,6 +1250,17 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "live_tokens must be a contiguous 1-element int32 tensor on the input device"
                 )
+            from ._preparation import _plan_supports_live_tokens
+
+            supported, reason = _plan_supports_live_tokens(
+                self.launch_plan,
+                self.caps,
+                experts=experts,
+                pre_phase2_event=pre_phase2_event,
+                pre_phase2_stream=pre_phase2_stream,
+            )
+            if not supported:
+                raise ValueError(reason)
         scratch_storage = scratch_tensor(scratch, self._scratch_specs, owner="TP MoE")
         # The TrellisMX small-M arm's buffers are the caller's too: carve this
         # binding's views out of the region the layout reserved for them. Each
@@ -4112,19 +4131,10 @@ def _canonical_moe_policy_source_format(source_format: str) -> str:
 
 
 def _uses_w4a8_n64_repack(n: int, activation: str) -> bool:
-    """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
+    """Delegate to the shared N64-repack width/activation predicate."""
+    from b12x.moe._shared.kernels.w4a8_compact_micro import uses_w4a8_n64_repack
 
-    Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
-    gated activation) and EP4-width SiLU intermediates (n > 1024 and
-    n % 128 == 0, e.g. EP2 I=1152 / EP4 I=2304, n64_tail=False), unlocking CSF
-    destination=3, W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2,
-    and inline CSF on dynamic M64/M128 while preserving I=1024 (including SM121
-    DSV4 TP2 fused-M32 defaults) and SITU/SwiGLU-OAI/GEGLU layouts.
-    """
-    n = int(n)
-    if n % 128 == 64:
-        return is_gated_moe_activation(activation)
-    return n > 1024 and n % 128 == 0 and activation == "silu"
+    return uses_w4a8_n64_repack(n, activation)
 
 
 def _ep4_compact_micro_exceeds_cap(
@@ -14710,19 +14720,21 @@ def _is_internal_prequant_fast_route(
     w4a8_trellis: bool,
     split_phase_launch: int = 0,
 ) -> bool:
-    if not (
-        is_w4a8
-        and prequantized_input
-        and not external_route_plan
-        and w4a8_repacked
-        and materialize_intermediate
-        and not direct_routing
-        and not w4a8_trellis
-        and int(split_phase_launch) == 0
-    ):
-        return False
-    return tuple(mma_tiler_mn) in ((64, 128), (128, 128)) or (
-        bool(w4a8_n64_repacked) and tuple(mma_tiler_mn) == (16, 128)
+    from b12x.moe._shared.kernels.prequant_route_cute import (
+        is_internal_prequant_fast_route,
+    )
+
+    return is_internal_prequant_fast_route(
+        is_w4a8=is_w4a8,
+        prequantized_input=prequantized_input,
+        external_route_plan=external_route_plan,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        materialize_intermediate=materialize_intermediate,
+        mma_tiler_mn=mma_tiler_mn,
+        direct_routing=direct_routing,
+        w4a8_trellis=w4a8_trellis,
+        split_phase_launch=split_phase_launch,
     )
 
 
@@ -14897,9 +14909,21 @@ def _get_dynamic_kernel(
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
     w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
     w4a8_p2_group_n_val = 8
+    internal_fast_route = _is_internal_prequant_fast_route(
+        is_w4a8=is_w4a8,
+        prequantized_input=bool(prequantized_input),
+        external_route_plan=bool(external_route_plan),
+        w4a8_repacked=bool(w4a8_repacked),
+        w4a8_n64_repacked=bool(w4a8_n64_repacked),
+        materialize_intermediate=bool(materialize_intermediate),
+        mma_tiler_mn=(int(mma_tiler_mn[0]), int(mma_tiler_mn[1])),
+        direct_routing=bool(direct_routing),
+        w4a8_trellis=bool(is_w4a8 and int(trellis_bits) > 0),
+        split_phase_launch=int(split_phase_launch),
+    )
     w4a8_pdl = bool(
         w4a8_m128_fast
-        and external_route_plan
+        and (external_route_plan or internal_fast_route)
         and prequantized_input
         and not direct_routing
         and split_phase_launch == 0
@@ -14960,22 +14984,7 @@ def _get_dynamic_kernel(
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
         *(("skip_zero_scatter",) if skip_zero_scatter else ()),
-        *(
-            ("live_tokens_route_v1",)
-            if _is_internal_prequant_fast_route(
-                is_w4a8=is_w4a8,
-                prequantized_input=bool(prequantized_input),
-                external_route_plan=bool(external_route_plan),
-                w4a8_repacked=bool(w4a8_repacked),
-                w4a8_n64_repacked=bool(w4a8_n64_repacked),
-                materialize_intermediate=bool(materialize_intermediate),
-                mma_tiler_mn=(int(mma_tiler_mn[0]), int(mma_tiler_mn[1])),
-                direct_routing=bool(direct_routing),
-                w4a8_trellis=bool(is_w4a8 and int(trellis_bits) > 0),
-                split_phase_launch=int(split_phase_launch),
-            )
-            else ()
-        ),
+        *(("live_tokens_route_v1",) if internal_fast_route else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -15796,6 +15805,10 @@ def _launch_dynamic_flat(
             task_head,
         )
 
+    if live_tokens is not None and not external_route_plan and not internal_fast_route:
+        raise ValueError(
+            "live_tokens with route_planner='internal' requires internal_prequant_fast_route"
+        )
     if external_route_plan and split_phase_launch != 2:
         block_e = 1 << (int(E) - 1).bit_length()
         if prequantized_input:
@@ -15805,6 +15818,11 @@ def _launch_dynamic_flat(
                 and not direct_routing
                 and not w4a8_trellis
             )
+            if live_tokens is not None and not full_route_plan:
+                raise ValueError(
+                    "live_tokens with route_planner='triton' requires a full "
+                    "split-materialized route plan (tile_m in {16, 64, 128})"
+                )
             zero_output = bool(
                 full_route_plan
                 and not raw_routes
@@ -15818,7 +15836,7 @@ def _launch_dynamic_flat(
                     live_tokens is not None
                     and scatter_output.is_contiguous()
                     and (int(k) * scatter_output.element_size()) % 8 == 0
-                    and scatter_output.data_ptr() % 8 == 0
+                    and scatter_output.data_ptr() % 16 == 0
                 ):
                     row_i64s = (int(k) * scatter_output.element_size()) // 8
                     scatter_i64 = (
@@ -15954,6 +15972,10 @@ def _launch_dynamic_flat(
                         num_warps=4,
                     )
         else:
+            if live_tokens is not None:
+                raise ValueError(
+                    "live_tokens with route_planner='triton' requires prequantized_input"
+                )
             # A planned launch: compile-only planning warms and records this
             # specialization, so the race and the frozen serving path never
             # meet an uncached Triton program here.

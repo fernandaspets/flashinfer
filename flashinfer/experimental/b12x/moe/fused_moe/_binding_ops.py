@@ -1293,6 +1293,23 @@ def prepared_moe_mxfp8_live_out(
     a4_prefill: bool | None,
     live_tokens: torch.Tensor | None,
 ) -> None:
+    """Run a prepared prequantized MXFP8 dynamic MoE plan bounded by ``live_tokens``.
+
+    When ``live_tokens`` is provided (a 1-element contiguous ``int32`` tensor on
+    ``a.device``), routing and scatter-zeroing clamp the active token count to
+    ``n = clamp(live_tokens[0], 0, a.shape[0])`` without host synchronization.
+
+    Output tail contract for rows ``output[n:m]``:
+    - Only rows ``output[:n]`` hold valid MoE outputs.
+    - In non-deterministic ``output_layout="token"`` mode, rows ``output[n:m]``
+      are never zeroed or written (left untouched).
+    - In deterministic ``output_layout="token"`` mode, the top-k reducer writes
+      all ``m`` rows from ``route_output``; callers must slice ``output[:n]``
+      and treat ``output[n:m]`` as unspecified.
+    - ``output_layout="routes"`` and non-split-materialized plans (``micro``,
+      ``tile_m=32``, non-prequantized, or internal split-phase CSF) raise
+      ``ValueError``.
+    """
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(

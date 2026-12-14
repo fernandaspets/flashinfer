@@ -30,6 +30,36 @@ _MAX_ZERO_SCATTER_CTAS = 512
 _MAX_ROUTE_CTAS = 256
 
 
+def is_internal_prequant_fast_route(
+    *,
+    is_w4a8: bool,
+    prequantized_input: bool,
+    external_route_plan: bool,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    materialize_intermediate: bool,
+    mma_tiler_mn: tuple[int, int],
+    direct_routing: bool,
+    w4a8_trellis: bool,
+    split_phase_launch: int = 0,
+) -> bool:
+    """Single source of truth for enabling ``PrequantRoutePlanCute`` on dynamic W4A8."""
+    if not (
+        is_w4a8
+        and prequantized_input
+        and not external_route_plan
+        and w4a8_repacked
+        and materialize_intermediate
+        and not direct_routing
+        and not w4a8_trellis
+        and int(split_phase_launch) == 0
+    ):
+        return False
+    return tuple(mma_tiler_mn) in ((64, 128), (128, 128)) or (
+        bool(w4a8_n64_repacked) and tuple(mma_tiler_mn) == (16, 128)
+    )
+
+
 class PrequantRoutePlanCute:
     """Four-stage PDL-chained CuTe route planner for prequantized W4A8 MoE."""
 

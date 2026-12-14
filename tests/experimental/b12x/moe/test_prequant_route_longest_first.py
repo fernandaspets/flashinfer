@@ -21,20 +21,7 @@ from b12x.moe import fused_moe
 from b12x.moe._shared.kernels.prequant_route_cute import PrequantRoutePlanCute
 from b12x.moe.fused_moe._tuning import MoeDecodeConfig
 from b12x.preparation import PreparationSession, PreparedCall
-
-
-def _is_sm120_cuda() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(0)
-    return major == 12 and minor == 0
-
-
-def _requires_sm120():
-    return pytest.mark.skipif(
-        not _is_sm120_cuda(),
-        reason="requires an SM120 (RTX 5090 / RTX PRO 6000) CUDA device",
-    )
+from tests.experimental.b12x.conftest import require_b12x
 
 
 def _reference_longest_first(
@@ -183,7 +170,6 @@ def test_prequant_route_longest_first_ptx_pdl_and_zero_spills(
                 assert int(m_ld.group(1)) == 0, stats
 
 
-@_requires_sm120()
 @pytest.mark.parametrize(
     ("num_experts", "num_tokens", "topk", "live_tokens", "store_pair_idx"),
     [
@@ -205,7 +191,7 @@ def test_prequant_route_longest_first_exact_permutation_and_ties(
     store_pair_idx: bool,
 ):
     """Verify exact descending (row_count, -expert_id) tile placement across single-CTA, multi-CTA, ties, and E>512 fallback."""
-    device = torch.device("cuda:0")
+    device = require_b12x()
     tile_m = 128
     gate_tiles = 8
     total_routes = num_tokens * topk
@@ -360,12 +346,11 @@ def test_prequant_route_longest_first_exact_permutation_and_ties(
             assert (scatter_output[active_rows:] == 3.0).all()
 
 
-@_requires_sm120()
 @pytest.mark.parametrize("tile_m", [64, 128])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_w4a8_moe_end_to_end_parity_and_cuda_graph(tile_m: int, deterministic: bool):
     """End-to-end W4A8 MoE with internal longest-first route planner matches Triton ascending reference."""
-    device = torch.device("cuda:0")
+    device = require_b12x()
     E, K, N, topk, M_cap = 32, 1024, 512, 6, 512
     gen = torch.Generator(device="cpu").manual_seed(900 + tile_m + int(deterministic))
     w13 = torch.randint(

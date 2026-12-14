@@ -1219,6 +1219,91 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
     )
 
 
+def _plan_supports_live_tokens(
+    plan,
+    caps,
+    *,
+    experts,
+    pre_phase2_event=None,
+    pre_phase2_stream: int = 0,
+) -> tuple[bool, str]:
+    """Validate whether a prepared MoE binding honors runtime ``live_tokens``."""
+    from . import _impl
+
+    if not caps.prequantized_input:
+        return False, "live_tokens requires a prequantized_input (MXFP8) MoE plan"
+    if caps.output_layout != "token":
+        return (
+            False,
+            "live_tokens is only supported for output_layout='token' (not 'routes')",
+        )
+    if plan.implementation != "dynamic":
+        return (
+            False,
+            f"live_tokens requires backend='dynamic', got {plan.implementation!r}",
+        )
+    if not _plan_uses_split_materialized_dynamic(plan, caps):
+        return (
+            False,
+            "live_tokens requires a split-materialized dynamic W4A8 plan "
+            "(tile_m in {16, 64, 128}, non-Trellis)",
+        )
+    dynamic = _dynamic_program_arguments(plan, caps)
+    selected_tile_m, selected_tile_n = _impl._select_dynamic_tile_mn(
+        plan.routed_rows,
+        dynamic["n"],
+        plan.quant_mode,
+        num_experts=plan.weight_E,
+        activation=plan.activation,
+        planned_tile_m=dynamic["planned_tile_m"],
+    )
+    if not _impl._is_w4a8_quant_mode(plan.quant_mode):
+        return False, f"live_tokens requires a W4A8 quant mode, got {plan.quant_mode!r}"
+    trellis_bits = int(getattr(caps.weight_plan, "trellis_bits", 0) or 0)
+    if dynamic["direct_routing"] or trellis_bits > 0:
+        return False, "live_tokens is not supported with direct routing or TrellisMX"
+    if selected_tile_m not in (16, 64, 128):
+        return (
+            False,
+            f"live_tokens requires dynamic tile_m in {{16, 64, 128}}, got {selected_tile_m}",
+        )
+    if not dynamic["external_route_plan"]:
+        if pre_phase2_event is not None or int(pre_phase2_stream) != 0:
+            return (
+                False,
+                "live_tokens with route_planner='internal' does not support split pre_phase2 hooks",
+            )
+        if not _impl._is_internal_prequant_fast_route(
+            is_w4a8=True,
+            prequantized_input=True,
+            external_route_plan=False,
+            w4a8_repacked=bool(dynamic["w4a8_repacked"]),
+            w4a8_n64_repacked=bool(dynamic["w4a8_n64_repacked"]),
+            materialize_intermediate=True,
+            mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
+            direct_routing=False,
+            w4a8_trellis=False,
+            split_phase_launch=0,
+        ):
+            return (
+                False,
+                "live_tokens with route_planner='internal' requires internal_prequant_fast_route",
+            )
+        decoder = getattr(experts, "nvfp4_csf", None)
+        if (
+            decoder is not None
+            and getattr(decoder, "indexed_scales", None) is None
+            and not plan.decode_config.csf_inline_scales
+            and not _plan_uses_asym_csf_phase2(plan, caps)
+            and _impl.moe_share_csf_sfb_enabled()
+        ):
+            return (
+                False,
+                "live_tokens with route_planner='internal' is not supported with split-phase CSF SFB sharing",
+            )
+    return True, ""
+
+
 def _plan_uses_asym_csf_phase2(plan, caps) -> bool:
     """Return True when a prepared dynamic MoE plan uses asymmetric Phase-2 inline CSF."""
     if plan.implementation != "dynamic":

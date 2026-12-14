@@ -17,6 +17,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
+from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x.moe._shared.kernels.w4a8_compact_projection import (
     W4A8CompactCoalesceRoutesKernel,
     W4A8CompactCoalescedFC1Kernel,
@@ -36,6 +37,22 @@ _COALESCED_MAX_TOKENS = 170
 _COALESCED_MAX_PAIRS = 1024
 _SPLIT_K_MAX_SLOTS_128 = 448
 _SPLIT_K_MAX_BASE_TASKS = 448
+
+
+def uses_w4a8_n64_repack(n: int, activation: str) -> bool:
+    """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
+
+    Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
+    gated activation) and EP4-width SiLU intermediates (n > 1024 and
+    n % 128 == 0, e.g. EP2 I=1152 / EP4 I=2304, n64_tail=False), unlocking CSF
+    destination=3, W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2,
+    and inline CSF on dynamic M64/M128 while preserving I=1024 (including SM121
+    DSV4 TP2 fused-M32 defaults) and SITU/SwiGLU-OAI/GEGLU layouts.
+    """
+    n = int(n)
+    if n % 128 == 64:
+        return is_gated_moe_activation(activation)
+    return n > 1024 and n % 128 == 0 and activation == "silu"
 
 
 def _ceil_div(x: int, y: int) -> int:
@@ -244,7 +261,7 @@ class _DirectW4A8CompactLaunch:
         self.split_k_arrive_len = max(1, max_base_tasks)
         self.n64_tail = self.n % 128 == 64
         self.n64_repacked = (
-            (self.n64_tail or (self.n > 1024 and self.n % 128 == 0))
+            uses_w4a8_n64_repack(self.n, "silu")
             if n64_repacked is None
             else bool(n64_repacked)
         )

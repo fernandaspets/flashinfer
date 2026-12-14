@@ -261,3 +261,30 @@ def test_materialized_fc1_cta_budget_reaches_only_fc1():
         kernels[0].materialized_phase2_kernel.num_warps
         == kernels[1].materialized_phase2_kernel.num_warps
     )
+
+
+@pytest.mark.parametrize("effort", ("default", "off", "audit"))
+def test_sm120_prequantized_csf_prefill_m4096_all_efforts(effort):
+    """SM120 prequantized W4A8 CSF prefill at M=4096 preserves default eligibility across all efforts."""
+    rtx = DEVICES[1]
+    q = query(
+        tokens=4096,
+        experts=96,
+        top_k=6,
+        recipe="w4a8_mx",
+        prequantized_input=True,
+        csf_inline_scales=True,
+        deterministic_output=False,
+        autotune_effort=effort,
+    )
+    configuration = TUNING.configure(q, device=rtx)
+    default_payload = TUNING.config_payload(configuration.default)
+    configuration.space.validate(default_payload)
+    assert TUNING.lower(q, rtx, default_payload) == configuration.default
+    candidates = {config for _, config in TUNING.iterate(configuration)}
+    assert configuration.default in candidates
+    assert configuration.default.route_planner == "triton"
+    if effort == "off":
+        assert list(TUNING.iterate(configuration)) == [
+            (default_payload, configuration.default)
+        ]
