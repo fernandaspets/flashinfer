@@ -59,3 +59,25 @@ def test_sm121_low_sm_wo_projection_keeps_a16_preference():
         c.backend for _, c in TUNING.choices(replace(q, autotune_effort="audit"), gb10)
     }
     assert "mxfp8" in audit_backends
+
+
+def test_sm120_high_sm_audit_keeps_a16_and_low_sm_or_dynamic_boundaries():
+    rtx_hi = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    rtx_128 = DeviceIdentity("nvidia", (12, 0), 128, "SM120 128-SM Boundary")
+    rtx_lo = DeviceIdentity("nvidia", (12, 0), 84, "SM120 84-SM Low-SM")
+
+    q_dp4 = _query(groups=8, max_tokens=16)
+    # Audit effort on high-SM SM120 DP4 must keep a16_tc_gemv reachable.
+    audit_backends = {
+        c.backend
+        for _, c in TUNING.choices(replace(q_dp4, autotune_effort="audit"), rtx_hi)
+    }
+    assert {"mxfp8", "a16_tc_gemv"}.issubset(audit_backends)
+
+    # Exact sm_count=128 boundary prefers MXFP8; sm_count=84 (<128) keeps a16_tc_gemv.
+    assert TUNING.default_config(q_dp4, rtx_128).backend == "mxfp8"
+    assert TUNING.default_config(q_dp4, rtx_lo).backend == "a16_tc_gemv"
+
+    # dynamic_tokens=True stays on mxfp8 even at groups=2.
+    q_dyn = replace(_query(groups=2, max_tokens=8), dynamic_tokens=True)
+    assert TUNING.default_config(q_dyn, rtx_hi).backend == "mxfp8"

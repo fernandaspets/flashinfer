@@ -90,19 +90,24 @@ def _decode_wo_config(payload) -> WoProjectionConfig:
     return WoProjectionConfig(**data)
 
 
-def _is_sm121(device) -> bool:
+def _device_compute_capability(device) -> tuple[int, int] | None:
     if device is None:
-        return False
+        return None
     cap = getattr(device, "compute_capability", None)
     if cap is None:
         identity = getattr(device, "identity", None)
         cap = getattr(identity, "compute_capability", None)
-    return (
+    if (
         isinstance(cap, (tuple, list))
         and len(cap) == 2
         and all(type(v) is int and v >= 0 for v in cap)
-        and (cap[0], cap[1]) == (12, 1)
-    )
+    ):
+        return (cap[0], cap[1])
+    return None
+
+
+def _is_sm121(device) -> bool:
+    return _device_compute_capability(device) == (12, 1)
 
 
 def _device_sm_count(device) -> int:
@@ -795,7 +800,7 @@ def _prefer_mxfp8_over_a16(query, device) -> bool:
     MXFP8 TMA DenseGemm wins in both cold and hot L2 across M=1..32 and for
     groups >= 4 at M >= 16.
     """
-    if device is None or device.compute_capability != (12, 0) or device.sm_count < 128:
+    if _device_compute_capability(device) != (12, 0) or _device_sm_count(device) < 128:
         return False
     return query.groups >= 8 or (query.groups >= 4 and query.max_tokens >= 16)
 

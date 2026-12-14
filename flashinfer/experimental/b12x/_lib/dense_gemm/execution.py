@@ -62,6 +62,8 @@ from b12x._lib.dense_gemm.config import (
     logger,
 )
 from b12x._lib.dense_gemm.policy import (
+    _MXFP8_MULTI_M_SPLIT_K_MAX_ROWS,
+    _admits_mxfp8_multi_m_split_k,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
     _select_mxfp8_tile_k,
@@ -805,8 +807,21 @@ def dense_gemm(
                 and l == 1
                 and not swap_ab
             )
+            mxfp8_multi_m_split_k = _admits_mxfp8_multi_m_split_k(
+                is_mxfp8=mxfp8_autotune,
+                sm_count=sm_count,
+                tile_m=mma_tiler_mn[0],
+                tile_k=tile_k,
+                swap_ab=swap_ab,
+                batch=l,
+                non_split_ctas=non_split_ctas,
+                split_k_slices=_split_k_slices_override,
+                k=k,
+            )
             row_limit = (
-                128
+                _MXFP8_MULTI_M_SPLIT_K_MAX_ROWS
+                if mxfp8_multi_m_split_k
+                else 128
                 if m128_multi_m_split_k
                 else (mma_tiler_mn[0] if non_split_ctas < sm_count else 16)
                 if mxfp8_autotune
@@ -814,7 +829,10 @@ def dense_gemm(
             )
             if (
                 m > row_limit
-                or (not m128_multi_m_split_k and m > mma_tiler_mn[0])
+                or (
+                    not (m128_multi_m_split_k or mxfp8_multi_m_split_k)
+                    and m > mma_tiler_mn[0]
+                )
                 or l != 1
                 or swap_ab
             ):
@@ -823,7 +841,7 @@ def dense_gemm(
                     f"L=1, and an unswapped plan; got M={m}, L={l}, "
                     f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
                 )
-            if m128_multi_m_split_k:
+            if m128_multi_m_split_k or (mxfp8_multi_m_split_k and m > mma_tiler_mn[0]):
                 split_k_all_m = True
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
