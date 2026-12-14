@@ -24,7 +24,6 @@ DSV4 + GLM DECODE kernels are untouched and stay byte-identical.
 from __future__ import annotations
 
 import os
-from contextlib import suppress
 from dataclasses import replace
 
 import torch
@@ -48,6 +47,12 @@ _GLM_HEAD_DIM = 576
 _GLM_KV_GMEM_STRIDE = 656
 
 
+def _positive_int_or_none(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
 def resolve_active_sm_count(device) -> int | None:
     """Resolve effective active SM count across DetectedDevice, torch.device, or stubs."""
     if device is None:
@@ -55,22 +60,28 @@ def resolve_active_sm_count(device) -> int | None:
     if isinstance(device, torch.device):
         if device.type != "cuda" or not torch.cuda.is_available():
             return None
-        return int(get_active_sm_count(device))
+        return _positive_int_or_none(get_active_sm_count(device))
     identity = getattr(device, "identity", None)
     phys = (
-        int(identity.sm_count)
-        if identity is not None and getattr(identity, "sm_count", None) is not None
+        _positive_int_or_none(getattr(identity, "sm_count", None))
+        if identity is not None
         else None
     )
     ordinal = getattr(device, "ordinal", None)
     active: int | None = None
-    if ordinal is not None and torch.cuda.is_available():
-        active = int(get_active_sm_count(torch.device("cuda", int(ordinal))))
-    if phys is not None and active is not None and active > 0:
+    if (
+        isinstance(ordinal, int)
+        and not isinstance(ordinal, bool)
+        and torch.cuda.is_available()
+    ):
+        active = _positive_int_or_none(
+            get_active_sm_count(torch.device("cuda", ordinal))
+        )
+    if phys is not None and active is not None:
         return min(active, phys)
     if phys is not None:
         return phys
-    return active if active is not None and active > 0 else None
+    return active
 
 
 def _cache_block_stride_bytes(

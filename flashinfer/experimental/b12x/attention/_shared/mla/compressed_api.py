@@ -181,6 +181,9 @@ def compressed_sparse_mla_decode_forward(
     ``out``, when given, is the final O destination: the kernel/merge writes it
     directly (no workspace-to-caller copy). Must be a contiguous BF16
     [rows, heads, 512] tensor on q's device; anything else raises.
+
+    ``sm_count`` is only consulted on the prefill route; decode bakes its SM
+    budget into ``prepared`` during ``prepare_unified_decode_launch``.
     """
 
     if lse_scale not in ("base2", "natural"):

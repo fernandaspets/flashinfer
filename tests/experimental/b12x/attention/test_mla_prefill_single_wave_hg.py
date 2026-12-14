@@ -251,6 +251,13 @@ def test_dsv41_prepared_partition_mismatch_and_missing_max_total_q_fail_closed(
         )
         == 188
     )
+    for bad_sm in (0, -1, False, True):
+        assert (
+            prefill_mod.resolve_active_sm_count(
+                SimpleNamespace(identity=SimpleNamespace(sm_count=bad_sm), ordinal=None)
+            )
+            is None
+        )
     monkeypatch.setattr(prefill_mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(prefill_mod, "get_active_sm_count", lambda _dev: 96)
     assert prefill_mod.resolve_active_sm_count(SimpleNamespace(ordinal=0)) == 96
@@ -259,6 +266,21 @@ def test_dsv41_prepared_partition_mismatch_and_missing_max_total_q_fail_closed(
             SimpleNamespace(identity=SimpleNamespace(sm_count=188), ordinal=0)
         )
         == 96
+    )
+    # Non-positive / bool stub sm_count falls back to active green-context SM count instead of returning 0.
+    for bad_sm in (0, -4, False, True):
+        assert (
+            prefill_mod.resolve_active_sm_count(
+                SimpleNamespace(identity=SimpleNamespace(sm_count=bad_sm), ordinal=0)
+            )
+            == 96
+        )
+    monkeypatch.setattr(prefill_mod, "get_active_sm_count", lambda _dev: 0)
+    assert (
+        prefill_mod.resolve_active_sm_count(
+            SimpleNamespace(identity=SimpleNamespace(sm_count=0), ordinal=0)
+        )
+        is None
     )
 
     # compressed_api fails closed when prepared is supplied without workspace.max_total_q.

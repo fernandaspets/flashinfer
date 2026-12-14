@@ -432,7 +432,7 @@ def _make_mhc_tensors(
     return peer_xs, peer_addends, residual, prev_post, prev_comb, incoming, norm_weight
 
 
-@pytest.mark.parametrize("hidden", [4096, 5120])
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
 @pytest.mark.parametrize(
     "tokens", [1, 2, 4, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 4096]
 )
@@ -442,6 +442,8 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     hidden: int, tokens: int, world_size: int, has_addend: bool
 ):
     _sm120_required()
+    if hidden == 7168 and not (world_size == 4 and tokens == 512 and not has_addend):
+        pytest.skip("spot coverage for H=7168")
     if tokens > 256 and not (
         (hidden == 5120 and world_size == 4 and (not has_addend or tokens == 512))
         or (hidden == 7168 and world_size == 4 and tokens == 512 and not has_addend)
