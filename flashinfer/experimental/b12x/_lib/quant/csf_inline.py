@@ -27,11 +27,13 @@ from b12x._lib.quant.csf_blocks import CompactBlockStoragePlane
 
 
 COMPACT_1BIT_SLOT_BYTES = 256
+# Applies to the 256 B stage_compact_1bit* slot (512 B stage_compressed stays at 32).
 COMPACT_1BIT_MAX_STAGED_EXCEPTIONS = 56
 _COMPACT_1BIT_POS_OFFSET = 64
 _COMPACT_1BIT_VAL_OFFSET = 180
 _COMPACT_1BIT_POS_LANES = 29
 _COMPACT_1BIT_VAL_LANES = 15
+assert _COMPACT_1BIT_VAL_OFFSET + _COMPACT_1BIT_VAL_LANES * 4 <= COMPACT_1BIT_SLOT_BYTES
 
 
 @dsl_user_op
@@ -456,12 +458,7 @@ class CsfInlineReader:
                     (vo_u64 >> Uint64(32)).to(Uint32),
                 )
             if cutlass.const_expr(sync_warp_after):
-                if cutlass.const_expr(num_threads <= 32):
-                    if tid < Int32(32):
-                        cute.arch.sync_warp()
-                else:
-                    if tid < Int32(num_threads):
-                        cute.arch.sync_warp()
+                cute.arch.sync_warp()
 
     @cute.jit
     def load_lane_bases_packed(
@@ -504,7 +501,19 @@ class CsfInlineReader:
         *,
         row_stride: cutlass.Constexpr,
     ):
-        """Pack 2 gate + 2 up row bases for one lane into a single Uint32."""
+        """Pack 2 gate + 2 up row bases for one lane into a single Uint32.
+
+        Preconditions:
+        - Convergent full-warp entry (all 32 lanes participate in ``shuffle_sync``).
+        - Lane 0 holds the warp's minimum 4-byte-aligned row offset ``warp_base = r0``,
+          and every lane's ``r0`` and ``r0 + row_stride`` fall inside
+          ``[warp_base, warp_base + 2 * row_stride)``.
+        - ``row_stride > 0``, ``(2 * row_stride) % 4 == 0``, and
+          ``(2 * row_stride) // 4 <= 16`` (so gate + up words fit in 32 lanes).
+        """
+        assert (
+            row_stride > 0 and (2 * row_stride) % 4 == 0 and (2 * row_stride) // 4 <= 16
+        ), f"unsupported row_stride={row_stride} for warp-coalesced pair base load"
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         row_base = row_group * Int32(128)
         nr = cutlass.min(Int32(128), Int32(self.plane.storage.rows) - row_base)
@@ -816,7 +825,13 @@ class CsfInlineReader:
         warp_row_lo=None,
         warp_rows: cutlass.Constexpr = None,
     ):
-        """Patch register-held scale words with staged (<=56) and overflow (>56) exceptions."""
+        """Patch register-held scale words with staged (<=56) and overflow (>56) exceptions.
+
+        When ``compact_patch=True`` it intentionally takes precedence over ``warp_rows``
+        to keep ``icache_v2`` / ``p2_compact_patch`` I-cache footprints small. When
+        ``warp_rows`` is set (and ``not compact_patch``), ``warp_row_lo`` must be a
+        warp-uniform multiple of ``warp_rows``.
+        """
         _validate_warp_band(warp_row_lo is not None, warp_rows)
         use_branchless = (
             self.branchless
@@ -1267,7 +1282,13 @@ class CsfInlineReader:
         warp_row_lo=None,
         warp_rows: cutlass.Constexpr = None,
     ):
-        """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync."""
+        """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync.
+
+        ``compact_patch=True`` takes precedence over ``warp_rows``; when the warp-ballot
+        path is active (``warp_rows is not None and not compact_patch``), ``warp_row_lo``
+        must be a warp-uniform multiple of ``warp_rows`` in full group-row coordinates
+        (i.e. including ``half_offset``).
+        """
         assert (
             self.plane.destination in (2, 3)
             and self.plane.storage.bits == 1
@@ -1495,7 +1516,13 @@ class CsfInlineReader:
         warp_row_lo=None,
         warp_rows: cutlass.Constexpr = None,
     ):
-        """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8)."""
+        """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8).
+
+        ``compact_patch=True`` takes precedence over ``warp_rows``; when the warp-ballot
+        path is active (``warp_rows is not None and not compact_patch``), ``warp_row_lo``
+        must be a warp-uniform multiple of ``warp_rows`` in full group-row coordinates
+        (i.e. including ``half_offset``).
+        """
         assert (
             self.plane.destination in (2, 3)
             and self.plane.storage.bits == 1
