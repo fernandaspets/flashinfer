@@ -51,7 +51,7 @@ from .test_cute_migration_moe_standard_corpus import (
 _LIMIT = 10.0
 
 # (n, expected route) for DeepSeek-V4-style hidden 5120 / top-6 / 384 experts.
-# n % 128 == 64 and SiLU n >= 1024 (n % 128 == 0) shards take the compact micro
+# n % 128 == 64 and SiLU n > 1024 (n % 128 == 0) shards take the compact micro
 # kernel, which clamps on its own.
 _WIDTHS = [
     (352, "tiny"),  # GLM 2048/TP6-style tail shard (n % 128 == 96)
@@ -174,7 +174,7 @@ def test_heuristic_keeps_limited_queries_on_tiny_decode(monkeypatch, n):
 _MODEL_SHARDS = [
     pytest.param(5120, 768, 384, "tiny", id="dsv41-tp3"),
     pytest.param(5120, 576, 384, "compact", id="dsv41-tp4"),
-    pytest.param(4096, 1024, 256, "compact", id="dsv4-tp2"),
+    pytest.param(4096, 1024, 256, "tiny", id="dsv4-tp2"),
     pytest.param(4096, 512, 256, "tiny", id="dsv4-tp4"),
 ]
 
@@ -483,9 +483,9 @@ _SHAPES = [
     pytest.param(4, 512, 352, 2, id="k512-n352-tail"),
     pytest.param(8, 5120, 768, 6, id="k5120-n768-top6"),
     # DeepSeek-V4-Flash (hidden 4096, moe_intermediate 2048, 256 experts,
-    # top-6, swiglu_limit 10) TP4 shard (n=512 uses tiny decode; TP2 n=1024
-    # uses N64-repacked compact micro and is tested below).
+    # top-6, swiglu_limit 10) tensor-parallel shards: TP4 and TP2.
     pytest.param(256, 4096, 512, 6, id="dsv4-tp4-k4096-n512-e256-top6"),
+    pytest.param(256, 4096, 1024, 6, id="dsv4-tp2-k4096-n1024-e256-top6"),
 ]
 
 # Gate/up RMS well above the limit: the clamp changes most activations.
@@ -635,13 +635,13 @@ def _spy_compact_launches(monkeypatch):
     "experts,k,n,topk,label",
     [
         pytest.param(384, 5120, 576, 6, "dsv41-tp4", id="dsv41-tp4"),
-        pytest.param(256, 4096, 1024, 6, "dsv4-tp2", id="dsv4-tp2"),
+        pytest.param(384, 5120, 1152, 6, "dsv41-tp2", id="dsv41-tp2"),
     ],
 )
 def test_dsv41_tp4_shard_uses_clamping_compact_micro(
     monkeypatch, m, experts, k, n, topk, label
 ):
-    """Compact-micro shards (n % 128 == 64 and wide SiLU n >= 1024) select compact micro and clamp."""
+    """Compact-micro shards (n % 128 == 64 and wide SiLU n > 1024) select compact micro and clamp."""
     device = require_b12x()
     weights = _make_weights(device, seed=431, experts=experts, k=k, n=n)
     make = dict(experts=experts, k=k, topk=topk, projection_rms=_CLAMPING_RMS)

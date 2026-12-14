@@ -4047,15 +4047,40 @@ def _uses_w4a8_n64_repack(n: int, activation: str) -> bool:
     """True when fp4_e8m0_k32 gated MoE weights use the N64-repacked layout.
 
     Covers both N64-tail intermediates (n % 128 == 64, e.g. TP4 I=576, any
-    gated activation) and EP4-width SiLU intermediates (n >= 1024 and
-    n % 128 == 0, e.g. EP4 I=2304, n64_tail=False), unlocking CSF destination=3,
-    W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2, and inline CSF
-    on dynamic M64/M128 without altering SITU/SwiGLU-OAI/GEGLU layouts.
+    gated activation) and EP4-width SiLU intermediates (n > 1024 and
+    n % 128 == 0, e.g. EP2 I=1152 / EP4 I=2304, n64_tail=False), unlocking CSF
+    destination=3, W4A8CompactCoalesced, 3-stage N128 Phase 1, TMA K64 Phase 2,
+    and inline CSF on dynamic M64/M128 while preserving I=1024 (including SM121
+    DSV4 TP2 fused-M32 defaults) and SITU/SwiGLU-OAI/GEGLU layouts.
     """
     n = int(n)
     if n % 128 == 64:
         return is_gated_moe_activation(activation)
-    return n >= 1024 and n % 128 == 0 and activation == "silu"
+    return n > 1024 and n % 128 == 0 and activation == "silu"
+
+
+def _ep4_compact_micro_exceeds_cap(
+    query: MoeDecodeQuery,
+    capability: tuple[int, int] | None,
+) -> bool:
+    """True when an SM120 wide-N EP4 compact query exceeds coalesced micro caps.
+
+    Shared between ``_w4a8_mx_micro_preferred`` and ``_tuning`` efficiency pruning
+    so no-tune heuristics and autotune pruning stay locked together across both
+    token and routed-pair caps.
+    """
+    if capability != (12, 0):
+        return False
+    if not (query.intermediate_size > 1024 and query.intermediate_size % 128 == 0):
+        return False
+    from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        _COALESCED_MAX_PAIRS,
+        _COALESCED_MAX_TOKENS,
+    )
+
+    ep_local_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
+    max_tokens = min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
+    return query.num_tokens > max_tokens or query.routed_rows > _COALESCED_MAX_PAIRS
 
 
 def _w4a8_mx_micro_supported(
@@ -4159,19 +4184,20 @@ def _w4a8_mx_micro_preferred(
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             _COALESCED_MAX_PAIRS,
-            _COALESCED_MAX_TOKENS,
         )
 
-        ep4_wide = (
-            query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
-        )
-        ep_local_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
-        max_tokens = (
-            min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
-            if (ep4_wide and capability == (12, 0))
-            else compact_max_tokens
-        )
-        if query.num_tokens > max_tokens or query.routed_rows > _COALESCED_MAX_PAIRS:
+        if (
+            _ep4_compact_micro_exceeds_cap(query, capability)
+            or (
+                query.num_tokens > compact_max_tokens
+                and not (
+                    capability == (12, 0)
+                    and query.intermediate_size > 1024
+                    and query.intermediate_size % 128 == 0
+                )
+            )
+            or query.routed_rows > _COALESCED_MAX_PAIRS
+        ):
             # No-tune heuristic: coalesced compact decode stays on the micro
             # kernel through 64 tokens (TP4) / min(32 * ep_local_w, 170) tokens
             # (EP4 wide-N on SM120, capping dense W=1 at 32 to avoid skewed
@@ -4490,11 +4516,11 @@ def _heuristic_moe_decode_config(
             # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
             # expert occupancy reaches >= 16 routed rows/expert for both BF16
             # and pre-quantized MXFP8 inputs. On SM120 EP4-width SiLU
-            # (I >= 1024, I % 128 == 0), promote dynamic fallback directly to
+            # (I > 1024, I % 128 == 0), promote dynamic fallback directly to
             # M64 (M128 above 64 * E routed rows) so wide intermediates skip
             # the slower M16 tile floor.
             ep4_compact = (
-                query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+                query.intermediate_size > 1024 and query.intermediate_size % 128 == 0
             )
             if (
                 sm121_w4a8_mx_m128_eligible
@@ -4550,6 +4576,9 @@ def _heuristic_moe_decode_config(
                         and query.hidden_size % 256 == 0
                         and query.source_format == "fp4_e8m0_k32"
                         and query.activation == SITU
+                        and query.output_layout == "token"
+                        and query.controls.get("dynamic_tile_mn") is None
+                        and query.controls.get("dynamic_work_source") != "ready_queue"
                         and not query.csf_inline_scales
                         and (
                             query.deterministic_output
@@ -10388,7 +10417,7 @@ def _validate_workspace(
     if (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
-        and plan.execution.reduction == OutputReduction.ROUTE_BUFFER_TOPK_SUM
+        and _uses_w4a8_n64_repack(plan.n, plan.activation)
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             micro_scratch_nbytes,
@@ -18474,6 +18503,7 @@ def b12x_moe_fp4(
                 if prequantized_input
                 else binding.prequant_a_scales
             ),
+            n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
         )
         return scatter_output
 

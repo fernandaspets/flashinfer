@@ -758,17 +758,7 @@ def _compact_n64_w4a8_query(query):
 
 def _compact_w4a8_query(query):
     """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
-    from ._impl import _tiny_decode_swiglu_supported
-
-    return (
-        _compact_n64_w4a8_query(query)
-        and query.activation == "silu"
-        and _tiny_decode_swiglu_supported(
-            swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
-            swiglu_alpha=query.swiglu_alpha,
-            swiglu_beta=query.swiglu_beta,
-        )
-    )
+    return _compact_n64_w4a8_query(query) and query.activation == "silu"
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -1353,7 +1343,7 @@ def _csf_default_config(query, config, device):
     )
     if _compact_w4a8_query(query):
         ep4_compact = (
-            query.intermediate_size >= 1024 and query.intermediate_size % 128 == 0
+            query.intermediate_size > 1024 and query.intermediate_size % 128 == 0
         )
         if ep4_compact and device.compute_capability == (12, 0):
             ep_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
@@ -1880,17 +1870,14 @@ def _tuning_parameters(query, device):
             return elements <= device.sm_count * 128 * 8
         return True
 
-    from b12x.moe._shared.kernels.w4a8_compact_micro import (
-        _COALESCED_MAX_PAIRS,
-        _COALESCED_MAX_TOKENS,
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _ep4_compact_micro_exceeds_cap,
     )
 
-    ep_local_w = max(1, int(getattr(launch_query, "ep_local_world_size", 1)))
-    ep4_micro_token_cap = min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     if (
         device is not None
@@ -1958,7 +1945,7 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
-            # On SM120 wide-intermediate EP4 (N >= 1024, e.g. 2304), dense
+            # On SM120 wide-intermediate EP4 (N > 1024, e.g. 1152/2304), dense
             # micro (tile_m=8) regresses skewed routing at M > 32 because hot
             # experts re-read weights per 8-token tile. On rank-local EP
             # (ep_local_world_size = W > 1, ~(W-1)/W routes masked to -1),
@@ -1967,15 +1954,8 @@ def _tuning_parameters(query, device):
             # <= _COALESCED_MAX_PAIRS routed rows.
             lambda p: not (
                 compact_micro
-                and device.compute_capability == (12, 0)
-                and launch_query.intermediate_size >= 1024
-                and launch_query.intermediate_size % 128 == 0
-                and (
-                    launch_query.num_tokens > ep4_micro_token_cap
-                    or (
-                        ep_local_w > 1
-                        and launch_query.routed_rows > _COALESCED_MAX_PAIRS
-                    )
+                and _ep4_compact_micro_exceeds_cap(
+                    launch_query, device.compute_capability
                 )
                 and p["backend"] == "micro"
             ),

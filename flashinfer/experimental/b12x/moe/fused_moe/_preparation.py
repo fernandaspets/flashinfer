@@ -1349,6 +1349,7 @@ def _compact_launches(plan, caps):
             plan.decode_config.micro_fc1_max_copy_groups,
             plan.decode_config.compact_fuse_input_quantization,
             plan.decode_config.micro_fc1_pipeline_stages,
+            n64_repacked=_impl._uses_w4a8_n64_repack(plan.n, plan.activation),
         )
         for dtype in (torch.int32, torch.int64)
     }

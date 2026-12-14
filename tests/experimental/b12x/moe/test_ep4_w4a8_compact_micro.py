@@ -73,8 +73,10 @@ def _ep4_query(
 def test_uses_w4a8_n64_repack_predicate():
     assert _uses_w4a8_n64_repack(576, "silu")
     assert _uses_w4a8_n64_repack(576, "situ")
+    assert _uses_w4a8_n64_repack(1152, "silu")
+    assert _uses_w4a8_n64_repack(2048, "silu")
     assert _uses_w4a8_n64_repack(2304, "silu")
-    assert _uses_w4a8_n64_repack(1024, "silu")
+    assert not _uses_w4a8_n64_repack(1024, "silu")
     assert not _uses_w4a8_n64_repack(2304, "situ")
     assert not _uses_w4a8_n64_repack(2304, "geglu")
     assert not _uses_w4a8_n64_repack(768, "silu")
@@ -159,6 +161,31 @@ def test_ep4_situ_dynamic_tile_m_128_floor():
     cfg = _heuristic_moe_decode_config(_ep4_query(num_tokens=8, activation="situ"), rtx)
     assert cfg.backend == "dynamic"
     assert cfg.dynamic_tile_m == 128
+
+
+def test_ep4_situ_m128_promotion_respects_output_layout_and_controls():
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    base = _ep4_query(num_tokens=8, activation="situ")
+
+    cfg_routes = _heuristic_moe_decode_config(
+        replace(base, output_layout="routes"), rtx
+    )
+    assert cfg_routes.backend == "dynamic"
+    assert cfg_routes.dynamic_tile_m != 128
+
+    cfg_ready_queue = _heuristic_moe_decode_config(
+        replace(base, controls=FrozenMapping({"dynamic_work_source": "ready_queue"})),
+        rtx,
+    )
+    assert cfg_ready_queue.backend == "dynamic"
+    assert cfg_ready_queue.dynamic_tile_m != 128
+
+    cfg_explicit_tile = _heuristic_moe_decode_config(
+        replace(base, controls=FrozenMapping({"dynamic_tile_mn": (32, 128)})),
+        rtx,
+    )
+    assert cfg_explicit_tile.backend == "dynamic"
+    assert cfg_explicit_tile.dynamic_tile_m != 128
 
 
 def test_execution_capacity_validates_ep_local_world_size():
@@ -262,19 +289,19 @@ def test_sm120_prequantized_csf_prefill_m4096_eligible_and_off_effort(
     ]
 
 
-@pytest.mark.parametrize("intermediate_size", (1024, 2304))
+@pytest.mark.parametrize("intermediate_size", (1152, 2304))
 def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size):
     """SM120 coalesced compact micro with wide N, csf_inline_scales=True, and default PDL compiles and matches native dense scales."""
     import torch
 
-    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
     from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.w4a8_compact_micro import w4a8_compact_pdl_enabled
     from b12x.moe.fused_moe._csf_preparation import prepare_online_csf_weights
     from b12x.preparation import PreparationSession, PreparedCall, detect_device
     from tests.experimental.b12x.conftest import require_b12x
 
     device = require_b12x()
-    assert sm120_consumer_pdl_enabled(device, default=True)
+    assert w4a8_compact_pdl_enabled(device)
 
     h, n, e, topk, tokens = 2048, intermediate_size, 8, 4, 32
     g = torch.Generator(device=device).manual_seed(41 + n)
@@ -408,3 +435,171 @@ def test_ep4_wide_n_compact_micro_csf_inline_pdl_sm120_parity(intermediate_size)
     assert torch.isfinite(outputs["csf_inl"]).all()
     assert torch.count_nonzero(outputs["csf_inl"]) > 0
     assert torch.equal(outputs["csf_inl"], outputs["native"])
+
+
+def test_ep4_local_world_size_route_divisor_masked_routes_sm120_parity():
+    """SM120 GPU parity for ep_local_world_size=4 (route_divisor=4) with masked -1 routes across external CSF, inline CSF, and native dense scales."""
+    import torch
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._csf_preparation import prepare_online_csf_weights
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+
+    h, n, e, topk, tokens = 2048, 2304, 16, 6, 48
+    g = torch.Generator(device=device).manual_seed(4994)
+    w13 = torch.randint(
+        0, 256, (e, 2 * n, h // 2), generator=g, device=device, dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (e, h, n // 2), generator=g, device=device, dtype=torch.uint8
+    )
+
+    def _make_scales(shape):
+        base = torch.randint(
+            120, 125, shape[:-1] + (1,), generator=g, device=device, dtype=torch.int32
+        )
+        off = torch.randint(0, 2, shape, generator=g, device=device, dtype=torch.int32)
+        sc = (base + off).to(torch.uint8)
+        mask = torch.rand(shape, generator=g, device=device) < 0.04
+        wild = torch.randint(
+            110, 117, shape, generator=g, device=device, dtype=torch.uint8
+        )
+        return torch.where(mask, wild, sc)
+
+    w13_s = _make_scales((e, 2 * n, h // 32))
+    w2_s = _make_scales((e, h, n // 32))
+    one = torch.ones(e, device=device, dtype=torch.float32)
+
+    wplan = moe.plan_weights(
+        source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=None
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=n),
+    )
+    nat = moe.prepare_weights(
+        plan=wplan,
+        weights=moe.PackedWeights(
+            w13=w13.clone(),
+            w2=w2.clone(),
+            w13_block_scales=w13_s.clone(),
+            w2_block_scales=w2_s.clone(),
+            w13_global_scales=one.clone(),
+            w2_global_scales=one.clone(),
+        ),
+    )
+    scratch_scales = (
+        torch.empty_like(nat._impl.w1_blockscale).view(torch.uint8),
+        torch.empty_like(nat._impl.w2_blockscale).view(torch.uint8),
+    )
+    csf = prepare_online_csf_weights(
+        wplan,
+        moe.PackedWeights(
+            w13=w13.clone(),
+            w2=w2.clone(),
+            w13_block_scales=w13_s.clone(),
+            w2_block_scales=w2_s.clone(),
+            w13_global_scales=one.clone(),
+            w2_global_scales=one.clone(),
+        ),
+        scratch_scales,
+    )
+
+    x = torch.randn((tokens, h), generator=g, dtype=torch.bfloat16, device=device) * 0.1
+    logits = torch.randn(
+        (tokens, e * 4), generator=g, dtype=torch.float32, device=device
+    )
+    vals, global_ids = torch.topk(logits, topk, dim=-1)
+    weights = torch.softmax(vals, dim=-1).to(torch.float32)
+    # Only experts in [0, e) belong to this EP4 rank; remote routes are masked to -1.
+    ids = torch.where(global_ids < e, global_ids, torch.full_like(global_ids, -1)).to(
+        torch.int32
+    )
+    assert (ids == -1).any()
+    assert (ids >= 0).any()
+
+    dev_id = detect_device(device).identity
+    outputs = {}
+    for kind, owner, inline in (
+        ("native", nat, False),
+        ("csf_ext_div4", csf, False),
+        ("csf_inl_div4", csf, True),
+    ):
+        plan = moe.plan_execution(
+            experts=owner,
+            capacity=moe.ExecutionCapacity(
+                max_tokens=tokens, top_k=topk, ep_local_world_size=4
+            ),
+            invocation={"fast_math": False},
+            routing=moe.RoutingSpec(deterministic_output=True),
+        )
+        base_cfg = plan.contract.default_config(plan.query, dev_id)
+        cfg = replace(
+            base_cfg,
+            backend="micro",
+            micro_fc1_tile_n=128,
+            dynamic_tile_m=None,
+            dynamic_route_mode=None,
+            csf_inline_scales=inline,
+        )
+        plan = replace(plan, override=cfg)
+
+        def prepare_call(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            b = state.bind(
+                a=x,
+                topk_ids=ids,
+                topk_weights=weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=4
+        ) as sess:
+            sess.prepare(
+                (plan.request(name=f"ep4-div4-{kind}", prepare_call=prepare_call),)
+            )
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in plan.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            binding = moe.bind(
+                plan,
+                a=x,
+                topk_ids=ids,
+                topk_weights=weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            if kind != "native":
+                for buf in scratch_scales:
+                    buf.fill_(0x7F)
+            moe.run(binding=binding)
+            torch.cuda.synchronize()
+            outputs[kind] = out.clone()
+
+    assert torch.isfinite(outputs["csf_ext_div4"]).all()
+    assert torch.isfinite(outputs["csf_inl_div4"]).all()
+    assert torch.count_nonzero(outputs["native"]) > 0
+    # Tokens with all routes masked to -1 must produce exact zeros.
+    fully_masked = (ids == -1).all(dim=-1)
+    if fully_masked.any():
+        for kind in outputs:
+            assert torch.equal(
+                outputs[kind][fully_masked],
+                torch.zeros_like(outputs[kind][fully_masked]),
+            )
+    assert torch.equal(outputs["csf_ext_div4"], outputs["native"])
+    assert torch.equal(outputs["csf_inl_div4"], outputs["native"])

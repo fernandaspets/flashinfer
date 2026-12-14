@@ -730,6 +730,9 @@ class _Pair:
                 cur_slot = Int32(by)
                 task = Int32(block_id)
                 if task < Int32(self.first.tasks):
+                    # No sync_threads() needed across iterations: decode() uses
+                    # warp-private 512B SMEM slices with same-lane overwrite order
+                    # and intra-warp sync_warp().
                     while cur_slot < total_active:
                         expert = ballot_smem[cur_slot]
                         self.first.decode(first, expert, task, Int32(tid), shared)
