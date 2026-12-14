@@ -112,7 +112,7 @@ def test_wave323_sm120_defaults_and_zero_env_sprawl() -> None:
     # Compile-spec version bump & SMEM prequant support bounds.
     impl_src = inspect.getsource(impl)
     dynamic_ver_match = re.search(r'"integration\.tp_moe\.dynamic",\s*(\d+),', impl_src)
-    assert dynamic_ver_match is not None and int(dynamic_ver_match.group(1)) >= 40
+    assert dynamic_ver_match is not None and int(dynamic_ver_match.group(1)) == 40
     from b12x.moe._shared.kernels.dynamic.kernel import (
         _compute_dynamic_frontend_clusters,
     )

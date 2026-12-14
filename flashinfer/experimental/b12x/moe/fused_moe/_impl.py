@@ -1090,6 +1090,9 @@ class TPMoEScratchPlan:
     )
     _exl3_roofline_launches: object | None = field(default=None, repr=False)
     _prewarmed_route_pack_launches: object | None = field(default=None, repr=False)
+    _live_tokens_static_eligibility: tuple[bool, str, bool, bool] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def full_rotation(self) -> bool:
@@ -1179,6 +1182,15 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "a_scales requires a prequantized_input TP MoE scratch plan"
                 )
+            from torch._subclasses.fake_tensor import FakeTensor
+            from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+            check_ptrs = (
+                not torch.compiler.is_compiling()
+                and get_proxy_mode() is None
+                and not isinstance(a, FakeTensor)
+                and not isinstance(a_scales, FakeTensor)
+            )
             a_strided_ok = (
                 a.ndim == 2
                 and a.stride(1) == 1
@@ -1188,7 +1200,7 @@ class TPMoEScratchPlan:
             if (
                 a.dtype != torch.float8_e4m3fn
                 or not (a.is_contiguous() or a_strided_ok)
-                or a.data_ptr() % 16
+                or (check_ptrs and a.data_ptr() % 16)
             ):
                 raise ValueError(
                     "prequantized MoE input a must be 16B-aligned float8_e4m3fn "
@@ -1215,8 +1227,10 @@ class TPMoEScratchPlan:
                 a_scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
                 or a_scales.device != a.device
                 or not (a_scales.is_contiguous() or scales_strided_ok)
-                or a_scales.data_ptr() % 4
-                or (a_scales.is_contiguous() and a_scales.data_ptr() % 16)
+                or (check_ptrs and a_scales.data_ptr() % 4)
+                or (
+                    check_ptrs and a_scales.is_contiguous() and a_scales.data_ptr() % 16
+                )
                 or tuple(a_scales.shape)
                 not in (
                     (int(a.shape[0]), int(a.shape[1]) // 32),
@@ -1240,6 +1254,9 @@ class TPMoEScratchPlan:
         elif self.caps.prequantized_input:
             raise ValueError("prequantized_input TP MoE scratch plan requires a_scales")
         if live_tokens is not None:
+            # live_tokens intentionally requires only 4-byte int32 alignment
+            # (matching CuTe assumed_align=4 and Triton do_not_specialize_on_alignment)
+            # so callers may pass 1-element slices out of metadata slabs.
             if (
                 not isinstance(live_tokens, torch.Tensor)
                 or live_tokens.dtype != torch.int32
@@ -1250,14 +1267,24 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "live_tokens must be a contiguous 1-element int32 tensor on the input device"
                 )
-            from ._preparation import _plan_supports_live_tokens
+            from ._preparation import (
+                _plan_static_live_tokens_eligibility,
+                _plan_supports_live_tokens,
+            )
 
+            static_elig = self._live_tokens_static_eligibility
+            if static_elig is None:
+                static_elig = _plan_static_live_tokens_eligibility(
+                    self.launch_plan, self.caps
+                )
+                object.__setattr__(self, "_live_tokens_static_eligibility", static_elig)
             supported, reason = _plan_supports_live_tokens(
                 self.launch_plan,
                 self.caps,
                 experts=experts,
                 pre_phase2_event=pre_phase2_event,
                 pre_phase2_stream=pre_phase2_stream,
+                _static=static_elig,
             )
             if not supported:
                 raise ValueError(reason)
@@ -2522,7 +2549,10 @@ def _prequant_route_init_zero_kernel(
         tl.store(barrier_epoch, 0)
 
 
-@triton.jit(do_not_specialize=["max_tokens", "row_i64s"])
+@triton.jit(
+    do_not_specialize=["max_tokens", "row_i64s"],
+    do_not_specialize_on_alignment=["scatter_i64", "live_tokens_ptr"],
+)
 def _prequant_zero_scatter_live_kernel(
     scatter_i64,
     live_tokens_ptr,
@@ -2545,7 +2575,36 @@ def _prequant_zero_scatter_live_kernel(
         base += stride
 
 
-@triton.jit(do_not_specialize=["live_routes", "has_live_tokens", "max_tokens"])
+@triton.jit(
+    do_not_specialize=["max_tokens", "row_i32s"],
+    do_not_specialize_on_alignment=["scatter_i32", "live_tokens_ptr"],
+)
+def _prequant_zero_scatter_live_i32_kernel(
+    scatter_i32,
+    live_tokens_ptr,
+    max_tokens,
+    row_i32s,
+    BLOCK_I32: tl.constexpr,
+):
+    """Zero 4B-aligned scatter_output[0 : clamp(live_tokens[0], 0, max_tokens)] in 4B chunks."""
+    n_live = tl.load(live_tokens_ptr).to(tl.int32)
+    n_live = tl.minimum(tl.maximum(n_live, 0), max_tokens)
+    active_i32s = n_live * row_i32s
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    stride = nprogs * BLOCK_I32
+    base = pid * BLOCK_I32
+    z = tl.zeros((BLOCK_I32,), dtype=tl.int32)
+    while base < active_i32s:
+        offs = base + tl.arange(0, BLOCK_I32)
+        tl.store(scatter_i32 + offs, z, mask=offs < active_i32s)
+        base += stride
+
+
+@triton.jit(
+    do_not_specialize=["live_routes", "has_live_tokens", "max_tokens"],
+    do_not_specialize_on_alignment=["live_tokens_ptr"],
+)
 def _prequant_route_hist_kernel(
     topk_ids,
     row_counts,
@@ -2597,7 +2656,8 @@ def _prequant_route_prefix_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["live_routes", "gate_tile_cnt", "has_live_tokens", "max_tokens"]
+    do_not_specialize=["live_routes", "gate_tile_cnt", "has_live_tokens", "max_tokens"],
+    do_not_specialize_on_alignment=["live_tokens_ptr"],
 )
 def _prequant_route_scatter_kernel(
     topk_ids,
@@ -4610,10 +4670,10 @@ def _heuristic_moe_decode_config(
                 # Prequantized MXFP8 input on SM120 wide-intermediate EP4
                 # saturates M128 once both per-expert density (32 * E) and an
                 # intermediate-size-dependent routed-row floor are met:
-                # 2048 for I >= 1536 and 3072 for I == 1024. Non-prequantized
+                # 2048 for I >= 1536, keeping I < 1536 at 4096. Non-prequantized
                 # BF16 inputs keep the > 64 * E crossover.
                 if query.prequantized_input:
-                    m128_floor = 2048 if query.intermediate_size >= 1536 else 3072
+                    m128_floor = 2048 if query.intermediate_size >= 1536 else 4096
                     dynamic_tile_m = (
                         128
                         if query.routed_rows >= max(32 * query.num_experts, m128_floor)
@@ -15734,6 +15794,40 @@ def _launch_dynamic_flat(
         quant_mode=quant_mode,
         activation=activation,
     )
+    internal_fast_route = _is_internal_prequant_fast_route(
+        is_w4a8=_is_w4a8_quant_mode(quant_mode),
+        prequantized_input=bool(prequantized_input),
+        external_route_plan=bool(external_route_plan),
+        w4a8_repacked=bool(w4a8_repacked),
+        w4a8_n64_repacked=bool(w4a8_n64_repacked),
+        materialize_intermediate=bool(materialize_intermediate),
+        mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
+        direct_routing=bool(direct_routing),
+        w4a8_trellis=bool(w4a8_trellis),
+        split_phase_launch=int(split_phase_launch),
+    )
+    full_route_plan = bool(
+        external_route_plan
+        and prequantized_input
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+    )
+    if live_tokens is not None:
+        if not external_route_plan and not internal_fast_route:
+            raise ValueError(
+                "live_tokens with route_planner='internal' requires internal_prequant_fast_route"
+            )
+        if external_route_plan and not prequantized_input:
+            raise ValueError(
+                "live_tokens with route_planner='triton' requires prequantized_input"
+            )
+        if external_route_plan and prequantized_input and not full_route_plan:
+            raise ValueError(
+                "live_tokens with route_planner='triton' requires a full "
+                "split-materialized route plan (tile_m in {16, 64, 128})"
+            )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -15780,18 +15874,6 @@ def _launch_dynamic_flat(
         split_phase_launch=split_phase_launch,
         skip_zero_scatter=bool(skip_zero_scatter),
     )
-    internal_fast_route = _is_internal_prequant_fast_route(
-        is_w4a8=_is_w4a8_quant_mode(quant_mode),
-        prequantized_input=bool(prequantized_input),
-        external_route_plan=bool(external_route_plan),
-        w4a8_repacked=bool(w4a8_repacked),
-        w4a8_n64_repacked=bool(w4a8_n64_repacked),
-        materialize_intermediate=bool(materialize_intermediate),
-        mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
-        direct_routing=bool(direct_routing),
-        w4a8_trellis=bool(w4a8_trellis),
-        split_phase_launch=int(split_phase_launch),
-    )
     if (
         volatile_launch_state
         and not external_route_plan
@@ -15805,24 +15887,9 @@ def _launch_dynamic_flat(
             task_head,
         )
 
-    if live_tokens is not None and not external_route_plan and not internal_fast_route:
-        raise ValueError(
-            "live_tokens with route_planner='internal' requires internal_prequant_fast_route"
-        )
     if external_route_plan and split_phase_launch != 2:
         block_e = 1 << (int(E) - 1).bit_length()
         if prequantized_input:
-            full_route_plan = bool(
-                materialize_intermediate
-                and selected_tile_m in {16, 64, 128}
-                and not direct_routing
-                and not w4a8_trellis
-            )
-            if live_tokens is not None and not full_route_plan:
-                raise ValueError(
-                    "live_tokens with route_planner='triton' requires a full "
-                    "split-materialized route plan (tile_m in {16, 64, 128})"
-                )
             zero_output = bool(
                 full_route_plan
                 and not raw_routes
@@ -15832,33 +15899,65 @@ def _launch_dynamic_flat(
             live_ptr = live_tokens if live_tokens is not None else row_counts
             has_live_flag = 1 if live_tokens is not None else 0
             if zero_output:
-                if (
-                    live_tokens is not None
-                    and scatter_output.is_contiguous()
-                    and (int(k) * scatter_output.element_size()) % 8 == 0
-                    and scatter_output.data_ptr() % 16 == 0
-                ):
-                    row_i64s = (int(k) * scatter_output.element_size()) // 8
-                    scatter_i64 = (
-                        scatter_output[:scatter_rows]
-                        .view(torch.uint8)
-                        .view(-1)
-                        .view(torch.int64)
-                    )
-                    zero_grid = min(
-                        512,
-                        max(1, (scatter_rows * row_i64s + 1023) // 1024),
-                    )
-                    launch_triton(
-                        _prequant_zero_scatter_live_kernel,
-                        (zero_grid,),
-                        scatter_i64,
-                        live_tokens,
-                        scatter_rows,
-                        row_i64s,
-                        BLOCK_I64=1024,
-                        num_warps=4,
-                    )
+                if live_tokens is not None:
+                    row_bytes = int(k) * scatter_output.element_size()
+                    if (
+                        scatter_output.is_contiguous()
+                        and row_bytes % 8 == 0
+                        and scatter_output.data_ptr() % 8 == 0
+                    ):
+                        row_i64s = row_bytes // 8
+                        scatter_i64 = (
+                            scatter_output[:scatter_rows]
+                            .view(torch.uint8)
+                            .view(-1)
+                            .view(torch.int64)
+                        )
+                        zero_grid = min(
+                            512,
+                            max(1, (scatter_rows * row_i64s + 1023) // 1024),
+                        )
+                        launch_triton(
+                            _prequant_zero_scatter_live_kernel,
+                            (zero_grid,),
+                            scatter_i64,
+                            live_tokens,
+                            scatter_rows,
+                            row_i64s,
+                            BLOCK_I64=1024,
+                            num_warps=4,
+                        )
+                    elif (
+                        scatter_output.is_contiguous()
+                        and row_bytes % 4 == 0
+                        and scatter_output.data_ptr() % 4 == 0
+                    ):
+                        row_i32s = row_bytes // 4
+                        scatter_i32 = (
+                            scatter_output[:scatter_rows]
+                            .view(torch.uint8)
+                            .view(-1)
+                            .view(torch.int32)
+                        )
+                        zero_grid = min(
+                            512,
+                            max(1, (scatter_rows * row_i32s + 1023) // 1024),
+                        )
+                        launch_triton(
+                            _prequant_zero_scatter_live_i32_kernel,
+                            (zero_grid,),
+                            scatter_i32,
+                            live_tokens,
+                            scatter_rows,
+                            row_i32s,
+                            BLOCK_I32=1024,
+                            num_warps=4,
+                        )
+                    else:
+                        raise ValueError(
+                            "live_tokens with route_planner='triton' requires contiguous "
+                            "4B-aligned output with 4B-multiple row size"
+                        )
                 else:
                     scatter_output[:scatter_rows].zero_()
             if live_tokens is None and _smem_prequant_route_supported(E):
@@ -19249,6 +19348,15 @@ def b12x_moe_fp4(
         split_for_pre_phase2 = (
             resolved_pre_phase2_event is not None or resolved_pre_phase2_stream != 0
         )
+        if (
+            binding.live_tokens is not None
+            and (split_dynamic_csf or split_for_pre_phase2)
+            and decode_config.route_planner != "triton"
+        ):
+            raise ValueError(
+                "live_tokens with route_planner='internal' does not support "
+                "split-phase launch or pre_phase2 hooks"
+            )
         if split_dynamic_csf or split_for_pre_phase2:
             _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
             if split_dynamic_csf and need_csf_phase2_decode:

@@ -1959,7 +1959,7 @@ def _tuning_parameters(query, device):
                 )
                 and p["backend"] == "micro"
             ),
-            # On SM120 wide-intermediate prequantized EP4 (N >= 1024, e.g. 2304),
+            # On SM120 wide-intermediate prequantized EP4 (N > 1024, e.g. 2304),
             # dynamic_tile_m=16 loses to M64/M128 across M=64..12288 on both
             # uniform and Zipf routing and must not be locked into large
             # hetero-receive envelopes.
@@ -1967,7 +1967,7 @@ def _tuning_parameters(query, device):
                 compact_micro
                 and device.compute_capability == (12, 0)
                 and launch_query.prequantized_input
-                and launch_query.intermediate_size >= 1024
+                and launch_query.intermediate_size > 1024
                 and launch_query.intermediate_size % 128 == 0
                 and launch_query.num_tokens >= 128
                 and p["backend"] == "dynamic"

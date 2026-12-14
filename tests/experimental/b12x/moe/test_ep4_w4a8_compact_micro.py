@@ -624,20 +624,17 @@ def test_ep4_prequantized_sm120_m128_crossover_and_m16_pruning():
 
     # Broader expert counts (E=32/64/128) require both per-expert density (32 * E)
     # and an intermediate-size-dependent total routed-row floor:
-    # - I == 1024 (< 1536) requires >= 3072 routed rows so small-M shapes
-    #   (E=32 M=256..384, E=64 M=256..416) stay on M64.
+    # - 1024 < I < 1536 (e.g. EP2 I=1152) keeps the >= 4096 routed-row floor.
     # - I >= 1536 (1536/2048/2304) uses >= 2048 routed rows so M=342..511
     #   (rr=2052..3066) capture M128 gains while M=256 (rr=1536) stays on M64.
-    q_e32_256 = replace(
-        _ep4_query(num_tokens=256, intermediate_size=1024, prequantized_input=True),
+    q_e32_512_i1152 = replace(
+        _ep4_query(num_tokens=512, intermediate_size=1152, prequantized_input=True),
         num_experts=32,
-        routed_rows=256 * 6,
+        routed_rows=512 * 6,
     )
-    assert _heuristic_moe_decode_config(q_e32_256, rtx).dynamic_tile_m == 64
-    q_e32_384_i1024 = replace(q_e32_256, num_tokens=384, routed_rows=384 * 6)
-    assert _heuristic_moe_decode_config(q_e32_384_i1024, rtx).dynamic_tile_m == 64
-    q_e32_512 = replace(q_e32_256, num_tokens=512, routed_rows=512 * 6)
-    assert _heuristic_moe_decode_config(q_e32_512, rtx).dynamic_tile_m == 128
+    assert _heuristic_moe_decode_config(q_e32_512_i1152, rtx).dynamic_tile_m == 64
+    q_e32_683_i1152 = replace(q_e32_512_i1152, num_tokens=683, routed_rows=683 * 6)
+    assert _heuristic_moe_decode_config(q_e32_683_i1152, rtx).dynamic_tile_m == 128
 
     for inter in (1536, 2048, 2304):
         q_e64_256 = replace(
@@ -653,14 +650,14 @@ def test_ep4_prequantized_sm120_m128_crossover_and_m16_pruning():
         q_e32_342 = replace(q_e64_342, num_experts=32)
         assert _heuristic_moe_decode_config(q_e32_342, rtx).dynamic_tile_m == 128
 
-    q_e64_384_i1024 = replace(
-        _ep4_query(num_tokens=384, intermediate_size=1024, prequantized_input=True),
+    q_e64_512_i1152 = replace(
+        _ep4_query(num_tokens=512, intermediate_size=1152, prequantized_input=True),
         num_experts=64,
-        routed_rows=384 * 6,
+        routed_rows=512 * 6,
     )
-    assert _heuristic_moe_decode_config(q_e64_384_i1024, rtx).dynamic_tile_m == 64
-    q_e64_512_i1024 = replace(q_e64_384_i1024, num_tokens=512, routed_rows=512 * 6)
-    assert _heuristic_moe_decode_config(q_e64_512_i1024, rtx).dynamic_tile_m == 128
+    assert _heuristic_moe_decode_config(q_e64_512_i1152, rtx).dynamic_tile_m == 64
+    q_e64_683_i1152 = replace(q_e64_512_i1152, num_tokens=683, routed_rows=683 * 6)
+    assert _heuristic_moe_decode_config(q_e64_683_i1152, rtx).dynamic_tile_m == 128
 
     q_e128_512 = replace(
         _ep4_query(num_tokens=512, intermediate_size=2048, prequantized_input=True),

@@ -436,6 +436,12 @@ class PrequantRoutePlanCute:
                 ],
                 16,
             ]
+            active_exp: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Uint32, 512 if self.sort_experts_desc else 4
+                ],
+                16,
+            ]
             sorted_tiles: cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Uint32, 512 if self.sort_experts_desc else 4
@@ -448,12 +454,15 @@ class PrequantRoutePlanCute:
                 ],
                 16,
             ]
+            active_count: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 4], 16]
 
         storage = smem.allocate(Storage)
         ws_base = shared_ptr_to_u32(storage.warp_sums.data_ptr())
         rc_base = shared_ptr_to_u32(storage.row_counts_smem.data_ptr())
+        ae_base = shared_ptr_to_u32(storage.active_exp.data_ptr())
         st_base = shared_ptr_to_u32(storage.sorted_tiles.data_ptr())
         se_base = shared_ptr_to_u32(storage.sorted_exp.data_ptr())
+        ac_base = shared_ptr_to_u32(storage.active_count.data_ptr())
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -462,37 +471,47 @@ class PrequantRoutePlanCute:
         use_desc_sort = cutlass.const_expr(self.sort_experts_desc) and (
             num_experts <= Int32(512)
         )
+        n_active = Int32(0)
         if use_desc_sort:
+            if tid == Int32(0):
+                st_shared_u32(ac_base, Uint32(0))
+            cute.arch.sync_threads()
             e = tid
             while e < num_experts:
-                st_shared_u32(
-                    rc_base + (e << Int32(2)), Int32(row_counts[e]).to(Uint32)
-                )
+                cnt_load = Int32(row_counts[e])
+                st_shared_u32(rc_base + (e << Int32(2)), cnt_load.to(Uint32))
+                if cnt_load > Int32(0):
+                    slot = atomic_add_shared_i32(ac_base, Int32(1))
+                    st_shared_u32(ae_base + (slot << Int32(2)), e.to(Uint32))
                 e += Int32(256)
             cute.arch.sync_threads()
+            n_active = ld_shared_u32(ac_base).to(Int32)
 
-            e = tid
-            while e < num_experts:
+            i = tid
+            while i < n_active:
+                e = ld_shared_u32(ae_base + (i << Int32(2))).to(Int32)
                 cnt_e = ld_shared_u32(rc_base + (e << Int32(2))).to(Int32)
                 tiles_e = (cnt_e + Int32(self.tile_m - 1)) >> Int32(self.tile_m_shift)
                 rank = Int32(0)
                 j = Int32(0)
-                while j < num_experts:
-                    cnt_j = ld_shared_u32(rc_base + (j << Int32(2))).to(Int32)
-                    if cnt_j > cnt_e or (cnt_j == cnt_e and j < e):
+                while j < n_active:
+                    ej = ld_shared_u32(ae_base + (j << Int32(2))).to(Int32)
+                    cnt_j = ld_shared_u32(rc_base + (ej << Int32(2))).to(Int32)
+                    if cnt_j > cnt_e or (cnt_j == cnt_e and ej < e):
                         rank += Int32(1)
                     j += Int32(1)
                 st_shared_u32(st_base + (rank << Int32(2)), tiles_e.to(Uint32))
                 st_shared_u32(se_base + (rank << Int32(2)), e.to(Uint32))
-                e += Int32(256)
+                i += Int32(256)
             cute.arch.sync_threads()
 
+        scan_len = n_active if use_desc_sort else num_experts
         running_base = Int32(0)
         chunk_base = Int32(0)
-        while chunk_base < num_experts:
+        while chunk_base < scan_len:
             pos = chunk_base + tid
             tiles = Int32(0)
-            if pos < num_experts:
+            if pos < scan_len:
                 if use_desc_sort:
                     tiles = ld_shared_u32(st_base + (pos << Int32(2))).to(Int32)
                 else:
@@ -524,7 +543,7 @@ class PrequantRoutePlanCute:
             cute.arch.sync_threads()
             warp_off = ld_shared_u32(ws_base + (warp << Int32(2))).to(Int32)
             chunk_tot = ld_shared_u32(ws_base + Int32(32)).to(Int32)
-            if pos < num_experts:
+            if pos < scan_len:
                 base_val = running_base + warp_off + w_scan - tiles
                 if use_desc_sort:
                     orig_e = ld_shared_u32(se_base + (pos << Int32(2))).to(Int32)
@@ -534,6 +553,13 @@ class PrequantRoutePlanCute:
             running_base = running_base + chunk_tot
             chunk_base += Int32(256)
             cute.arch.sync_threads()
+
+        if use_desc_sort:
+            e = tid
+            while e < num_experts:
+                if ld_shared_u32(rc_base + (e << Int32(2))).to(Int32) == Int32(0):
+                    expert_tile_base[e] = running_base
+                e += Int32(256)
 
         if tid == Int32(0):
             expert_tile_base[num_experts] = running_base
@@ -631,6 +657,12 @@ class PrequantRoutePlanCute:
             row_counts: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 512], 16]
             write_rows: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 512], 16]
             tile_base: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, 512], 16]
+            active_exp: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Uint32, 512 if self.sort_experts_desc else 4
+                ],
+                16,
+            ]
             sorted_tiles: cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Uint32, 512 if self.sort_experts_desc else 4
@@ -652,10 +684,12 @@ class PrequantRoutePlanCute:
         rc_base = shared_ptr_to_u32(storage.row_counts.data_ptr())
         wr_base = shared_ptr_to_u32(storage.write_rows.data_ptr())
         tb_base = shared_ptr_to_u32(storage.tile_base.data_ptr())
+        ae_base = shared_ptr_to_u32(storage.active_exp.data_ptr())
         st_base = shared_ptr_to_u32(storage.sorted_tiles.data_ptr())
         se_base = shared_ptr_to_u32(storage.sorted_exp.data_ptr())
         ws_base = shared_ptr_to_u32(storage.warp_sums.data_ptr())
         ar_base = shared_ptr_to_u32(storage.active_routes_smem.data_ptr())
+        ac_base = ar_base + Int32(4)
 
         # Zero SMEM counters while previous kernel (e.g., quant or router) finishes.
         e = tid
@@ -694,30 +728,50 @@ class PrequantRoutePlanCute:
         cute.arch.sync_threads()
 
         # Phase 2: Optional descending-work sort + SMEM warp-level prefix scan of per-expert tile counts.
-        if cutlass.const_expr(self.sort_experts_desc):
+        use_desc_sort = cutlass.const_expr(self.sort_experts_desc) and (
+            num_experts <= Int32(512)
+        )
+        n_active = Int32(0)
+        if use_desc_sort:
+            if tid == Int32(0):
+                st_shared_u32(ac_base, Uint32(0))
+            cute.arch.sync_threads()
             e = tid
             while e < num_experts:
+                cnt_e = ld_shared_u32(rc_base + (e << Int32(2))).to(Int32)
+                if cnt_e > Int32(0):
+                    slot = atomic_add_shared_i32(ac_base, Int32(1))
+                    st_shared_u32(ae_base + (slot << Int32(2)), e.to(Uint32))
+                e += Int32(256)
+            cute.arch.sync_threads()
+            n_active = ld_shared_u32(ac_base).to(Int32)
+
+            i = tid
+            while i < n_active:
+                e = ld_shared_u32(ae_base + (i << Int32(2))).to(Int32)
                 cnt_e = ld_shared_u32(rc_base + (e << Int32(2))).to(Int32)
                 tiles_e = (cnt_e + Int32(self.tile_m - 1)) >> Int32(self.tile_m_shift)
                 rank = Int32(0)
                 j = Int32(0)
-                while j < num_experts:
-                    cnt_j = ld_shared_u32(rc_base + (j << Int32(2))).to(Int32)
-                    if cnt_j > cnt_e or (cnt_j == cnt_e and j < e):
+                while j < n_active:
+                    ej = ld_shared_u32(ae_base + (j << Int32(2))).to(Int32)
+                    cnt_j = ld_shared_u32(rc_base + (ej << Int32(2))).to(Int32)
+                    if cnt_j > cnt_e or (cnt_j == cnt_e and ej < e):
                         rank += Int32(1)
                     j += Int32(1)
                 st_shared_u32(st_base + (rank << Int32(2)), tiles_e.to(Uint32))
                 st_shared_u32(se_base + (rank << Int32(2)), e.to(Uint32))
-                e += Int32(256)
+                i += Int32(256)
             cute.arch.sync_threads()
 
+        scan_len = n_active if use_desc_sort else num_experts
         running_base = Int32(0)
         chunk_base = Int32(0)
-        while chunk_base < num_experts:
+        while chunk_base < scan_len:
             pos = chunk_base + tid
             tiles = Int32(0)
-            if pos < num_experts:
-                if cutlass.const_expr(self.sort_experts_desc):
+            if pos < scan_len:
+                if use_desc_sort:
                     tiles = ld_shared_u32(st_base + (pos << Int32(2))).to(Int32)
                 else:
                     cnt = ld_shared_u32(rc_base + (pos << Int32(2))).to(Int32)
@@ -748,9 +802,9 @@ class PrequantRoutePlanCute:
             cute.arch.sync_threads()
             warp_off = ld_shared_u32(ws_base + (warp << Int32(2))).to(Int32)
             chunk_tot = ld_shared_u32(ws_base + Int32(32)).to(Int32)
-            if pos < num_experts:
+            if pos < scan_len:
                 base_val = running_base + warp_off + w_scan - tiles
-                if cutlass.const_expr(self.sort_experts_desc):
+                if use_desc_sort:
                     orig_e = ld_shared_u32(se_base + (pos << Int32(2))).to(Int32)
                     st_shared_u32(tb_base + (orig_e << Int32(2)), base_val.to(Uint32))
                     expert_tile_base[orig_e] = base_val
@@ -759,6 +813,15 @@ class PrequantRoutePlanCute:
                     expert_tile_base[pos] = base_val
             running_base = running_base + chunk_tot
             chunk_base += Int32(256)
+            cute.arch.sync_threads()
+
+        if use_desc_sort:
+            e = tid
+            while e < num_experts:
+                if ld_shared_u32(rc_base + (e << Int32(2))).to(Int32) == Int32(0):
+                    st_shared_u32(tb_base + (e << Int32(2)), running_base.to(Uint32))
+                    expert_tile_base[e] = running_base
+                e += Int32(256)
             cute.arch.sync_threads()
 
         if tid == Int32(0):

@@ -499,7 +499,7 @@ def test_live_tokens_rejects_unsupported_plans(
     E, K, N, M, topk = (
         16,
         512,
-        (1024 if backend == "micro" or output_layout == "routes" else 256),
+        (1152 if backend == "micro" or output_layout == "routes" else 256),
         16,
         2,
     )
@@ -671,3 +671,186 @@ def test_internal_prequant_fast_route_enables_w4a8_pdl_on_m128(monkeypatch):
         outputs[flag] = out[:91].clone()
     assert torch.isfinite(outputs["1"]).all()
     assert torch.equal(outputs["1"], outputs["0"])
+
+
+def test_bind_run_live_tokens_under_torch_compile_fullgraph():
+    """fused_moe.bind(..., live_tokens=lt) + fused_moe.run(binding=...) preserves live_tokens under torch.compile."""
+    device = require_b12x()
+    M, K, n_live = 256, 512, 37
+    _sess, decl, _state, _experts, a, a_sc, ids, ws, scratch = _build_prepared_w4a8_moe(
+        device=device,
+        E=32,
+        K=K,
+        N=256,
+        M=M,
+        topk=3,
+        tile_m=64,
+        route_planner="internal",
+        deterministic=False,
+    )
+    # Keep tail topk_ids unmasked/valid so dropping live_tokens would route and overwrite output[n_live:].
+    assert (ids[n_live:] >= 0).all()
+    live_t = torch.tensor([n_live], dtype=torch.int32, device=device)
+    sentinel = torch.tensor(3.25, dtype=torch.bfloat16, device=device)
+    out_eager = torch.full((M, K), sentinel, dtype=torch.bfloat16, device=device)
+    out_comp = torch.full((M, K), sentinel, dtype=torch.bfloat16, device=device)
+
+    b_eager = fused_moe.bind(
+        decl,
+        a=a,
+        a_scales=a_sc,
+        topk_weights=ws,
+        topk_ids=ids,
+        output=out_eager,
+        scratch=scratch,
+        input_scales_static=True,
+        live_tokens=live_t,
+    )
+    fused_moe.run(binding=b_eager)
+
+    b_comp = fused_moe.bind(
+        decl,
+        a=a,
+        a_scales=a_sc,
+        topk_weights=ws,
+        topk_ids=ids,
+        output=out_comp,
+        scratch=scratch,
+        input_scales_static=True,
+        live_tokens=live_t,
+    )
+
+    def compiled_step():
+        return fused_moe.run(binding=b_comp)
+
+    forward = torch.compile(compiled_step, fullgraph=True)
+    forward()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_comp[:n_live]).all()
+    assert torch.count_nonzero(out_comp[:n_live]) > 0
+    cos = torch.nn.functional.cosine_similarity(
+        out_comp[:n_live].float().reshape(-1),
+        out_eager[:n_live].float().reshape(-1),
+        dim=0,
+    ).item()
+    assert cos >= 0.9999, f"cosine={cos}"
+    assert torch.equal(out_comp[n_live:], torch.full_like(out_comp[n_live:], sentinel))
+
+    # Mutating live_tokens in-place must bound the compiled replay without clobbering [19:].
+    n_live2 = 19
+    live_t.fill_(n_live2)
+    out_comp.fill_(sentinel)
+    forward()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_comp[:n_live2]).all()
+    assert torch.count_nonzero(out_comp[:n_live2]) > 0
+    assert torch.equal(
+        out_comp[n_live2:], torch.full_like(out_comp[n_live2:], sentinel)
+    )
+
+
+def test_triton_live_tokens_4b_aligned_slice_and_output_under_freeze():
+    """route_planner='triton' accepts 4B-aligned live_tokens and 4B-aligned output under sess.freeze() without clobbering tail rows."""
+    device = require_b12x()
+    M, K, n_live = 256, 512, 53
+    sess, decl, _state, _experts, a, a_sc, ids, ws, scratch = _build_prepared_w4a8_moe(
+        device=device,
+        E=32,
+        K=K,
+        N=256,
+        M=M,
+        topk=3,
+        tile_m=64,
+        route_planner="triton",
+        deterministic=False,
+    )
+    sentinel = torch.tensor(-2.75, dtype=torch.bfloat16, device=device)
+    # 4B-aligned (non-16B-aligned) live_tokens slice and 4B-aligned output view.
+    meta_buf = torch.tensor([0, n_live], dtype=torch.int32, device=device)
+    live_4b = meta_buf[1:2]
+    assert live_4b.data_ptr() % 16 == 4
+    out_slab = torch.full((M * K + 2,), sentinel, dtype=torch.bfloat16, device=device)
+    out_4b = out_slab[2:].view(M, K)
+    assert out_4b.data_ptr() % 16 == 4
+    out_ref = torch.full((M, K), sentinel, dtype=torch.bfloat16, device=device)
+
+    try:
+        sess.freeze()
+        b_ref = fused_moe.bind(
+            decl,
+            a=a,
+            a_scales=a_sc,
+            topk_weights=ws,
+            topk_ids=ids,
+            output=out_ref,
+            scratch=scratch,
+            input_scales_static=True,
+            live_tokens=torch.tensor([n_live], dtype=torch.int32, device=device),
+        )
+        fused_moe.run(binding=b_ref)
+        b_4b = fused_moe.bind(
+            decl,
+            a=a,
+            a_scales=a_sc,
+            topk_weights=ws,
+            topk_ids=ids,
+            output=out_4b,
+            scratch=scratch,
+            input_scales_static=True,
+            live_tokens=live_4b,
+        )
+        fused_moe.run(binding=b_4b)
+    finally:
+        sess.close()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_4b[:n_live]).all()
+    cos = torch.nn.functional.cosine_similarity(
+        out_4b[:n_live].float().reshape(-1),
+        out_ref[:n_live].float().reshape(-1),
+        dim=0,
+    ).item()
+    assert cos >= 0.9999, f"cosine={cos}"
+    assert torch.equal(out_4b[n_live:], torch.full_like(out_4b[n_live:], sentinel))
+    assert torch.equal(
+        out_slab[:2], torch.full((2,), sentinel, dtype=torch.bfloat16, device=device)
+    )
+
+
+def test_internal_live_tokens_runtime_pre_phase2_event_fails_closed_under_freeze():
+    """Passing pre_phase2_event at run() on an internal live_tokens binding raises ValueError before JIT under sess.freeze()."""
+    device = require_b12x()
+    M, K = 256, 512
+    sess, decl, state, _experts, a, a_sc, ids, ws, scratch = _build_prepared_w4a8_moe(
+        device=device,
+        E=32,
+        K=K,
+        N=256,
+        M=M,
+        topk=3,
+        tile_m=64,
+        route_planner="internal",
+        deterministic=False,
+    )
+    out = torch.zeros((M, K), dtype=torch.bfloat16, device=device)
+    live_t = torch.tensor([32], dtype=torch.int32, device=device)
+    ev = torch.cuda.Event()
+    ev.record()
+
+    try:
+        sess.freeze()
+        binding = fused_moe.bind(
+            decl,
+            a=a,
+            a_scales=a_sc,
+            topk_weights=ws,
+            topk_ids=ids,
+            output=out,
+            scratch=scratch,
+            input_scales_static=True,
+            live_tokens=live_t,
+        )
+        assert state.scratch._live_tokens_static_eligibility is not None
+        with pytest.raises(ValueError, match="live_tokens"):
+            fused_moe.run(binding=binding, pre_phase2_event=ev)
+    finally:
+        sess.close()

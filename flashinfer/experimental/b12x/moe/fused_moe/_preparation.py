@@ -1174,12 +1174,14 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     }
 
 
-def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
-    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+def _plan_dynamic_split_details(
+    plan, caps
+) -> tuple[bool, dict | None, tuple[int, int] | None]:
+    """Compute split-materialized status, dynamic args, and tile_mn in a single pass."""
     from . import _impl
 
     if plan.implementation != "dynamic":
-        return False
+        return False, None, None
     dynamic = _dynamic_program_arguments(plan, caps)
     exact_m = plan.routed_rows // plan.num_topk
     materialize = (
@@ -1202,21 +1204,111 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
         )
         or dynamic["w4a8_n64_repacked"]
     )
-    selected_tile_m = _impl._select_dynamic_tile_mn(
+    selected_tile_mn = _impl._select_dynamic_tile_mn(
         plan.routed_rows,
         dynamic["n"],
         plan.quant_mode,
         num_experts=plan.weight_E,
         activation=plan.activation,
         planned_tile_m=dynamic["planned_tile_m"],
-    )[0]
-    return _impl._dynamic_uses_split_materialized(
+    )
+    split_mat = _impl._dynamic_uses_split_materialized(
         quant_mode=plan.quant_mode,
         w4a8_repacked=dynamic["w4a8_repacked"],
         w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
         materialize_intermediate=materialize,
-        tile_m=selected_tile_m,
+        tile_m=selected_tile_mn[0],
     )
+    return split_mat, dynamic, selected_tile_mn
+
+
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+    return _plan_dynamic_split_details(plan, caps)[0]
+
+
+def _plan_static_live_tokens_eligibility(plan, caps) -> tuple[bool, str, bool, bool]:
+    """Evaluate plan/caps-invariant ``live_tokens`` eligibility in a single pass.
+
+    Returns ``(supported, reason, external_route_plan, csf_inline_phase2)`` so
+    ``TPMoEScratchPlan`` can cache the result across eager ``bind()`` calls.
+    """
+    from . import _impl
+
+    if not caps.prequantized_input:
+        return (
+            False,
+            "live_tokens requires a prequantized_input (MXFP8) MoE plan",
+            False,
+            False,
+        )
+    if caps.output_layout != "token":
+        return (
+            False,
+            "live_tokens is only supported for output_layout='token' (not 'routes')",
+            False,
+            False,
+        )
+    if plan.implementation != "dynamic":
+        return (
+            False,
+            f"live_tokens requires backend='dynamic', got {plan.implementation!r}",
+            False,
+            False,
+        )
+    split_mat, dynamic, selected_tile_mn = _plan_dynamic_split_details(plan, caps)
+    if not split_mat or dynamic is None or selected_tile_mn is None:
+        return (
+            False,
+            "live_tokens requires a split-materialized dynamic W4A8 plan "
+            "(tile_m in {16, 64, 128}, non-Trellis)",
+            False,
+            False,
+        )
+    selected_tile_m, selected_tile_n = selected_tile_mn
+    if not _impl._is_w4a8_quant_mode(plan.quant_mode):
+        return (
+            False,
+            f"live_tokens requires a W4A8 quant mode, got {plan.quant_mode!r}",
+            False,
+            False,
+        )
+    trellis_bits = int(getattr(caps.weight_plan, "trellis_bits", 0) or 0)
+    if dynamic["direct_routing"] or trellis_bits > 0:
+        return (
+            False,
+            "live_tokens is not supported with direct routing or TrellisMX",
+            False,
+            False,
+        )
+    if selected_tile_m not in (16, 64, 128):
+        return (
+            False,
+            f"live_tokens requires dynamic tile_m in {{16, 64, 128}}, got {selected_tile_m}",
+            False,
+            False,
+        )
+    external_route_plan = bool(dynamic["external_route_plan"])
+    csf_inline_phase2 = bool(dynamic["csf_inline_phase2"])
+    if not external_route_plan and not _impl._is_internal_prequant_fast_route(
+        is_w4a8=True,
+        prequantized_input=True,
+        external_route_plan=False,
+        w4a8_repacked=bool(dynamic["w4a8_repacked"]),
+        w4a8_n64_repacked=bool(dynamic["w4a8_n64_repacked"]),
+        materialize_intermediate=True,
+        mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
+        direct_routing=False,
+        w4a8_trellis=False,
+        split_phase_launch=0,
+    ):
+        return (
+            False,
+            "live_tokens with route_planner='internal' requires internal_prequant_fast_route",
+            False,
+            csf_inline_phase2,
+        )
+    return True, "", external_route_plan, csf_inline_phase2
 
 
 def _plan_supports_live_tokens(
@@ -1226,75 +1318,28 @@ def _plan_supports_live_tokens(
     experts,
     pre_phase2_event=None,
     pre_phase2_stream: int = 0,
+    _static: tuple[bool, str, bool, bool] | None = None,
 ) -> tuple[bool, str]:
     """Validate whether a prepared MoE binding honors runtime ``live_tokens``."""
     from . import _impl
 
-    if not caps.prequantized_input:
-        return False, "live_tokens requires a prequantized_input (MXFP8) MoE plan"
-    if caps.output_layout != "token":
-        return (
-            False,
-            "live_tokens is only supported for output_layout='token' (not 'routes')",
-        )
-    if plan.implementation != "dynamic":
-        return (
-            False,
-            f"live_tokens requires backend='dynamic', got {plan.implementation!r}",
-        )
-    if not _plan_uses_split_materialized_dynamic(plan, caps):
-        return (
-            False,
-            "live_tokens requires a split-materialized dynamic W4A8 plan "
-            "(tile_m in {16, 64, 128}, non-Trellis)",
-        )
-    dynamic = _dynamic_program_arguments(plan, caps)
-    selected_tile_m, selected_tile_n = _impl._select_dynamic_tile_mn(
-        plan.routed_rows,
-        dynamic["n"],
-        plan.quant_mode,
-        num_experts=plan.weight_E,
-        activation=plan.activation,
-        planned_tile_m=dynamic["planned_tile_m"],
+    static_ok, static_reason, external_route_plan, csf_inline_phase2 = (
+        _plan_static_live_tokens_eligibility(plan, caps) if _static is None else _static
     )
-    if not _impl._is_w4a8_quant_mode(plan.quant_mode):
-        return False, f"live_tokens requires a W4A8 quant mode, got {plan.quant_mode!r}"
-    trellis_bits = int(getattr(caps.weight_plan, "trellis_bits", 0) or 0)
-    if dynamic["direct_routing"] or trellis_bits > 0:
-        return False, "live_tokens is not supported with direct routing or TrellisMX"
-    if selected_tile_m not in (16, 64, 128):
-        return (
-            False,
-            f"live_tokens requires dynamic tile_m in {{16, 64, 128}}, got {selected_tile_m}",
-        )
-    if not dynamic["external_route_plan"]:
+    if not static_ok:
+        return False, static_reason
+    if not external_route_plan:
         if pre_phase2_event is not None or int(pre_phase2_stream) != 0:
             return (
                 False,
                 "live_tokens with route_planner='internal' does not support split pre_phase2 hooks",
-            )
-        if not _impl._is_internal_prequant_fast_route(
-            is_w4a8=True,
-            prequantized_input=True,
-            external_route_plan=False,
-            w4a8_repacked=bool(dynamic["w4a8_repacked"]),
-            w4a8_n64_repacked=bool(dynamic["w4a8_n64_repacked"]),
-            materialize_intermediate=True,
-            mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
-            direct_routing=False,
-            w4a8_trellis=False,
-            split_phase_launch=0,
-        ):
-            return (
-                False,
-                "live_tokens with route_planner='internal' requires internal_prequant_fast_route",
             )
         decoder = getattr(experts, "nvfp4_csf", None)
         if (
             decoder is not None
             and getattr(decoder, "indexed_scales", None) is None
             and not plan.decode_config.csf_inline_scales
-            and not _plan_uses_asym_csf_phase2(plan, caps)
+            and not csf_inline_phase2
             and _impl.moe_share_csf_sfb_enabled()
         ):
             return (
@@ -3528,6 +3573,17 @@ def compile_dynamic_route_plan(payload, ordinal):
                         max_tokens,
                         640,
                         BLOCK_I64=1024,
+                        num_warps=4,
+                        grid=(1,),
+                    )
+                )
+                compiled.append(
+                    _impl._prequant_zero_scatter_live_i32_kernel.warmup(
+                        MockTensor(torch.int32, (max_tokens * 1280,)),
+                        MockTensor(torch.int32, (1,)),
+                        max_tokens,
+                        1280,
+                        BLOCK_I32=1024,
                         num_warps=4,
                         grid=(1,),
                     )

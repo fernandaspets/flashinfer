@@ -1292,6 +1292,8 @@ def prepared_moe_mxfp8_live_out(
     scales_expanded: bool,
     a4_prefill: bool | None,
     live_tokens: torch.Tensor | None,
+    skip_zero_scatter: bool = False,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     """Run a prepared prequantized MXFP8 dynamic MoE plan bounded by ``live_tokens``.
 
@@ -1328,6 +1330,8 @@ def prepared_moe_mxfp8_live_out(
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
+        skip_zero_scatter=skip_zero_scatter,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
@@ -1354,5 +1358,7 @@ def _fake_mxfp8_live(
     scales_expanded,
     a4_prefill,
     live_tokens,
+    skip_zero_scatter=False,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass

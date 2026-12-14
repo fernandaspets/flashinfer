@@ -316,6 +316,7 @@ def run(
                     "and invoke the prepared custom op with pre_phase2_event_slot"
                 )
             from ._binding_ops import (
+                prepared_moe_mxfp8_live_out,
                 prepared_moe_mxfp8_out,
                 prepared_moe_out,
                 scale_buffers,
@@ -329,6 +330,42 @@ def run(
             skip_zero_scatter = bool(getattr(binding, "skip_zero_scatter", False))
             pre_phase2_stream = int(getattr(binding, "pre_phase2_stream", 0) or 0)
             skip_w1_csf_decode = bool(getattr(binding, "skip_w1_csf_decode", False))
+            live_tokens = getattr(binding, "live_tokens", None)
+            if live_tokens is not None:
+                if getattr(binding, "router_logits", None) is not None:
+                    raise ValueError(
+                        "live_tokens is not supported with router_logits during torch.compile"
+                    )
+                if pre_phase2_stream != 0:
+                    raise ValueError(
+                        "live_tokens is not supported with pre_phase2_stream during torch.compile"
+                    )
+                if getattr(binding, "a_scales", None) is None:
+                    raise ValueError(
+                        "live_tokens requires a prequantized MXFP8 binding (a_scales) during torch.compile"
+                    )
+                prepared_moe_mxfp8_live_out(
+                    binding.a,
+                    binding.a_scales,
+                    binding.topk_weights,
+                    binding.topk_ids,
+                    output,
+                    binding.compiler_scratch,
+                    *scale_buffers(binding),
+                    plan._handle,
+                    binding.input_scales_static,
+                    binding.fast_math,
+                    binding.activation_amax,
+                    binding.layer_idx,
+                    binding.route_expert_map,
+                    binding.output_expert_map,
+                    binding.scales_expanded,
+                    binding.compiler_a4_prefill,
+                    live_tokens,
+                    skip_zero_scatter,
+                    skip_w1_csf_decode,
+                )
+                return output
             if getattr(binding, "router_logits", None) is not None:
                 from ._binding_ops import prepared_routed_moe_out
 
