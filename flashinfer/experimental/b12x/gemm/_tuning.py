@@ -528,9 +528,7 @@ def knob_values(query):
             if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
             else (False,)
         ),
-        split_k_slices=(1, 2, 4)
-        if (query.recipe == "mxfp8" and query.max_rows == 128)
-        else (1, 2, 4, 5, 8)
+        split_k_slices=(1, 2, 4, 5, 8)
         if query.recipe in ("mxfp8", "block_fp8")
         else (None,),
         large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
@@ -854,8 +852,28 @@ def validate_config(query, config, device):
             and query.batch == 1
             and not config.swap_ab
         )
+        # On high-SM SM120 GPUs (170-188 SMs), narrow/deep-K multi-M MXFP8
+        # verify buckets (e.g. M=65..256 for qkv_a 1792/1856x5120, shared_gu
+        # 4608x5120, wo_b_full 5120x8192) still underfill the grid under
+        # split_k=1; admit unswapped BK128 split-K whenever split CTAs fit in
+        # a single SM wave with at least 4 K-tiles per slice.
+        mxfp8_multi_m_split_k = (
+            _module__lib_dense_gemm_policy._admits_mxfp8_multi_m_split_k(
+                is_mxfp8=query.recipe == "mxfp8",
+                sm_count=sm_count,
+                tile_m=config.tile_m,
+                tile_k=config.tile_k,
+                swap_ab=config.swap_ab,
+                batch=query.batch,
+                non_split_ctas=non_split_ctas,
+                split_k_slices=config.split_k_slices,
+                k=query.in_features,
+            )
+        )
         mxfp8_row_limit = (
-            128
+            _module__lib_dense_gemm_policy._MXFP8_MULTI_M_SPLIT_K_MAX_ROWS
+            if mxfp8_multi_m_split_k
+            else 128
             if m128_multi_m_split_k
             else config.tile_m
             if sm_count is not None and non_split_ctas < sm_count
@@ -869,6 +887,7 @@ def validate_config(query, config, device):
             or (
                 query.recipe == "mxfp8"
                 and query.max_rows == 128
+                and not mxfp8_multi_m_split_k
                 and config.split_k_slices not in (2, 4)
             )
             or query.batch != 1
@@ -1082,7 +1101,7 @@ def _parameters(query, device):
         if sk is None or sk == 1:
             return True
         if query.recipe == "mxfp8" and query.max_rows == 128:
-            if sk not in (2, 4) or p["tile_m"] not in (64, 128):
+            if p["tile_m"] not in (64, 128):
                 return False
         return (
             not p["swap_ab"]
@@ -1289,7 +1308,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=51,
+    candidate_contract_version=52,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

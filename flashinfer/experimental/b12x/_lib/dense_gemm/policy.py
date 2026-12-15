@@ -693,3 +693,32 @@ def _select_default_dense_gemm_plan(
         (64, 32) if n < 64 or (n <= 256 and tile == (64, 64)) else (tile[1], tile[0])
     )
     return _DenseGemmPlan(swapped_tile, plan.load_path, True)
+
+
+_MXFP8_MULTI_M_SPLIT_K_MAX_ROWS = 256
+
+
+def _admits_mxfp8_multi_m_split_k(
+    *,
+    is_mxfp8: bool,
+    sm_count: int | None,
+    tile_m: int,
+    tile_k: int,
+    swap_ab: bool,
+    batch: int,
+    non_split_ctas: int,
+    split_k_slices: int,
+    k: int,
+) -> bool:
+    """Return True when high-SM SM120 multi-M MXFP8 split-K is admitted."""
+    return (
+        is_mxfp8
+        and sm_count is not None
+        and sm_count >= 128
+        and tile_k == 128
+        and tile_m >= 64
+        and not swap_ab
+        and batch == 1
+        and non_split_ctas * split_k_slices <= sm_count
+        and k >= 4 * tile_k * split_k_slices
+    )
