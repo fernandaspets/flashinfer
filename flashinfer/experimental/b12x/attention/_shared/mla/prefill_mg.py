@@ -15675,6 +15675,7 @@ class PrefillMgLaunch:
     fuse_mxfp8_wo: bool = False
     mxfp8_write_scale_rows: bool = True
     has_extra: bool = False
+    _b12x_prefill_mg_partition: tuple[int, int, int] | None = None
 
     @property
     def __b12x_programs__(self):

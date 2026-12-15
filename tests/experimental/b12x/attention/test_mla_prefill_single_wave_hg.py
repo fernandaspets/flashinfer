@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
+import multiprocessing
+import os
+import pathlib
+import pickle
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from b12x._lib.compile_plan import ProgramKey, compile_only_launches
 import b12x.attention._shared.mla.compressed_api as compressed_api_mod
 import b12x.attention._shared.mla.prefill as prefill_mod
 import b12x.attention._shared.mla.prefill_mg as prefill_mg_mod
+from b12x.attention._shared.mla.prefill_mg import PrefillMgLaunch
 from b12x.attention._shared.mla.traits import (
     ComputeMode,
     ModelType,
@@ -310,3 +316,270 @@ def test_dsv41_prepared_partition_mismatch_and_missing_max_total_q_fail_closed(
             out=torch.empty((16, 64, 512), dtype=torch.bfloat16, device="meta"),
             prepared=(p_mg1,),
         )
+
+
+def test_compile_only_frozen_prefill_mg_launch_tagging_pickle_and_replay(monkeypatch):
+    """compile_only_launches tags frozen PrefillMgLaunch via dataclasses.replace, stays pickle-safe, and replays."""
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(prefill_mg_mod, "_to_cute", lambda t, *a, **k: t)
+    monkeypatch.setattr(
+        prefill_mg_mod, "sm120_consumer_pdl_enabled", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        prefill_mod,
+        "get_active_sm_count",
+        lambda _device, *, available_sms=None, **_kw: (
+            int(available_sms) if available_sms is not None else 188
+        ),
+    )
+
+    compiled_specs: list[str] = []
+
+    def _fake_b12x_launch(_entry, *, compile_spec, compile_args, runtime_args):
+        del compile_args, runtime_args
+        tag = f"compiled:{compile_spec.hash_key[:12]}"
+        compiled_specs.append(tag)
+        return tag
+
+    replayed: list[object] = []
+
+    def _fake_run_compiled(prog, args):
+        del args
+        replayed.append(prog)
+        return ("replayed", prog)
+
+    monkeypatch.setattr(prefill_mg_mod, "b12x_launch", _fake_b12x_launch)
+    monkeypatch.setattr(prefill_mg_mod, "run_compiled", _fake_run_compiled)
+
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+
+    def _meta_inputs(num_tokens: int, heads: int):
+        return dict(
+            q=torch.empty(
+                (num_tokens, heads, 512), dtype=torch.bfloat16, device="meta"
+            ),
+            kv_cache=torch.empty((4, 256, 528), dtype=torch.uint8, device="meta"),
+            topk_indices=torch.empty(
+                (num_tokens, 128), dtype=torch.int32, device="meta"
+            ),
+            sm_scale=1.0,
+            page_block_size=256,
+            topk_length=torch.empty((num_tokens,), dtype=torch.int32, device="meta"),
+            output=torch.empty(
+                (num_tokens, heads, 512), dtype=torch.bfloat16, device="meta"
+            ),
+            lse_out=torch.empty(
+                (num_tokens, heads), dtype=torch.float32, device="meta"
+            ),
+            traits_override=traits,
+            mg_enabled=True,
+            planned_q_rows=num_tokens,
+        )
+
+    # Single-wave 64H (mg_n_hg=1) and multi-partition 48H (mg_n_hg=2 + mg_n_hg=1 tail).
+    for num_tokens, heads, expected_sigs in (
+        (16, 64, ((1, 64, 0),)),
+        (64, 48, ((2, 32, 0), (1, 16, 32))),
+    ):
+        inputs = _meta_inputs(num_tokens, heads)
+        with compile_only_launches():
+            launches = prefill_mod.run_unified_prefill(**inputs)
+        assert isinstance(launches, tuple) and len(launches) == len(expected_sigs)
+        for launch, expected_sig in zip(launches, expected_sigs, strict=True):
+            assert isinstance(launch, PrefillMgLaunch)
+            assert launch._b12x_prefill_mg_partition == expected_sig
+            with pytest.raises(FrozenInstanceError):
+                launch._b12x_prefill_mg_partition = None  # type: ignore[misc]
+
+        # Pickle round-trip preserves frozen PrefillMgLaunch and partition signature across workers.
+        unpickled = pickle.loads(pickle.dumps(launches))
+        assert unpickled == launches
+        assert (
+            tuple(item._b12x_prefill_mg_partition for item in unpickled)
+            == expected_sigs
+        )
+
+        # Replaying with the tagged (unpickled) PrefillMgLaunch tuple succeeds cleanly.
+        replayed.clear()
+        out, lse = prefill_mod.run_unified_prefill(**inputs, prepared=unpickled)
+        assert out is inputs["output"] and lse is inputs["lse_out"]
+        assert replayed == [item.program for item in unpickled]
+
+    # Untagged or mismatched frozen PrefillMgLaunch still fails closed on DSV4.1.
+    single_inputs = _meta_inputs(16, 64)
+    untagged = PrefillMgLaunch(program="compiled:stub")
+    assert untagged._b12x_prefill_mg_partition is None
+    with pytest.raises(ValueError, match="signature"):
+        prefill_mod.run_unified_prefill(**single_inputs, prepared=(untagged,))
+
+    wrong_sig = replace(untagged, _b12x_prefill_mg_partition=(2, 64, 0))
+    with pytest.raises(ValueError, match="signature"):
+        prefill_mod.run_unified_prefill(**single_inputs, prepared=(wrong_sig,))
+
+    # ProgramKey carriers attached to PrefillMgLaunch survive replace() untouched.
+    fake_prog = SimpleNamespace(__b12x_programs__=(ProgramKey("cute", "a" * 64, "mg"),))
+    tagged = replace(
+        PrefillMgLaunch(program=fake_prog), _b12x_prefill_mg_partition=(1, 64, 0)
+    )
+    assert tagged.__b12x_programs__ == fake_prog.__b12x_programs__
+    assert tagged.__b12x_dependencies__ == (fake_prog,)
+
+
+def _offline_prefill_mg_discovery_worker(connection) -> None:
+    """Run real compile_pool program discovery for MG prefill plans in an offline worker."""
+    try:
+        from b12x._lib import compile_pool
+        from b12x._lib.compile_plan import plan_compilations
+        from b12x._lib.compile_pool import describe_compilation
+        from b12x.attention import compressed_sparse_mla, sparse_mla
+        from b12x.attention._shared.mla.prefill_mg import PrefillMgLaunch
+        from b12x.preparation import DetectedDevice, DeviceIdentity, FrozenMapping
+
+        activity = multiprocessing.get_context("spawn").Array("q", (0, 0))
+        compile_pool._initialize_worker(
+            0,
+            (12, 0),
+            "48d28d14-08f3-f3d1-cb99-20c3fa5eca41",
+            "NVIDIA GeForce RTX 5090",
+            170,
+            101376,
+            101376,
+            activity,
+        )
+        device = DetectedDevice(
+            0, DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+        )
+        results: dict[
+            str, tuple[tuple[tuple[int, int, int] | None, ...], tuple[str, ...]]
+        ] = {}
+        for label, rows, heads in (
+            ("dsv41_single_wave_16x64", 16, 64),
+            ("dsv41_multi_wave_64x64", 64, 64),
+            ("dsv41_multi_part_64x48", 64, 48),
+        ):
+            q = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="meta")
+            swa = torch.empty((4, 256, 528), dtype=torch.uint8, device="meta")
+            plan = compressed_sparse_mla.plan(
+                compressed_sparse_mla.Caps(
+                    device=torch.device("cuda", 0),
+                    num_q_heads=heads,
+                    max_q_rows=rows,
+                    max_width=128,
+                    swa_width=128,
+                    indexed_width=0,
+                    max_page_table_width=1,
+                    swa_page_size=256,
+                    indexed_page_size=64,
+                    cache_format="deepseek_v41",
+                    compute_mode="bf16",
+                    mode="extend",
+                ),
+                invocation=compressed_sparse_mla.invocation_from_tensors(
+                    q=q,
+                    swa_k_cache=swa,
+                    return_lse=True,
+                    lse_scale="base2",
+                ),
+            )
+            cfg = plan.contract.default_config(plan.query, device.identity)
+            (job,) = plan._compile_jobs(cfg, device)
+            roundtripped = pickle.loads(pickle.dumps(job))
+            compilation_plan = describe_compilation(roundtripped)
+            with plan_compilations():
+                programs = roundtripped.invoke()
+            assert isinstance(programs.launch, tuple)
+            assert all(isinstance(item, PrefillMgLaunch) for item in programs.launch)
+            sigs = tuple(item._b12x_prefill_mg_partition for item in programs.launch)
+            keys = tuple(program.key for program in compilation_plan.programs)
+            results[label] = (sigs, keys)
+
+        # Also cover sparse_mla prefill program discovery on multi-partition heads.
+        sparse_plan = sparse_mla.plan(
+            sparse_mla.Caps(
+                device=torch.device("cuda", 0),
+                num_q_heads=48,
+                max_q_rows=16,
+                max_width=128,
+                softmax_scale=1.0,
+                dtype=torch.bfloat16,
+                kv_dtype=torch.uint8,
+                head_dim=512,
+                v_head_dim=512,
+                model_type=int(ModelType.DSV4),
+                scale_format=int(ScaleFormat.UE8M0_BYTE),
+                cache_record_bytes=584,
+                mode="extend",
+                page_size=64,
+            ),
+            invocation=FrozenMapping({"prefill_mg_enabled": True}),
+        )
+        sparse_cfg = sparse_plan.contract.default_config(
+            sparse_plan.query, device.identity
+        )
+        (sparse_job,) = sparse_plan._compile_jobs(sparse_cfg, device)
+        sparse_rt = pickle.loads(pickle.dumps(sparse_job))
+        sparse_cplan = describe_compilation(sparse_rt)
+        with plan_compilations():
+            sparse_launches = sparse_rt.invoke()
+        assert isinstance(sparse_launches, tuple)
+        assert all(isinstance(item, PrefillMgLaunch) for item in sparse_launches)
+        results["sparse_mla_dsv4_16x48"] = (
+            tuple(item._b12x_prefill_mg_partition for item in sparse_launches),
+            tuple(program.key for program in sparse_cplan.programs),
+        )
+        assert not torch.cuda.is_initialized()
+        connection.send(("ok", results))
+    except Exception as error:
+        connection.send(("error", f"{type(error).__name__}: {error}"))
+    finally:
+        connection.close()
+
+
+def test_compile_pool_offline_program_discovery_tags_prefill_mg_launch(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Offline compile_pool program discovery succeeds on frozen PrefillMgLaunch without CUDA init."""
+    pytest.importorskip("cutlass")
+    pytest.importorskip("triton")
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe(duplex=False)
+    environment = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "B12X_COMPILE_CACHE_DIR": str(tmp_path / "compile"),
+        "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+    }
+    previous = {name: os.environ.get(name) for name in environment}
+    os.environ.update(environment)
+    try:
+        process = context.Process(
+            target=_offline_prefill_mg_discovery_worker, args=(child,)
+        )
+        process.start()
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    child.close()
+    try:
+        status, payload = parent.recv()
+    finally:
+        process.join(timeout=600)
+    assert status == "ok", f"offline MG prefill discovery failed: {payload}"
+
+    sigs_sw, keys_sw = payload["dsv41_single_wave_16x64"]
+    sigs_mw, keys_mw = payload["dsv41_multi_wave_64x64"]
+    sigs_mp, keys_mp = payload["dsv41_multi_part_64x48"]
+    sigs_sp, keys_sp = payload["sparse_mla_dsv4_16x48"]
+
+    assert sigs_sw == ((1, 64, 0),)
+    assert sigs_mw == ((2, 64, 0),)
+    assert sigs_mp == ((2, 32, 0), (1, 16, 32))
+    assert sigs_sp == ((2, 32, 0), (1, 16, 32))
+    assert len(keys_sw) == 1 and len(keys_mw) == 1 and keys_sw != keys_mw
+    assert len(keys_mp) == 2 and len(keys_sp) == 2

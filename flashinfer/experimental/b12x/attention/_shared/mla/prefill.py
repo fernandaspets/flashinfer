@@ -390,7 +390,7 @@ def run_unified_prefill(
         extra_page_block_size=None,
         stride_extra_kv_block=None,
     ):
-        from .prefill_mg import run_unified_prefill_mg
+        from .prefill_mg import PrefillMgLaunch, run_unified_prefill_mg
 
         partitions = _mg_head_partitions(heads, hpb)
         use_single_hg = False
@@ -496,7 +496,12 @@ def run_unified_prefill(
             launch = run_unified_prefill_mg(**kwargs)
             if launch is not None:
                 if compile_only_launches_enabled():
-                    setattr(launch, "_b12x_prefill_mg_partition", expected_sig)
+                    if isinstance(launch, PrefillMgLaunch):
+                        launch = replace(
+                            launch, _b12x_prefill_mg_partition=expected_sig
+                        )
+                    else:
+                        setattr(launch, "_b12x_prefill_mg_partition", expected_sig)
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)
